@@ -76,6 +76,8 @@ fn correction(
     [x, y, _]: [f64; 3],
     target: &ReconcileKinematics,
 ) -> Result<Correction<Dim2d>, BaryxError> {
+    let dx = x - f64::from(cur.p.x);
+    let dy = y - f64::from(cur.p.y);
     let pos = Vec2::new(x as f32, y as f32);
     let [vx, vy, _] = target.linear_velocity;
     let linear = Vec2::new(vx, vy);
@@ -101,8 +103,6 @@ fn correction(
         sin: 2. * w * z,
     }
     .normalize();
-    let dx = f64::from(pos.x) - f64::from(cur.p.x);
-    let dy = f64::from(pos.y) - f64::from(cur.p.y);
     let rel = cur.q.inv_mul(q);
     let dw = angular - av;
     Ok(Correction {
@@ -164,37 +164,41 @@ impl BaryxAdapter2d {
         target: &ReconcileKinematics,
     ) -> Result<NonDestructiveOutcome, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
+        crate::host::validate_kinematics(target)?;
+        let position = character.position();
+        let rotation = character.rotation();
         let mut c = correction(
             Transform2 {
-                p: character.position(),
-                q: character.rotation(),
+                p: position,
+                q: rotation,
             },
             character.linear_velocity(),
             0.,
             self.origin().global_to_local(target.position),
             target,
         )?;
+        let rel = c.pose.q.normalize().inv_mul(rotation);
+        c.angle = verim::math::atan2(rel.sin, rel.cos).abs();
         c.ang_vel_sq = 0.;
         if let Some(outcome) = self.preflight(&c, true) {
             return Ok(outcome);
         }
-        // A second normalization in Baryx can cross the angular snap threshold.
-        let mut backup = alloc::vec::Vec::new();
-        if self.deadbands.escalate {
-            character.capture_state(&mut backup);
-        }
-        let outcome = character.reconcile_state_with_rotation(
-            c.pose.p,
-            c.pose.q,
-            c.linear,
-            self.reconcile_policy(),
-        )?;
-        if self.deadbands.check_outcome(outcome).is_err() {
-            character
-                .restore_state(&backup)
-                .map_err(|_| BaryxError::RollbackRescueFailed)?;
-            return Ok(NonDestructiveOutcome::RequiresHardRollback);
-        }
-        Ok(map_reconcile_outcome(outcome, false))
+        let dx = f64::from(c.pose.p.x) - f64::from(position.x);
+        let dy = f64::from(c.pose.p.y) - f64::from(position.y);
+        self.apply_character(
+            character,
+            dx * dx + dy * dy,
+            c.angle,
+            |character, out| character.capture_state(out),
+            |character| {
+                character.reconcile_state_with_rotation(
+                    c.pose.p,
+                    c.pose.q,
+                    c.linear,
+                    self.reconcile_policy(),
+                )
+            },
+            |character, bytes| character.restore_state(bytes),
+        )
     }
 }

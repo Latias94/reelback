@@ -7,7 +7,7 @@
 #[cfg(feature = "3d")]
 #[test]
 fn consumer_3d_uses_only_reelback_baryx_reexports() {
-    use baryx_3d::{BodyDesc3d, PhysicsError, Vec3, World3d};
+    use baryx_3d::{BodyDesc3d, Vec3, World3d};
     use reelback_baryx::reelback_core::{PeerId, classify_reconcile_zone};
     use reelback_baryx::{
         BaryxHost3d, BaryxSimDriver, BeforeFrame, CompletedTick, DeterminismDiagnostics, Dim3d,
@@ -29,9 +29,9 @@ fn consumer_3d_uses_only_reelback_baryx_reexports() {
             dt: f32,
             _inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
-            world.step(dt)
+            world.step(dt).map_err(Into::into)
         }
     }
 
@@ -112,7 +112,7 @@ fn consumer_3d_uses_only_reelback_baryx_reexports() {
 #[cfg(feature = "2d")]
 #[test]
 fn consumer_2d_uses_only_reelback_baryx_reexports() {
-    use baryx_2d::{BodyDesc2d, PhysicsError, Vec2, World2d};
+    use baryx_2d::{BodyDesc2d, Vec2, World2d};
     use reelback_baryx::reelback_core::classify_reconcile_zone;
     use reelback_baryx::{
         BaryxHost2d, BaryxSimDriver, BeforeFrame, DeterminismDiagnostics, Dim2d, EntityKey,
@@ -132,9 +132,9 @@ fn consumer_2d_uses_only_reelback_baryx_reexports() {
             dt: f32,
             _inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
-            world.step_default(dt)
+            world.step_default(dt).map_err(Into::into)
         }
     }
 
@@ -213,8 +213,8 @@ fn generic_driver_can_be_implemented_without_a_dimension_shorthand() {
             _: f32,
             _: &[()],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
-            Err(PhysicsError::BinaryCapabilityMissing)
+        ) -> Result<(), reelback_baryx::BaryxError> {
+            Err(PhysicsError::BinaryCapabilityMissing.into())
         }
     }
     #[cfg(feature = "2d")]
@@ -226,3 +226,13 @@ fn generic_driver_can_be_implemented_without_a_dimension_shorthand() {
 #[cfg(feature = "3d")]
 #[path = "support/borrowed.rs"]
 mod borrowed;
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[test]
+fn adapters_remain_shareable_ecs_resources() {
+    fn shared<T: Send + Sync>() {}
+    #[cfg(feature = "2d")]
+    shared::<reelback_baryx::BaryxAdapter2d>();
+    #[cfg(feature = "3d")]
+    shared::<reelback_baryx::BaryxAdapter3d>();
+}

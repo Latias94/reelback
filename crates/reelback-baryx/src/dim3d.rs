@@ -107,6 +107,9 @@ fn correction(
     [x, y, z]: [f64; 3],
     target: &ReconcileKinematics,
 ) -> Result<Correction<Dim3d>, BaryxError> {
+    let dx = x - f64::from(cur.p.x);
+    let dy = y - f64::from(cur.p.y);
+    let dz = z - f64::from(cur.p.z);
     let pos = Vec3::new(x as f32, y as f32, z as f32);
     let [vx, vy, vz] = target.linear_velocity;
     let linear = Vec3::new(vx, vy, vz);
@@ -131,9 +134,6 @@ fn correction(
         target.rotation
     };
     let q = Quat::from_xyzw(x, y, z, w).normalize();
-    let dx = f64::from(pos.x) - f64::from(cur.p.x);
-    let dy = f64::from(pos.y) - f64::from(cur.p.y);
-    let dz = f64::from(pos.z) - f64::from(cur.p.z);
     let angle = if q == cur.q {
         0.
     } else {
@@ -240,7 +240,7 @@ impl BaryxAdapter3d {
         Ok(())
     }
     /// Apply global chassis kinematics and wheel samples as one transaction.
-    /// The chassis deadband gates the whole correction, including wheel changes.
+    /// Wheel samples must match exactly for a chassis deadband skip.
     #[cfg(feature = "vehicle")]
     pub fn reconcile_vehicle(
         &self,
@@ -249,9 +249,32 @@ impl BaryxAdapter3d {
         target: &ReconcileKinematics,
         wheels: &[baryx_vehicle::WheelCorrection3d],
     ) -> Result<NonDestructiveOutcome, BaryxError> {
-        self.reconcile_body(world, vehicle.chassis(), target, |world, c, policy| {
-            vehicle.reconcile_state(world, c.pose, c.linear, c.angular, wheels, policy)
-        })
+        let _guard = DeterministicFpGuard::enter();
+        if wheels.len() != vehicle.descriptor().wheels.len() {
+            return Err(PhysicsError::InvalidParameter.into());
+        }
+        let mut unchanged = true;
+        for (index, sample) in wheels.iter().enumerate() {
+            if !sample.spin_angle.is_finite()
+                || !sample.angular_velocity.is_finite()
+                || !sample.compression.is_finite()
+            {
+                return Err(PhysicsError::NonFinite.into());
+            }
+            let current = vehicle.wheel_state(index)?;
+            unchanged &= sample.spin_angle == current.spin_angle
+                && sample.angular_velocity == current.angular_velocity
+                && sample.compression == current.compression;
+        }
+        self.reconcile_body(
+            world,
+            vehicle.chassis(),
+            target,
+            unchanged,
+            |world, c, policy| {
+                vehicle.reconcile_state(world, c.pose, c.linear, c.angular, wheels, policy)
+            },
+        )
     }
 }
 /// Helper wrapping `baryx_character::CharacterVirtual3d::reconcile_state` into `NonDestructiveOutcome`.
@@ -302,34 +325,42 @@ impl BaryxAdapter3d {
         target: &ReconcileKinematics,
     ) -> Result<NonDestructiveOutcome, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
+        crate::host::validate_kinematics(target)?;
+        let position = character.position();
+        let rotation = character.rotation();
         let mut c = correction(
-            BodyPose3d::new(character.position(), character.rotation()),
+            BodyPose3d::new(position, rotation),
             character.linear_velocity(),
             Vec3::ZERO,
             self.origin().global_to_local(target.position),
             target,
         )?;
+        // Match CharacterVirtual3d's validate_rotation and rotation_distance
+        // exactly, including operand order at the inclusive angular boundary.
+        let q = c.pose.q.normalize().canonical_hemisphere();
+        let r = q.inv_mul(rotation).canonical_hemisphere();
+        c.angle = 2. * verim::math::atan2(Vec3::new(r.x, r.y, r.z).length(), r.w.abs());
         c.ang_vel_sq = 0.;
         if let Some(outcome) = self.preflight(&c, true) {
             return Ok(outcome);
         }
-        // A second normalization in Baryx can cross the angular snap threshold.
-        let mut backup = alloc::vec::Vec::new();
-        if self.deadbands.escalate {
-            character.capture_state(&mut backup);
-        }
-        let outcome = character.reconcile_state_with_rotation(
-            c.pose.p,
-            c.pose.q,
-            c.linear,
-            self.reconcile_policy(),
-        )?;
-        if self.deadbands.check_outcome(outcome).is_err() {
-            character
-                .restore_state(&backup)
-                .map_err(|_| BaryxError::RollbackRescueFailed)?;
-            return Ok(NonDestructiveOutcome::RequiresHardRollback);
-        }
-        Ok(map_reconcile_outcome(outcome, false))
+        let dx = f64::from(c.pose.p.x) - f64::from(position.x);
+        let dy = f64::from(c.pose.p.y) - f64::from(position.y);
+        let dz = f64::from(c.pose.p.z) - f64::from(position.z);
+        self.apply_character(
+            character,
+            dx * dx + dy * dy + dz * dz,
+            c.angle,
+            |character, out| character.capture_state(out),
+            |character| {
+                character.reconcile_state_with_rotation(
+                    c.pose.p,
+                    c.pose.q,
+                    c.linear,
+                    self.reconcile_policy(),
+                )
+            },
+            |character, bytes| character.restore_state(bytes),
+        )
     }
 }

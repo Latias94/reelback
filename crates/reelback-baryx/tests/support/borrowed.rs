@@ -1,4 +1,4 @@
-use baryx_3d::{BodyDesc3d, PhysicsError, Vec3, World3d};
+use baryx_3d::{BodyDesc3d, Vec3, World3d};
 use reelback_baryx::reelback_core::{
     DeterministicSession, NoopTelemetrySink, RepeatLastInputPredictor, RollbackConfig,
 };
@@ -7,23 +7,25 @@ use reelback_baryx::*;
 #[derive(Default)]
 struct Scores {
     total: u8,
-    recycled: usize,
+    recycled: core::cell::Cell<usize>,
 }
 // This resource deliberately supports neither serialization nor origin shifts.
 impl RollbackState for Scores {
     type Snapshot = u8;
-    fn capture(&self) -> u8 {
-        self.total
+    fn capture_into(&self, slot: &mut Option<u8>) -> Result<(), BaryxError> {
+        *slot = Some(self.total);
+        Ok(())
     }
-    fn restore(&mut self, value: &u8) {
+    fn restore(&mut self, value: &u8) -> Result<(), BaryxError> {
         self.total = *value;
+        Ok(())
     }
     fn digest(&self) -> [u8; 32] {
         [self.total; 32]
     }
-    fn recycle_slot(&mut self, slot: &mut Option<u8>) {
+    fn recycle_slot(&self, slot: &mut Option<u8>) {
         assert!(slot.take().is_some());
-        self.recycled += 1;
+        self.recycled.set(self.recycled.get() + 1);
     }
 }
 fn key() -> EntityKey {
@@ -40,30 +42,28 @@ impl BaryxSimDriver<Dim3d, Scores> for Play {
         dt: f32,
         inputs: &[u8],
         ctx: &mut StepContext<'_, u8>,
-    ) -> Result<(), PhysicsError> {
+    ) -> Result<(), reelback_baryx::BaryxError> {
         let player = key();
         assert_eq!(frame, ctx.frame());
         assert_eq!(step.origin().epoch(), 0);
         assert!(!step.is_quarantined(player));
         if frame == BeforeFrame(0) {
             assert!(step.entities().is_empty());
-            let id = step
-                .create_replicated_body(player, BodyDesc3d::dynamic_at(Vec3::ZERO))
-                .unwrap();
-            assert_eq!(step.unbind_replicated_body(player).unwrap(), id);
-            step.bind_replicated_body(player, id).unwrap();
+            let id = step.create_replicated_body(player, BodyDesc3d::dynamic_at(Vec3::ZERO))?;
+            assert_eq!(step.unbind_replicated_body(player)?, id);
+            step.bind_existing_body(player, id)?;
         } else {
             let old = step.body_id(player).unwrap();
             let mut desc = BodyDesc3d::dynamic_at(Vec3::X * f32::from(step.extra().total));
             desc.user_data = player.network_id.get();
             let new = step.world_mut().create_body(desc)?;
-            assert_eq!(step.rebind_replicated_body(player, new).unwrap(), old);
+            assert_eq!(step.rebind_replicated_body(player, new)?, old);
             step.world_mut().destroy_body(old)?;
             assert!(step.world().body_transform(new).is_some());
         }
         step.extra_mut().total += inputs.iter().sum::<u8>();
         ctx.emit(player, 0, step.extra().total);
-        step.world_mut().step(dt)
+        step.world_mut().step(dt).map_err(Into::into)
     }
 }
 const DT: f32 = 1. / 60.;
@@ -145,12 +145,12 @@ fn borrowed_session_replays_spawns_and_replaces_unconfirmed_effects() {
         backend.state_digest().unwrap()
     );
     session.close(&mut backend);
-    assert!(scores.recycled > 0);
+    assert!(scores.recycled.get() > 0);
     assert!(adapter.recycled_pool_len() > 0);
 }
 
 #[test]
-fn rollback_only_state_recycles_replaced_and_released_snapshots_once() {
+fn rollback_only_state_reuses_warm_slots_and_recycles_only_on_release() {
     let mut host = BaryxHost3d::with_extra(World3d::new(), Play, Scores::default(), DT);
     let before = host.state_digest().unwrap();
     let mut slot = None;
@@ -158,13 +158,13 @@ fn rollback_only_state_recycles_replaced_and_released_snapshots_once() {
     host.extra_mut().total = 7;
     assert_ne!(host.state_digest().unwrap(), before);
     host.capture(&mut slot).unwrap();
-    assert_eq!(host.extra().recycled, 1);
+    assert_eq!(host.extra().recycled.get(), 0);
     host.extra_mut().total = 0;
     host.restore(slot.as_ref().unwrap()).unwrap();
     assert_eq!(host.extra().total, 7);
     host.recycle_slot(&mut slot);
     host.recycle_slot(&mut slot);
-    assert_eq!(host.extra().recycled, 2);
+    assert_eq!(host.extra().recycled.get(), 1);
     assert_eq!(host.recycled_pool_len(), 1);
 }
 
@@ -194,6 +194,21 @@ fn authoritative_patch_rescues_failed_edits_then_replays_the_suffix() {
             ScopeId::DEFAULT,
             CompletedTick(0),
             |_, b| {
+                b.with_patch_context(|step| -> Result<(), BaryxError> {
+                    let temporary = EntityKey::new(key().network_id, 2);
+                    let body =
+                        step.create_replicated_body(temporary, BodyDesc3d::dynamic_at(Vec3::Y))?;
+                    step.quarantine_entity(temporary, CompletedTick(0))?;
+                    assert_eq!(
+                        step.destroy_replicated_body(temporary),
+                        Err(BaryxError::EntityQuarantined(temporary))
+                    );
+                    assert!(step.reenter_entity(temporary)?);
+                    step.destroy_replicated_body(temporary)?;
+                    assert!(step.body_id(temporary).is_none());
+                    assert!(step.world().body_transform(body).is_none());
+                    Ok(())
+                })?;
                 b.with_reconcile_context(|ctx| {
                     assert_eq!(ctx.world.step_index(), 1);
                     assert_eq!(ctx.extra.total, 2);

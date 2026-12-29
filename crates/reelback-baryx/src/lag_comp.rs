@@ -388,16 +388,24 @@ impl LagCompRing3d {
         {
             return None;
         }
-        let dir = query.ray.dir_f64;
-        let dir_len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-        if !dir_len_sq.is_finite() || dir_len_sq <= 1e-24 {
-            return None;
+        let mut dir = query.ray.dir_f64;
+        let squared = |[x, y, z]: [f64; 3]| x * x + y * y + z * z;
+        let mut norm_sq = squared(dir);
+        // Rescale only if squaring overflowed or lost precision to underflow.
+        // A nonzero direction still defines a ray regardless of its magnitude.
+        if !norm_sq.is_normal() {
+            let scale = dir
+                .into_iter()
+                .map(f64::abs)
+                .fold(0., |a, b| if a > b { a } else { b });
+            if scale == 0. {
+                return None;
+            }
+            dir = dir.map(|v| v / scale);
+            norm_sq = squared(dir);
         }
-        let dir_len = verim::math::sqrt_f64(dir_len_sq);
-        if !dir_len.is_finite() || dir_len <= 1e-12 {
-            return None;
-        }
-        let norm_dir = [dir[0] / dir_len, dir[1] / dir_len, dir[2] / dir_len];
+        let length = verim::math::sqrt_f64(norm_sq);
+        let norm_dir = dir.map(|v| v / length);
 
         // Normalize integer endpoint `(T, 1000)` -> `(T + 1, 0)` so `(T, 1000)` and `(T + 1, 0)`
         // evaluate the exact same historical tick, entity set, and occluder attributes!
@@ -427,8 +435,10 @@ impl LagCompRing3d {
 
         let alpha = f64::from(norm_alpha) * 0.001;
         let cached = self.ensure_bvh(norm_tick, norm_alpha != 0)?;
-        let mut best_f64 = None;
-        let mut normal = [0.; 3];
+        // Approximate equality is not transitive. Take an exact minimum in
+        // each class, then compare the two winners just once.
+        let mut cover = None;
+        let mut hurtbox = None;
         let mut evaluate = |pair: SweptVolumePair| {
             if pair.owner == Some(query.shooter) {
                 return None;
@@ -443,11 +453,21 @@ impl LagCompRing3d {
                 shape,
                 planar,
             )?;
-            if is_better_hit(t, pair, best_f64) {
-                best_f64 = Some((t, pair));
-                normal = face;
+            let best = if pair.is_occluder {
+                &mut cover
+            } else {
+                &mut hurtbox
+            };
+            let candidate = RayHit {
+                distance: t,
+                pair,
+                normal: face,
+            };
+            if best.is_none_or(|previous| candidate.precedes(previous)) {
+                *best = Some(candidate);
             }
-            Some(t)
+            // Leave room for a slightly more distant wall during BVH pruning.
+            Some(t + tie_tolerance(t))
         };
         for &pair in &cached.overflow {
             evaluate(pair);
@@ -470,41 +490,53 @@ impl LagCompRing3d {
                     });
         }
 
-        best_f64.map(|(distance, pair)| LagCompHit {
-            entity: pair.entity,
-            volume_id: pair.volume_id,
-            distance,
-            hit_position: [
-                query.ray.origin_f64[0] + norm_dir[0] * distance,
-                query.ray.origin_f64[1] + norm_dir[1] * distance,
-                query.ray.origin_f64[2] + norm_dir[2] * distance,
-            ],
-            hit_normal: normal,
-            is_occluder: pair.is_occluder,
-            rewind_tick: norm_tick,
-            alpha_permille: norm_alpha,
-        })
+        let best = match (cover, hurtbox) {
+            (Some(wall), Some(body))
+                if wall.distance - body.distance <= tie_tolerance(wall.distance) =>
+            {
+                Some(wall)
+            }
+            _ => hurtbox.or(cover),
+        };
+        best.map(
+            |RayHit {
+                 distance,
+                 pair,
+                 normal,
+             }| LagCompHit {
+                entity: pair.entity,
+                volume_id: pair.volume_id,
+                distance,
+                hit_position: [
+                    query.ray.origin_f64[0] + norm_dir[0] * distance,
+                    query.ray.origin_f64[1] + norm_dir[1] * distance,
+                    query.ray.origin_f64[2] + norm_dir[2] * distance,
+                ],
+                hit_normal: normal,
+                is_occluder: pair.is_occluder,
+                rewind_tick: norm_tick,
+                alpha_permille: norm_alpha,
+            },
+        )
     }
 }
 
-/// Deterministic hit tie-breaker: nearest distance wins; on exact ties, dynamic occluders win
-/// before damage hitboxes, followed by canonical `(EntityKey, volume_id)` order.
-#[inline]
-fn is_better_hit(
-    t_hit: f64,
+fn tie_tolerance(distance: f64) -> f64 {
+    1e-12 * if distance > 1. { distance } else { 1. }
+}
+
+#[derive(Clone, Copy)]
+struct RayHit {
+    distance: f64,
     pair: SweptVolumePair,
-    current_best: Option<(f64, SweptVolumePair)>,
-) -> bool {
-    let Some((bt, bp)) = current_best else {
-        return true;
-    };
-    if t_hit < bt {
-        return true;
+    normal: [f32; 3],
+}
+
+impl RayHit {
+    fn precedes(self, other: Self) -> bool {
+        (self.distance, self.pair.entity, self.pair.volume_id)
+            < (other.distance, other.pair.entity, other.pair.volume_id)
     }
-    if t_hit > bt {
-        return false;
-    }
-    (!pair.is_occluder, pair.entity, pair.volume_id) < (!bp.is_occluder, bp.entity, bp.volume_id)
 }
 
 // Solve in the part's local frame. Projecting onto the ray avoids subtracting
@@ -540,16 +572,41 @@ fn ray_capsule_y(
             return;
         }
         let closest = -(x * dx + offset_y * velocity_y + z * dz) / speed_sq;
-        let gap = r2
+        let mut gap = r2
             - length_sq(
                 x + closest * dx,
                 offset_y + closest * velocity_y,
                 z + closest * dz,
             );
-        if gap < 0. {
+        // The projection and subtraction lose absolute precision proportional
+        // to the offset. Near tangency, independently test |offset x dir|²
+        // against r² |dir|². The bound selects the test, never widens the shape.
+        let scale = x.abs() + offset_y.abs() + z.abs() + radius;
+        let error = 16. * f64::EPSILON * scale;
+        if gap.abs() <= error * (2. * radius + error) {
+            let cross_sq = length_sq(
+                offset_y * dz - z * velocity_y,
+                z * dx - x * dz,
+                x * velocity_y - offset_y * dx,
+            );
+            gap = (r2 * speed_sq - cross_sq) / speed_sq;
+        }
+        if gap < 0. || !gap.is_finite() {
             return;
         }
-        let t = closest - verim::math::sqrt_f64(gap / speed_sq);
+        let mut t = closest - verim::math::sqrt_f64(gap / speed_sq);
+        // A rounded root beyond the closed interval is admissible only when
+        // the actual segment endpoint belongs to this sphere or cylinder.
+        if t > max_t
+            && t.is_finite()
+            && length_sq(
+                x + max_t * dx,
+                offset_y + max_t * velocity_y,
+                z + max_t * dz,
+            ) <= r2
+        {
+            t = max_t;
+        }
         if t.is_finite()
             && t >= 0.
             && t <= max_t
@@ -605,14 +662,13 @@ fn ray_aabb_intersect_f64(
                 boundary = axis;
             }
         }
-        if d.abs() <= 1e-20 {
+        if d == 0. {
             if o < lo || o > hi {
                 return None;
             }
         } else {
-            let inv = 1.0 / d;
-            let mut t0 = (lo - o) * inv;
-            let mut t1 = (hi - o) * inv;
+            let mut t0 = (lo - o) / d;
+            let mut t1 = (hi - o) / d;
             if t0 > t1 {
                 core::mem::swap(&mut t0, &mut t1);
             }
@@ -623,9 +679,29 @@ fn ray_aabb_intersect_f64(
             if t1 < t_max {
                 t_max = t1;
             }
-            if t_min > t_max {
-                return None;
-            }
+        }
+    }
+    if t_min > t_max {
+        // Verify a rounded endpoint or corner against every slab. Testing
+        // containment prevents an epsilon from admitting a real near miss.
+        if !t_min.is_finite() || t_max < 0. || t_min - t_max > 8. * f64::EPSILON * t_min {
+            return None;
+        }
+        let contains = |t: f64| {
+            origin
+                .into_iter()
+                .zip(dir)
+                .zip(center)
+                .zip(half_extents)
+                .all(|(((o, d), c), h)| {
+                    let p = o + d * t;
+                    p >= c - h && p <= c + h
+                })
+        };
+        if contains(t_max) {
+            t_min = t_max;
+        } else if t_min > max_t || !contains(t_min) {
+            return None;
         }
     }
     if t_min.is_finite() && t_min >= 0.0 && t_min <= max_t {

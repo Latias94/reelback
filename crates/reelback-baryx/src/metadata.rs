@@ -131,18 +131,9 @@ impl Deadbands {
         }
     }
     pub fn update(&mut self, t: ReconcileThresholds, escalate: bool) -> Result<(), BaryxError> {
+        t.validate().map_err(|_| BaryxError::InvalidKinematics)?;
         let next = Self::new(t, escalate);
-        if [
-            t.deadband_pos_m,
-            t.deadband_rot_rad,
-            t.deadband_vel_mps,
-            t.deadband_ang_vel_rad_s,
-            next.vel_sq,
-            next.ang_vel_sq,
-        ]
-        .iter()
-        .any(|&v| !v.is_finite() || v < 0.)
-        {
+        if !next.vel_sq.is_finite() || !next.ang_vel_sq.is_finite() {
             return Err(BaryxError::InvalidKinematics);
         }
         *self = next;

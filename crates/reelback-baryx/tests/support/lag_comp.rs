@@ -273,3 +273,146 @@ fn curved_surfaces_use_radial_normals_instead_of_the_broad_phase_face() {
             .is_none()
     );
 }
+
+macro_rules! numeric_contracts {
+    ($module:ident, $ring:ident, $volume:ident, $project:expr, $inner:expr) => {
+        mod $module {
+            use super::*;
+
+            fn part(id: u32, center: [f64; 3], half: [f32; 3]) -> $volume {
+                $volume {
+                    entity: EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
+                    volume_id: id,
+                    owner: None,
+                    is_occluder: id == 2,
+                    center_f64: ($project)(center),
+                    half_extents: ($project)(half),
+                }
+            }
+
+            fn ray(dir: [f64; 3], max: f64) -> LagCompQuery {
+                let mut q = shot();
+                q.alpha_permille = 0;
+                q.ray = LagCompRay {
+                    origin_f64: [0.; 3],
+                    dir_f64: dir,
+                    max_distance: max,
+                };
+                q
+            }
+
+            fn hit(q: &LagCompQuery, shape: LagCompShape, v: $volume) -> Option<f64> {
+                let mut ring = $ring::new(1);
+                ring.try_push_frame(q.target_tick, vec![v]).unwrap();
+                ring.query_ray_with_shapes(q, |_, _, _| Some(shape))
+                    .map(|h| h.distance)
+            }
+
+            #[test]
+            fn enclosing_box_wins_rounded_sphere_tie_in_both_orders_and_traversals() {
+                let q = ray([0.6, 0.8, 0.], 10.);
+                for overflow in [false, true] {
+                    for reverse in [false, true] {
+                        let mut parts = vec![
+                            part(1, [4., 4., 0.], [1.; 3]),
+                            part(2, [4., 4., 0.], [1.; 3]),
+                        ];
+                        if overflow {
+                            // Force the coordinate median away from the two actual candidates.
+                            parts.extend((3..6).map(|id| part(id, [100_000., 0., 0.], [1.; 3])));
+                        }
+                        if reverse {
+                            parts.reverse();
+                        }
+                        let mut ring = $ring::new(1);
+                        ring.try_push_frame(q.target_tick, parts).unwrap();
+                        let inner: &mut LagCompRing3d = ($inner)(&mut ring);
+                        assert_eq!(
+                            inner
+                                .ensure_bvh(q.target_tick, false)
+                                .unwrap()
+                                .overflow
+                                .len(),
+                            if overflow { 2 } else { 0 }
+                        );
+                        let result = ring
+                            .query_ray_with_shapes(&q, |_, _, wall| {
+                                Some(if wall {
+                                    LagCompShape::Aabb
+                                } else {
+                                    LagCompShape::Sphere
+                                })
+                            })
+                            .unwrap();
+                        assert_eq!(
+                            (result.volume_id, result.is_occluder, result.distance),
+                            (2, true, 5.)
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn tangent_and_closed_endpoint_for_spheres_and_capsules() {
+                for (shape, segment) in [
+                    (LagCompShape::Sphere, 0.),
+                    (LagCompShape::CapsuleY, 0.),
+                    (LagCompShape::CapsuleY, 1.),
+                ] {
+                    let half = [1., 1. + segment as f32, 1.];
+                    let tangent = ray([0.6, 0.8, 0.], 50.);
+                    let circle = |y| part(1, [25., y + segment, 0.], half);
+                    assert_eq!(hit(&tangent, shape, circle(35.)), Some(43.));
+                    assert_eq!(hit(&tangent, shape, circle(35. + 1e-12)), None);
+                    let dir = [20. / 29., 21. / 29., 0.];
+                    let v = part(1, [700., 735. + segment, 0.], half);
+                    assert_eq!(hit(&ray(dir, 1014.), shape, v), Some(1014.));
+                    assert_eq!(hit(&ray(dir, 1014. - 1e-9), shape, v), None);
+                }
+            }
+
+            #[test]
+            fn closed_slab_endpoint_and_tiny_nonzero_component() {
+                let dir = [0.28, 0.96, 0.];
+                let v = part(1, [35., 121., 0.], [1.; 3]);
+                assert_eq!(hit(&ray(dir, 125.), LagCompShape::Aabb, v), Some(125.));
+                assert_eq!(
+                    hit(&ray(dir, 125_f64.next_down()), LagCompShape::Aabb, v),
+                    None
+                );
+                let unit = part(1, [2., 0., 0.], [1.; 3]);
+                for scale in [1e-200, 1e-21, 1e200] {
+                    assert_eq!(
+                        hit(&ray([scale, 0., 0.], 1.), LagCompShape::Aabb, unit),
+                        Some(1.)
+                    );
+                }
+                let thin = part(1, [1e-21, 1., 0.], [0., 0.5, 1.]);
+                assert_eq!(
+                    hit(&ray([1e-21, 1., 0.], 2.), LagCompShape::Aabb, thin),
+                    Some(1.)
+                );
+                assert_eq!(hit(&ray([0., 1., 0.], 2.), LagCompShape::Aabb, thin), None);
+            }
+        }
+    };
+}
+
+#[cfg(feature = "3d")]
+numeric_contracts!(
+    spatial,
+    LagCompRing3d,
+    LagCompVolume3d,
+    core::convert::identity,
+    core::convert::identity
+);
+#[cfg(feature = "2d")]
+fn xy<T>([x, y, _]: [T; 3]) -> [T; 2] {
+    [x, y]
+}
+#[cfg(feature = "2d")]
+fn planar_inner(ring: &mut LagCompRing2d) -> &mut LagCompRing3d {
+    &mut ring.0
+}
+#[cfg(feature = "2d")]
+numeric_contracts!(planar, LagCompRing2d, LagCompVolume2d, xy, planar_inner);

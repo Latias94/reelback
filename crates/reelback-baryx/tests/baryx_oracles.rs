@@ -7,8 +7,8 @@
 mod tests_3d {
 
     use baryx_3d::{
-        BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Quat, QueryFilter3d, Ray3d, ReconcilePolicy,
-        Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
+        BodyDesc3d, Box3d, HalfSpace3d, Quat, QueryFilter3d, Ray3d, ReconcilePolicy, Shape3d,
+        ShapeDesc3d, Sphere3d, Vec3, World3d,
     };
     use reelback_baryx::{
         BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, Dim3d, LagCompRing3d,
@@ -34,9 +34,9 @@ mod tests_3d {
             dt: f32,
             _inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
-            world.step(dt)
+            world.step(dt).map_err(Into::into)
         }
     }
 
@@ -911,7 +911,7 @@ mod tests_3d_extensions {
             dt: f32,
             inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let (world, extra) = step.parts_mut();
             let p0 = inputs.first().copied().unwrap_or_default();
             let p1 = inputs.get(1).copied().unwrap_or_default();
@@ -950,19 +950,21 @@ mod tests_3d_extensions {
         }
     }
     impl reelback_baryx::OriginShiftable<Vec3> for ArenaState {
-        fn on_shift_origin(&mut self, delta: Vec3) {
-            self.character.shift_origin(delta).unwrap();
+        fn shift_origin(&mut self, delta: Vec3) -> Result<(), BaryxError> {
+            self.character.shift_origin(delta)?;
+            Ok(())
         }
     }
     impl reelback_baryx::RollbackState for ArenaState {
         type Snapshot = Vec<u8>;
-        fn capture(&self) -> Self::Snapshot {
-            let mut bytes = Vec::new();
-            self.character.capture_state(&mut bytes);
-            bytes
+        fn capture_into(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
+            self.character
+                .capture_state(slot.get_or_insert_with(Vec::new));
+            Ok(())
         }
-        fn restore(&mut self, snapshot: &Self::Snapshot) {
-            self.character.restore_state(snapshot).unwrap();
+        fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), BaryxError> {
+            self.character.restore_state(snapshot)?;
+            Ok(())
         }
         fn digest(&self) -> [u8; 32] {
             let mut raw = Vec::new();
@@ -982,6 +984,30 @@ mod tests_3d_extensions {
         fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
             self.character.restore_state(bytes)?;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn warm_character_capture_keeps_the_existing_allocation() {
+        let mut world = World3d::new();
+        let key = EntityKey::new(NetworkEntityId::new(17).unwrap(), 0);
+        let (state, _) = ArenaState::setup(&mut world, key);
+        let mut host = BaryxHost3d::with_extra(world, ArenaStep, state, 1. / 60.);
+        let mut slot = None;
+        host.capture(&mut slot).unwrap();
+        let original = slot.as_ref().unwrap().extra().unwrap();
+        let allocation = (original.as_ptr(), original.capacity());
+        for velocity in [Vec3::X, Vec3::Y, Vec3::ZERO] {
+            host.extra_mut()
+                .character
+                .set_relative_velocity(velocity)
+                .unwrap();
+            host.as_backend_ref().capture(&mut slot).unwrap();
+            let bytes = slot.as_ref().unwrap().extra().unwrap();
+            assert_eq!((bytes.as_ptr(), bytes.capacity()), allocation);
+            let mut expected = Vec::new();
+            host.extra().character.capture_state(&mut expected);
+            assert_eq!(bytes, &expected);
         }
     }
 
@@ -1226,7 +1252,7 @@ mod tests_3d_extensions {
 #[cfg(feature = "2d")]
 mod tests_2d {
 
-    use baryx_2d::{BodyDesc2d, Box2d, PhysicsError, Shape2d, ShapeDesc2d, Vec2, World2d};
+    use baryx_2d::{BodyDesc2d, Box2d, Shape2d, ShapeDesc2d, Vec2, World2d};
     use reelback_baryx::{BaryxError, BaryxHost2d, BaryxSimDriver, Dim2d};
     use reelback_core::{
         BeforeFrame, CompletedTick, EntityKey, NetworkEntityId, NonDestructiveOutcome,
@@ -1254,7 +1280,7 @@ mod tests_2d {
             dt: f32,
             inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let (world, entities) = step.world_and_entities();
             let fx = f32::from(inputs.first().copied().unwrap_or(0)) * 2.0;
             for &id in entities.values() {
@@ -1262,7 +1288,7 @@ mod tests_2d {
                     let _ = world.apply_force(id, Vec2::new(fx, 0.0));
                 }
             }
-            world.step_default(dt)
+            world.step_default(dt).map_err(Into::into)
         }
     }
 
@@ -1462,7 +1488,7 @@ mod tests_2d_character {
 #[cfg(all(feature = "2d", feature = "character"))]
 #[test]
 fn planar_character_and_body_share_global_kinematics() {
-    use baryx_2d::{BodyDesc2d, PhysicsError, Vec2, World2d};
+    use baryx_2d::{BodyDesc2d, Vec2, World2d};
     use baryx_character::{CharacterSettings2d, CharacterVirtual2d};
     use reelback_baryx::*;
     struct Driver;
@@ -1476,8 +1502,8 @@ fn planar_character_and_body_share_global_kinematics() {
             dt: f32,
             _: &[()],
             _: &mut StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
-            step.world_mut().step_default(dt)
+        ) -> Result<(), reelback_baryx::BaryxError> {
+            step.world_mut().step_default(dt).map_err(Into::into)
         }
     }
     let mut host = BaryxHost2d::new(World2d::new(), Driver, 1. / 60.);

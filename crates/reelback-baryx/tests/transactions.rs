@@ -35,11 +35,13 @@ macro_rules! contracts {
         impl<const STATEFUL: bool> RollbackState for State<STATEFUL> {
             const IS_STATEFUL: bool = STATEFUL;
             type Snapshot = u8;
-            fn capture(&self) -> u8 {
-                self.0
+            fn capture_into(&self, slot: &mut Option<u8>) -> Result<(), BaryxError> {
+                *slot = Some(self.0);
+                Ok(())
             }
-            fn restore(&mut self, x: &u8) {
+            fn restore(&mut self, x: &u8) -> Result<(), BaryxError> {
                 self.0 = *x;
+                Ok(())
             }
             fn digest(&self) -> [u8; 32] {
                 [self.0; 32]
@@ -62,10 +64,11 @@ macro_rules! contracts {
             }
         }
         impl<const STATEFUL: bool> OriginShiftable<$vec> for State<STATEFUL> {
-            fn on_shift_origin(&mut self, delta: $vec) {
+            fn shift_origin(&mut self, delta: $vec) -> Result<(), BaryxError> {
                 if delta == $vec::X {
                     self.0 = 99;
                 }
+                Ok(())
             }
         }
         impl<const STATEFUL: bool> BaryxSimDriver<$dim, State<STATEFUL>> for Step {
@@ -78,10 +81,10 @@ macro_rules! contracts {
                 dt: f32,
                 _: &[u8],
                 _: &mut StepContext<'_, ()>,
-            ) -> Result<(), PhysicsError> {
+            ) -> Result<(), reelback_baryx::BaryxError> {
                 let (world, state) = step.parts_mut();
                 state.0 += 1;
-                world.$step(dt)
+                world.$step(dt).map_err(Into::into)
             }
         }
         fn host() -> $host<Step, State> {
@@ -97,6 +100,221 @@ macro_rules! contracts {
                 linear_velocity: [0.; 3],
                 angular_velocity: [0.; 3],
                 authoritative_sleeping: false,
+            }
+        }
+
+        #[derive(Default)]
+        struct Faults {
+            value: u8,
+            fail_capture: bool,
+            fail_restore: bool,
+            restores: usize,
+        }
+        impl RollbackState for Faults {
+            type Snapshot = Vec<u8>;
+            fn capture_into(&self, slot: &mut Option<Vec<u8>>) -> Result<(), BaryxError> {
+                let out = slot.get_or_insert_with(Vec::new);
+                out.clear();
+                out.push(self.value);
+                if self.fail_capture {
+                    return Err(BaryxError::SectionTooLarge);
+                }
+                Ok(())
+            }
+            fn restore(&mut self, snapshot: &Vec<u8>) -> Result<(), BaryxError> {
+                self.restores += 1;
+                if self.fail_restore {
+                    return Err(BaryxError::InvalidExtraSnapshot);
+                }
+                self.value = *snapshot.first().ok_or(BaryxError::InvalidExtraSnapshot)?;
+                Ok(())
+            }
+            fn digest(&self) -> [u8; 32] {
+                [self.value; 32]
+            }
+        }
+        impl OriginShiftable<$vec> for Faults {
+            fn shift_origin(&mut self, _: $vec) -> Result<(), BaryxError> {
+                self.value = 42;
+                Err(BaryxError::InvalidKinematics)
+            }
+        }
+        impl BaryxSimDriver<$dim, Faults> for Step {
+            type Input = ();
+            type Effect = ();
+            fn step_world(
+                &self,
+                step: &mut BaryxStep<'_, $dim, Faults>,
+                _: BeforeFrame,
+                _: f32,
+                _: &[()],
+                _: &mut StepContext<'_, ()>,
+            ) -> Result<(), BaryxError> {
+                step.extra_mut().value = 23;
+                Err(BaryxError::InvalidKinematics)
+            }
+        }
+        fn faulty_host() -> $host<Step, Faults> {
+            $host::with_extra($world::new(), Step, Faults::default(), 1. / 60.)
+        }
+        #[test]
+        fn warm_capture_reuses_storage_and_errors_evict_partial_snapshots() {
+            let mut h = faulty_host();
+            let mut slot = None;
+            h.capture(&mut slot).unwrap();
+            let old = slot.as_ref().unwrap().extra().unwrap().as_ptr();
+            h.extra_mut().value = 7;
+            h.as_backend_ref().capture(&mut slot).unwrap();
+            let snapshot = slot.as_ref().unwrap();
+            let bytes = snapshot.extra().unwrap();
+            assert_eq!(bytes.as_ptr(), old);
+            assert_eq!(bytes, &[7]);
+            h.extra_mut().fail_restore = true;
+            assert_eq!(h.restore(snapshot), Err(BaryxError::InvalidExtraSnapshot));
+            h.extra_mut().value = 9;
+            h.extra_mut().fail_capture = true;
+            for _ in 0..2 {
+                assert_eq!(h.capture(&mut slot), Err(BaryxError::SectionTooLarge));
+                assert!(slot.is_none());
+            }
+        }
+        #[test]
+        fn failed_extra_shift_restores_world_gameplay_and_origin() {
+            let mut h = faulty_host();
+            let body = h
+                .create_replicated_body(key(), $desc::dynamic_at($vec::Y))
+                .unwrap();
+            let initial = (
+                h.world().body_transform(body),
+                *h.origin(),
+                h.origin().epoch(),
+                h.extra().value,
+                h.state_digest().unwrap(),
+            );
+            h.extra_mut().fail_capture = true;
+            assert_eq!(h.shift_origin($vec::X), Err(BaryxError::SectionTooLarge));
+            assert_eq!(h.extra().restores, 0);
+            h.extra_mut().fail_capture = false;
+            assert_eq!(h.shift_origin($vec::X), Err(BaryxError::OriginShiftFailed));
+            assert_eq!(h.extra().restores, 1);
+            assert_eq!(
+                initial,
+                (
+                    h.world().body_transform(body),
+                    *h.origin(),
+                    h.origin().epoch(),
+                    h.extra().value,
+                    h.state_digest().unwrap()
+                )
+            );
+            h.extra_mut().fail_restore = true;
+            assert_eq!(
+                h.shift_origin($vec::X),
+                Err(BaryxError::RollbackRescueFailed)
+            );
+            assert_eq!(h.world().body_transform(body), initial.0);
+            assert_eq!(*h.origin(), initial.1);
+        }
+        #[test]
+        fn extra_rescue_failure_reaches_session() {
+            use reelback_core::{
+                AbortDisposition, DeterministicSession, NoopTelemetrySink,
+                RepeatLastInputPredictor, RollbackConfig,
+            };
+            let mut h = faulty_host();
+            let mut session =
+                DeterministicSession::new(RollbackConfig::new(1, 0, 4, 0), ()).unwrap();
+            session.initialize(&mut h, 7).unwrap();
+            session.submit_local_input(()).unwrap();
+            h.extra_mut().fail_restore = true;
+            let abort = session
+                .execute_advance(&mut h, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+                .unwrap_err();
+            assert!(matches!(
+                abort.disposition,
+                AbortDisposition::WorldMutated { .. }
+            ));
+            assert!(abort.rescue_failure.is_some());
+            assert_eq!(h.extra().restores, 1);
+        }
+        #[test]
+        fn context_frame_mismatch_precedes_driver_mutation() {
+            let mut h = host();
+            for borrowed in [false, true] {
+                let mut effects = Default::default();
+                let mut ctx = StepContext::new(
+                    BeforeFrame(5),
+                    reelback_core::SimulationPass::Live,
+                    &mut effects,
+                );
+                let result = if borrowed {
+                    h.as_backend_ref().step(BeforeFrame(0), &[], &mut ctx)
+                } else {
+                    h.step(BeforeFrame(0), &[], &mut ctx)
+                };
+                assert_eq!(
+                    result,
+                    Err(BaryxError::StepIndexMismatch {
+                        expected: 0,
+                        actual: 5
+                    })
+                );
+                assert_eq!(h.extra().0, 0);
+                assert_eq!(h.world().step_index(), 0);
+            }
+        }
+        #[test]
+        fn inverted_deadbands_reject_the_whole_policy() {
+            let mut h = host();
+            let original = h.reconcile_thresholds();
+            let policy = ReconcilePolicy {
+                position_snap_threshold: 0.5,
+                rotation_snap_threshold: 0.25,
+                ..Default::default()
+            };
+            for (pos, angle) in [(0.6, 0.), (0., 0.3)] {
+                assert_eq!(
+                    h.set_reconcile_policy(policy, pos, angle, 2., false),
+                    Err(BaryxError::InvalidKinematics)
+                );
+                assert_eq!(h.reconcile_thresholds(), original);
+            }
+        }
+        #[test]
+        fn validate_before_projection_and_classify_before_narrowing() {
+            let mut h = host();
+            h.create_replicated_body(key(), $desc::dynamic_at($vec::X * 100_000.))
+                .unwrap();
+            let mut sample = target();
+            sample.rotation = [0., 0., 0., 1.];
+            sample.position[0] = 100_000.003;
+            h.set_reconcile_policy(
+                ReconcilePolicy {
+                    position_snap_threshold: 0.002,
+                    ..Default::default()
+                },
+                0.,
+                0.,
+                0.,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                h.reconcile_entity(key(), &sample),
+                Ok(NonDestructiveOutcome::RequiresHardRollback)
+            );
+            for i in 0..4 {
+                let mut bad = sample;
+                match i {
+                    0 => bad.position[2] = f64::NAN,
+                    1 => bad.rotation[0] = f32::INFINITY,
+                    2 => bad.linear_velocity[2] = f32::NEG_INFINITY,
+                    _ => bad.angular_velocity[0] = f32::NAN,
+                }
+                assert_eq!(
+                    h.reconcile_entity(key(), &bad),
+                    Err(BaryxError::InvalidKinematics)
+                );
             }
         }
         #[derive(Clone)]
@@ -179,13 +397,10 @@ macro_rules! contracts {
             assert!(h.quarantine().is_quarantined(key()));
         }
         #[test]
-        fn successful_rescue_preserves_the_original_physics_error() {
+        fn successful_rescue_reports_origin_shift_failure() {
             let mut h = host();
             register_failure(h.world_mut(), false);
-            assert_eq!(
-                h.shift_origin($vec::X),
-                Err(BaryxError::Physics(PhysicsError::BinaryCapabilityMissing))
-            );
+            assert_eq!(h.shift_origin($vec::X), Err(BaryxError::OriginShiftFailed));
             assert_eq!(h.extra().0, 0);
         }
         #[test]
@@ -393,10 +608,7 @@ macro_rules! contracts {
             // Fail after the world has started shifting and exercise its before-image rescue.
             register_failure(h.world_mut(), false);
             let before = observe(&h);
-            assert_eq!(
-                h.shift_origin($vec::X),
-                Err(BaryxError::Physics(PhysicsError::BinaryCapabilityMissing))
-            );
+            assert_eq!(h.shift_origin($vec::X), Err(BaryxError::OriginShiftFailed));
             assert_eq!(before, observe(&h));
         }
     };
@@ -700,6 +912,132 @@ mod dim3 {
             .unwrap()
             .q;
         assert!((q.z - 0.09950372).abs() < 1e-6 && (q.w - 0.9950372).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "character")]
+    #[test]
+    fn character_restores_when_position_narrowing_crosses_the_snap_boundary() {
+        use baryx_character::{CharacterSettings3d, CharacterVirtual3d};
+        let mut character =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::X * 100_000.).unwrap();
+        let mut h = host();
+        h.set_reconcile_policy(
+            ReconcilePolicy {
+                position_snap_threshold: 0.006,
+                ..Default::default()
+            },
+            0.,
+            0.,
+            0.,
+            true,
+        )
+        .unwrap();
+        let mut sample = target();
+        sample.rotation = [0., 0., 0., 1.];
+        sample.position[0] = 100_000.005;
+        let mut before = Vec::new();
+        character.capture_state(&mut before);
+        assert_eq!(
+            h.reconcile_character(&mut character, &sample),
+            Ok(NonDestructiveOutcome::RequiresHardRollback)
+        );
+        let mut after = Vec::new();
+        character.capture_state(&mut after);
+        assert_eq!(after, before);
+    }
+
+    #[cfg(feature = "character")]
+    #[test]
+    fn character_uses_target_inverse_at_inclusive_rotation_threshold() {
+        use baryx_3d::Quat;
+        use baryx_character::{CharacterSettings3d, CharacterVirtual3d};
+        let mut character =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::ZERO).unwrap();
+        let current = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
+        character.set_rotation(current).unwrap();
+        let mut sample = target();
+        sample.rotation = [0x3f033dbb, 0x3f08393e, 0x3ef8e0bc, 0x3eeee9b5].map(f32::from_bits);
+        let [x, y, z, w] = sample.rotation;
+        let q = Quat::from_xyzw(x, y, z, w).normalize();
+        let r = q.normalize().canonical_hemisphere().inv_mul(current);
+        let angle = 2. * verim::math::atan2(Vec3::new(r.x, r.y, r.z).length(), r.w.abs());
+        let mut h = host();
+        h.set_reconcile_policy(
+            ReconcilePolicy {
+                rotation_snap_threshold: angle,
+                ..Default::default()
+            },
+            0.,
+            0.,
+            0.,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.reconcile_character(&mut character, &sample),
+            Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart { .. })
+        ));
+        assert_eq!(character.rotation(), q.normalize().canonical_hemisphere());
+    }
+
+    #[cfg(feature = "vehicle")]
+    #[test]
+    fn wheel_only_corrections_bypass_chassis_deadband_and_reject_bad_samples() {
+        use baryx_vehicle::WheelCorrection3d;
+        let (mut h, mut vehicle) = registered_vehicle();
+        let pose = h.world().body_transform(vehicle.chassis()).unwrap();
+        let target = chassis_target(pose, Vec3::ZERO);
+        let mut wheels = [0, 1].map(|i| {
+            let w = vehicle.wheel_state(i).unwrap();
+            WheelCorrection3d {
+                spin_angle: w.spin_angle,
+                angular_velocity: w.angular_velocity,
+                compression: w.compression,
+            }
+        });
+        for i in 0..3 {
+            match i {
+                0 => wheels[1].spin_angle += 0.25,
+                1 => wheels[1].angular_velocity += 2.,
+                _ => wheels[1].compression = 0.1,
+            }
+            assert!(matches!(
+                h.reconcile_vehicle(&mut vehicle, &target, &wheels),
+                Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart { .. })
+            ));
+            let w = vehicle.wheel_state(1).unwrap();
+            assert_eq!(
+                (w.spin_angle, w.angular_velocity, w.compression),
+                (
+                    wheels[1].spin_angle,
+                    wheels[1].angular_velocity,
+                    wheels[1].compression
+                )
+            );
+            assert_eq!(
+                h.reconcile_vehicle(&mut vehicle, &target, &wheels),
+                Ok(NonDestructiveOutcome::SkippedNoOp)
+            );
+        }
+        let before = h.state_digest().unwrap();
+        let states = [0, 1].map(|i| vehicle.wheel_state(i).unwrap());
+        assert!(
+            h.reconcile_vehicle(&mut vehicle, &target, &wheels[..1])
+                .is_err()
+        );
+        for i in 0..4 {
+            let mut bad = wheels;
+            bad[0].spin_angle += 1.;
+            match i {
+                0 => bad[1].spin_angle = f32::NAN,
+                1 => bad[1].angular_velocity = f32::INFINITY,
+                2 => bad[1].compression = f32::NAN,
+                _ => bad[1].compression = -1.,
+            }
+            assert!(h.reconcile_vehicle(&mut vehicle, &target, &bad).is_err());
+            assert_eq!(h.state_digest().unwrap(), before);
+            assert_eq!([0, 1].map(|i| vehicle.wheel_state(i).unwrap()), states);
+        }
     }
     #[cfg(feature = "vehicle")]
     fn chassis_target(pose: baryx_3d::BodyPose3d<Vec3>, linear: Vec3) -> ReconcileKinematics {
