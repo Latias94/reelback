@@ -881,11 +881,19 @@ fn websocket_send_window_reopens_only_after_worker_ack() {
     core.try_send(rejected.message, Timestamp::ZERO).unwrap();
 }
 
+fn wt_connected() -> WorkerEvent {
+    let mut event = ws_connected();
+    if let WorkerEvent::Connected { bulk_streams, .. } = &mut event {
+        *bulk_streams = 2;
+    }
+    event
+}
+
 fn ws_connected() -> WorkerEvent {
     WorkerEvent::Connected {
         bulk_streams: 1,
         max_reliable_message: 65536,
-        max_unreliable_payload: 2048,
+        max_unreliable_payload: 1200,
         preferred_bulk_chunk: 16384,
     }
 }
@@ -1324,8 +1332,7 @@ fn browser_clients_track_visibility_and_worker_goodput() {
         let _ = client.poll_client(start, &mut events, PollBudget::default());
         client.notify_visibility(true, start);
         assert!(!client.take_resync_needed());
-        core.push_worker_event(ws_connected(), start);
-        core.push_worker_event(WorkerEvent::PeerReceivedBytes { bytes: 0 }, start);
+        core.push_worker_event(if WS { ws_connected() } else { wt_connected() }, start);
         for rtt_us in [16_000, 32_000] {
             core.push_worker_event(WorkerEvent::RttSample { rtt_us }, start);
         }
@@ -1354,7 +1361,13 @@ fn browser_clients_track_visibility_and_worker_goodput() {
         assert_eq!(t.queue_delay_us, Some(2000));
         assert_eq!(t.estimated_bandwidth_bps, None);
         assert_eq!(t.acked_bandwidth_bps, None);
-        core.push_worker_event(WorkerEvent::PeerReceivedBytes { bytes: 100 }, now);
+        core.push_worker_event(
+            WorkerEvent::PeerReceivedBytes {
+                bytes: 100,
+                ts_us: 100_000,
+            },
+            start.saturating_add_micros(90_000_000),
+        );
         let client: &mut dyn ClientTransport = &mut core;
         assert_eq!(
             client.telemetry(now).unwrap().acked_bandwidth_bps,
@@ -1387,7 +1400,7 @@ fn stalled_bulk_leaves_interactive_credits() {
     )
     .unwrap();
     let now = Timestamp::ZERO;
-    core.push_worker_event(ws_connected(), now);
+    core.push_worker_event(wt_connected(), now);
     core.try_send(OutboundMessage::reliable_bulk(vec![1]), now)
         .unwrap();
     assert_eq!(
@@ -1417,7 +1430,7 @@ fn hidden_host_ingress_loss_requires_resync_even_before_the_time_threshold() {
     )
     .unwrap();
     let now = Timestamp::ZERO;
-    core.push_worker_event(ws_connected(), now);
+    core.push_worker_event(wt_connected(), now);
     core.notify_visibility(false, now);
     for n in 0..3 {
         core.push_worker_event(
@@ -1431,4 +1444,138 @@ fn hidden_host_ingress_loss_requires_resync_even_before_the_time_threshold() {
     core.notify_visibility(true, now.saturating_add_micros(1));
     assert!(core.take_resync_needed());
     assert!(!core.take_resync_needed());
+}
+
+#[test]
+fn closing_socket_refuses_sends_but_drains_before_canonical_terminal() {
+    let now = Timestamp::ZERO;
+    for reason in [
+        DisconnectReason::RemoteClose(0),
+        DisconnectReason::AuthRejected(403),
+        DisconnectReason::AuthRejected(409),
+        DisconnectReason::AuthRejected(503),
+        DisconnectReason::ServerFull,
+    ] {
+        let mut core =
+            WebSocketWebCore::connect("wss://example.test".into(), vec![], Default::default())
+                .unwrap();
+        core.pop_worker_command();
+        core.push_worker_event(ws_connected(), now);
+        core.push_worker_event(WorkerEvent::WsClosing, now);
+        assert_eq!(
+            core.try_send(OutboundMessage::reliable_ordered(vec![1]), now)
+                .unwrap_err()
+                .error,
+            SendError::Closed
+        );
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::ReliableOrdered,
+                payload: vec![7],
+            },
+            now,
+        );
+        let mut events = vec![];
+        let _ = core.poll_client(now, &mut events, PollBudget::default());
+        assert_eq!(
+            core.pop_worker_command(),
+            Some(WorkerCommand::GrantRxCredit { count: 1 })
+        );
+        core.push_worker_event(WorkerEvent::Disconnected { reason }, now);
+        let _ = core.poll_client(now, &mut events, PollBudget::default());
+        assert!(
+            matches!(events.as_slice(),[ClientTransportEvent::Connected{..},ClientTransportEvent::Message{payload,..},ClientTransportEvent::Disconnected{reason:r}] if payload.as_slice()==[7] && *r==reason)
+        );
+    }
+}
+
+#[test]
+fn fast_evicts_oldest_latest_and_reports_hidden_loss_once() {
+    let now = Timestamp::ZERO;
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig {
+            max_pending_events: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    core.push_worker_event(wt_connected(), now);
+    let mut events = vec![];
+    let _ = core.poll_client(now, &mut events, PollBudget::default());
+    events.clear();
+    for n in 0..2 {
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::UnreliableLatest,
+                payload: vec![n],
+            },
+            now,
+        );
+    }
+    core.notify_visibility(false, now);
+    core.push_worker_event(
+        WorkerEvent::Message {
+            lane: Lane::UnreliableFast,
+            payload: vec![2],
+        },
+        now,
+    );
+    core.notify_visibility(true, now);
+    assert!(core.take_resync_needed());
+    assert!(!core.take_resync_needed());
+    assert_eq!(core.telemetry(now).unwrap().application_drops, 1);
+    let _ = core.poll_client(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(),[ClientTransportEvent::Message{lane:Lane::UnreliableLatest,payload:first,..},ClientTransportEvent::Message{lane:Lane::UnreliableFast,payload:second,..}] if first.as_slice()==[1] && second.as_slice()==[2])
+    );
+}
+
+#[test]
+fn browser_fails_closed_on_oversized_worker_negotiation() {
+    fn check<const WS: bool>(
+        mut core: reelback_webtransport_web::state::BrowserCore<WS>,
+        event: WorkerEvent,
+    ) {
+        core.push_worker_event(event, Timestamp::ZERO);
+        let mut events = vec![];
+        let _ = core.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert!(matches!(
+            events.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::TransportFault(6)
+            }]
+        ));
+    }
+    for (bulk_streams, max_reliable_message, max_unreliable_payload) in [
+        (1, usize::MAX, 1),
+        (1, 1, 1201),
+        (2, usize::MAX, 1),
+        (3, 1, 1),
+    ] {
+        let event = WorkerEvent::Connected {
+            bulk_streams,
+            max_reliable_message,
+            max_unreliable_payload,
+            preferred_bulk_chunk: 1,
+        };
+        if bulk_streams == 1 {
+            check(
+                WebSocketWebCore::connect("ws://example.test".into(), vec![], Default::default())
+                    .unwrap(),
+                event,
+            );
+        } else {
+            check(
+                WebTransportWebCore::connect(
+                    "https://example.test".into(),
+                    vec![],
+                    Default::default(),
+                )
+                .unwrap(),
+                event,
+            );
+        }
+    }
 }

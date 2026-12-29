@@ -39,6 +39,10 @@ impl Queue {
     }
 }
 
+// Allow one half-interval of scheduling jitter even at the fastest probe rate.
+const MIN_PROBE_MS: u64 = 20;
+const RESPONSE_FLOOR_US: u64 = MIN_PROBE_MS * 1000 / 2;
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub(super) rtt: RttEstimator,
@@ -91,7 +95,7 @@ impl Metrics {
     fn allow_response(&mut self, now: Timestamp) -> bool {
         if self
             .last_response
-            .is_some_and(|last| now.saturating_sub(last) < 50_000)
+            .is_some_and(|last| now.saturating_sub(last) < RESPONSE_FLOOR_US)
         {
             return false;
         }
@@ -130,7 +134,7 @@ impl WebRtcSession {
         if interval_ms == 0 || !matches!(self.lifecycle, super::PeerLifecycle::Connected) {
             return false;
         }
-        let interval = interval_ms.max(20).saturating_mul(1000);
+        let interval = interval_ms.max(MIN_PROBE_MS).saturating_mul(1000);
         let next = self
             .metrics
             .next_probe
@@ -203,8 +207,8 @@ fn partial_drain_keeps_write_boundaries_and_response_rate_is_bounded() {
     assert_eq!(queue.telemetry().queued_messages, 0);
     let mut m = Metrics::default();
     assert!(m.allow_response(Timestamp::ZERO));
-    assert!(!m.allow_response(Timestamp::from_micros(49_999)));
-    assert!(m.allow_response(Timestamp::from_micros(50_000)));
+    assert!(!m.allow_response(Timestamp::from_micros(RESPONSE_FLOOR_US - 1)));
+    assert!(m.allow_response(Timestamp::from_micros(RESPONSE_FLOOR_US)));
     for lost in [true, true, false, true, true, true, false] {
         m.outcome(lost);
     }

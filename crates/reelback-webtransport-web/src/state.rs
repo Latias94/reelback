@@ -50,7 +50,7 @@ pub struct WebTransportWebConfig {
     pub max_pending_events: usize,
     /// Worker-side QUIC keepalive datagram interval in milliseconds (runs independent of rAF).
     pub keepalive_interval_ms: u32,
-    /// Reliable stream write-progress timeout in milliseconds.
+    /// Write-progress timeout for each reliable stream and the datagram writer in milliseconds.
     pub write_stall_timeout_ms: u32,
     /// Cumulative deadline for establishing all streams, in milliseconds.
     pub handshake_timeout_ms: u32,
@@ -141,7 +141,7 @@ pub struct WebSocketWebConfig {
     pub max_unreliable_payload: usize,
     /// Preferred chunk size advertised to the host.
     pub preferred_bulk_chunk: usize,
-    /// Shed replaceable snapshots at this WebSocket bufferedAmount threshold.
+    /// Hold only the newest snapshot while WebSocket bufferedAmount reaches this threshold.
     pub ws_backpressure_bytes: usize,
     /// Maximum time without write progress before closing a stalled socket. Zero uses 5000 ms.
     pub ws_write_stall_timeout_ms: u32,
@@ -336,7 +336,7 @@ pub enum WorkerCommand {
         preferred_bulk_chunk: usize,
         /// Worker-side keepalive ping interval in milliseconds.
         keepalive_interval_ms: u32,
-        /// Reliable stream write-progress timeout in milliseconds.
+        /// Write-progress timeout for each reliable stream and the datagram writer in milliseconds.
         write_stall_timeout_ms: u32,
         /// Overall handshake deadline.
         handshake_timeout_ms: u32,
@@ -415,10 +415,14 @@ pub enum WorkerEvent {
         /// Raw payload bytes.
         payload: Vec<u8>,
     },
+    /// The socket closed but previously received messages are still draining.
+    WsClosing,
     /// Peer-reported WT payload watermark, independent of Worker write completion.
     PeerReceivedBytes {
         /// Cumulative payload bytes received by the peer.
         bytes: u64,
+        /// Worker monotonic microseconds since connection establishment.
+        ts_us: u64,
     },
     /// Updated keepalive datagram RTT sample in microseconds.
     RttSample {
@@ -472,6 +476,8 @@ pub struct BrowserCore<const WS: bool> {
     max_pending_events: usize,
     pub(crate) max_outbound_commands: usize,
     lifecycle: SessionLifecycle,
+    ws_closing: bool,
+    queued_latest: usize,
     negotiated_bulk_streams: u8,
     capabilities: TransportCapabilities,
     limits: PayloadLimits,
@@ -481,7 +487,6 @@ pub struct BrowserCore<const WS: bool> {
     rtt: RttEstimator,
     min_rtt_us: Option<u64>,
     goodput: GoodputEstimator,
-    host_now: Option<Timestamp>,
     client_events: Vec<TransportEvent>,
     tx_bytes: u64,
     rx_bytes: u64,
@@ -613,6 +618,8 @@ impl<const WS: bool> BrowserCore<WS> {
             max_pending_events,
             max_outbound_commands,
             lifecycle: SessionLifecycle::Connecting,
+            ws_closing: false,
+            queued_latest: 0,
             negotiated_bulk_streams,
             capabilities,
             limits,
@@ -621,7 +628,6 @@ impl<const WS: bool> BrowserCore<WS> {
             rtt: RttEstimator::default(),
             min_rtt_us: None,
             goodput: GoodputEstimator::default(),
-            host_now: None,
             client_events: Vec::new(),
             tx_bytes: 0,
             rx_bytes: 0,
@@ -638,11 +644,6 @@ impl<const WS: bool> BrowserCore<WS> {
         self.negotiated_bulk_streams
     }
 
-    fn observe_time(&mut self, now: Timestamp) {
-        let now = self.host_now.map_or(now, |prior| prior.max(now));
-        self.host_now = Some(now);
-    }
-
     pub(crate) fn notify_page_visibility(&mut self, visible: bool, now: Timestamp) {
         let next = if visible {
             PageVisibility::Visible
@@ -654,7 +655,6 @@ impl<const WS: bool> BrowserCore<WS> {
 
     /// Updates browser tab visibility and enqueues [`WorkerCommand::SetVisibility`] when changed.
     pub fn set_visibility(&mut self, visibility: PageVisibility, now: Timestamp) {
-        self.observe_time(now);
         self.apply_visibility(visibility, now);
     }
 
@@ -709,7 +709,12 @@ impl<const WS: bool> BrowserCore<WS> {
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<Option<OutboundMessage>, RejectedMessage> {
-        self.observe_time(now);
+        if self.ws_closing {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::Closed,
+            });
+        }
         if self.lifecycle != SessionLifecycle::Connected {
             return Err(RejectedMessage {
                 message,
@@ -774,11 +779,26 @@ impl<const WS: bool> BrowserCore<WS> {
     /// session was already closed (in which case callers must NOT post acks back to a terminated
     /// worker).
     pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
-        self.observe_time(now);
         self.process_worker_event(event, now)
     }
 
-    // Wasm callbacks have no host timestamp. Only explicit host calls advance the clock.
+    // Return port credits synchronously in the callback, even when the host is not polling.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn handle_callback(&mut self, event: WorkerEvent) -> Option<&'static str> {
+        let ack = match &event {
+            WorkerEvent::Message { lane, .. } if !WS && lane.is_unreliable() => "fast_ack",
+            WorkerEvent::PeerReceivedBytes { .. } if !WS => "feedback_ack",
+            WorkerEvent::PayloadLimitsChanged { .. } if !WS => "mtu_ack",
+            _ => {
+                self.process_worker_event(event, Timestamp::ZERO);
+                return None;
+            }
+        };
+        self.process_worker_event(event, Timestamp::ZERO)
+            .then_some(ack)
+    }
+
+    // Wasm callbacks have no host timestamp. Feedback uses only the Worker clock.
     pub(crate) fn process_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
             return false;
@@ -793,25 +813,27 @@ impl<const WS: bool> BrowserCore<WS> {
                 if !matches!(self.lifecycle, SessionLifecycle::Connecting) {
                     return true;
                 }
-                if WS && (max_reliable_message == 0 || max_unreliable_payload == 0) {
+                if max_reliable_message == 0
+                    || max_reliable_message > self.limits.max_reliable_message
+                    || (WS
+                        && (bulk_streams != 1
+                            || max_unreliable_payload == 0
+                            || max_unreliable_payload > self.limits.max_unreliable_payload))
+                    || (!WS && !(2..=self.negotiated_bulk_streams).contains(&bulk_streams))
+                {
                     self.fail_closed(DisconnectReason::TransportFault(6));
                     return true;
                 }
                 self.lifecycle = SessionLifecycle::Connected;
-                let effective_max_rel = max_reliable_message.min(self.limits.max_reliable_message);
-
-                let max_unreliable_payload = if WS {
-                    max_unreliable_payload.min(self.limits.max_unreliable_payload)
-                } else {
-                    self.negotiated_bulk_streams = clamp_bulk_streams(bulk_streams);
-                    if max_unreliable_payload == 0 {
-                        self.capabilities.unreliable = UnreliableCapability::Unsupported;
-                    }
-                    max_unreliable_payload
-                };
+                // Feedback timestamps are relative to the Worker's connection instant.
+                self.goodput.anchor_baseline(0, 0, Timestamp::ZERO);
+                self.negotiated_bulk_streams = bulk_streams;
+                if max_unreliable_payload == 0 {
+                    self.capabilities.unreliable = UnreliableCapability::Unsupported;
+                }
                 self.limits = PayloadLimits {
                     max_unreliable_payload,
-                    max_reliable_message: effective_max_rel,
+                    max_reliable_message,
                     preferred_bulk_chunk,
                     revision: 1,
                 };
@@ -868,12 +890,15 @@ impl<const WS: bool> BrowserCore<WS> {
                         .push_latest_limits(self.session_id, self.limits);
                 }
             }
-            WorkerEvent::PeerReceivedBytes { bytes } => {
+            WorkerEvent::WsClosing => {
+                self.ws_closing = WS && self.lifecycle == SessionLifecycle::Connected;
+            }
+            WorkerEvent::PeerReceivedBytes { bytes, ts_us } => {
                 if !WS && self.lifecycle == SessionLifecycle::Connected {
                     self.goodput.observe_confirmed(
                         bytes,
                         self.tx_bytes,
-                        self.host_now.unwrap_or(now),
+                        Timestamp::from_micros(ts_us),
                     );
                 }
             }
@@ -905,6 +930,7 @@ impl<const WS: bool> BrowserCore<WS> {
     }
 
     fn reset_ingress(&mut self) {
+        self.queued_latest = 0;
         self.pending_events =
             BoundedEventQueue::new(self.max_pending_events, self.max_pending_events, 2);
     }
@@ -928,14 +954,19 @@ impl<const WS: bool> BrowserCore<WS> {
                 self.fail_closed(DisconnectReason::TransportFault(22));
                 return false;
             }
-            if message.lane.is_unreliable() {
+            if message.lane.is_unreliable()
+                && (message.lane.is_replaceable() || self.queued_latest == 0)
+            {
                 self.record_ingress_drop();
                 return false;
             }
         }
+        let latest = message.lane.is_replaceable();
         match self.pending_events.push_message(message, window) {
             Ok(evicted) => {
-                if evicted.is_some() {
+                self.queued_latest += usize::from(latest);
+                if let Some(victim) = evicted {
+                    self.queued_latest -= usize::from(victim.lane.is_replaceable());
                     self.record_ingress_drop();
                 }
                 true
@@ -982,7 +1013,7 @@ impl<const WS: bool> BrowserCore<WS> {
             | DisconnectReason::RemoteClose(c)
             | DisconnectReason::AuthRejected(c)
             | DisconnectReason::TransportFault(c) => c,
-            DisconnectReason::ServerFull => 503,
+            DisconnectReason::ServerFull => reelback_core::SERVER_FULL_CODE,
             DisconnectReason::TimedOut => 0,
         };
         self.outbound_commands
@@ -997,7 +1028,6 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
         events: &mut Vec<reelback_core::ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.observe_time(now);
         let mut batch = core::mem::take(&mut self.client_events);
         batch.clear();
         let outcome = self.pending_events.drain_with_budget(budget, &mut batch);
@@ -1007,6 +1037,7 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
                 if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
                     m.received_at = now;
                 }
+                self.queued_latest -= usize::from(m.lane.is_replaceable());
                 if WS || m.lane.is_reliable() {
                     drained_reliable = drained_reliable.saturating_add(1);
                 }
@@ -1073,9 +1104,7 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
         })
     }
 
-    fn flush(&mut self, now: Timestamp) {
-        self.observe_time(now);
-    }
+    fn flush(&mut self, _now: Timestamp) {}
 
     fn disconnect(&mut self, reason: DisconnectReason) {
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
@@ -1097,6 +1126,52 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
 mod tests {
     use super::*;
     use reelback_core::ClientTransport;
+    #[test]
+    fn feedback_credits_and_worker_time_are_independent_of_host_polling()
+    -> Result<(), WebTransportWebError> {
+        let mut core = WebTransportWebCore::connect(
+            "https://example.test".into(),
+            Vec::new(),
+            Default::default(),
+        )?;
+        core.pop_worker_command();
+        core.handle_callback(WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 1024,
+            max_unreliable_payload: 1200,
+            preferred_bulk_chunk: 1024,
+        });
+        let host = Timestamp::from_millis(100_000);
+        core.set_visibility(PageVisibility::Hidden, host);
+        core.pop_worker_command();
+        core.record_dispatched(Lane::ReliableOrdered, 256);
+        core.handle_callback(WorkerEvent::TxAck {
+            lane: Lane::ReliableOrdered,
+            bytes: 256,
+            delivered: true,
+        });
+        for (bytes, ts_us) in [(1, 1_000), (256, 256_000)] {
+            assert_eq!(
+                core.handle_callback(WorkerEvent::PeerReceivedBytes { bytes, ts_us }),
+                Some("feedback_ack")
+            );
+        }
+        assert_eq!(
+            core.telemetry(host).and_then(|t| t.acked_bandwidth_bps),
+            Some(8000)
+        );
+        assert_eq!(core.pop_worker_command(), None);
+        core.disconnect(DisconnectReason::LocalClose(0));
+        assert_eq!(
+            core.handle_callback(WorkerEvent::PeerReceivedBytes {
+                bytes: 256,
+                ts_us: 300_000
+            }),
+            None
+        );
+        Ok(())
+    }
+
     #[test]
     fn ipc_post_commits_only_on_success_and_fault_is_terminal() -> Result<(), WebTransportWebError>
     {

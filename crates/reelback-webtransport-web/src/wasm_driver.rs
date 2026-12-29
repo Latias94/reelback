@@ -124,18 +124,8 @@ impl<const WS: bool> BrowserDriver<WS> {
         let worker_rx = worker.clone();
         let on_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
             if let Some(parsed) = parse_worker_event(&ev.data()) {
-                let ack = match &parsed {
-                    WorkerEvent::Message {
-                        lane: Lane::UnreliableFast | Lane::UnreliableLatest,
-                        ..
-                    } if !WS => Some("fast_ack"),
-                    WorkerEvent::PayloadLimitsChanged { .. } => Some("mtu_ack"),
-                    _ => None,
-                };
                 let mut state = core_rx.borrow_mut();
-                let handled = state.process_worker_event(parsed, Timestamp::ZERO);
-                if handled
-                    && let Some(ack) = ack
+                if let Some(ack) = state.handle_callback(parsed)
                     && worker_rx.post_message(&JsValue::from_str(ack)).is_err()
                 {
                     state.ipc_failed();
@@ -520,9 +510,9 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
     let kind = get_str(data, "type")?;
     match kind.as_str() {
         "connected" => Some(WorkerEvent::Connected {
-            bulk_streams: get_u64(data, "bulkStreams")? as u8,
-            max_reliable_message: get_u64(data, "maxReliable")? as usize,
-            max_unreliable_payload: get_u64(data, "maxUnreliable")? as usize,
+            bulk_streams: u8::try_from(get_u64(data, "bulkStreams")?).unwrap_or(0),
+            max_reliable_message: usize::try_from(get_u64(data, "maxReliable")?).unwrap_or(0),
+            max_unreliable_payload: usize::try_from(get_u64(data, "maxUnreliable")?).unwrap_or(0),
             preferred_bulk_chunk: get_u64(data, "preferredBulkChunk")? as usize,
         }),
         "message" => {
@@ -540,7 +530,9 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
         "payload_limits_changed" => Some(WorkerEvent::PayloadLimitsChanged {
             max_unreliable_payload: get_u64(data, "maxUnreliable")? as usize,
         }),
+        "ws_closing" => Some(WorkerEvent::WsClosing),
         "rx_bytes_ack" => Some(WorkerEvent::PeerReceivedBytes {
+            ts_us: get_u64(data, "tsUs")?,
             bytes: u64::try_from(Reflect::get(data, &JsValue::from_str("bytes")).ok()?).ok()?,
         }),
         "tx_ack" => Some(WorkerEvent::TxAck {
@@ -557,9 +549,16 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
         "hidden_coalesced" => Some(WorkerEvent::HiddenCoalesced),
         "disconnected" => {
             let sub = get_str(data, "kind").unwrap_or_default();
-            let code = get_u64(data, "code").unwrap_or(0) as u16;
+            let code = u16::try_from(get_u64(data, "code").unwrap_or(0)).unwrap_or(0);
             let reason = match sub.as_str() {
-                "server_full" => DisconnectReason::ServerFull,
+                "server_full"
+                    if code == reelback_core::SERVER_FULL_CODE
+                        && get_str(data, "marker")
+                            .as_deref()
+                            .is_some_and(reelback_core::is_server_full_close_reason) =>
+                {
+                    DisconnectReason::ServerFull
+                }
                 "auth_rejected" => DisconnectReason::AuthRejected(code),
                 "timed_out" => DisconnectReason::TimedOut,
                 "local_close" => DisconnectReason::LocalClose(code),

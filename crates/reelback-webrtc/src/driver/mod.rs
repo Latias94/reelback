@@ -67,7 +67,8 @@ pub struct WebRtcConfig {
     /// Shared inbound event capacity (at least four). Disconnects are accounted separately.
     /// When retained messages block the queue, active sessions have one extra slot each.
     pub max_pending_events: usize,
-    /// Statistics interval in milliseconds. Zero disables periodic stats and probes.
+    /// Statistics interval in milliseconds. Active probes have a 20 ms minimum interval.
+    /// Zero disables periodic stats and probes.
     pub stats_interval_ms: u64,
 }
 
@@ -237,6 +238,11 @@ pub(super) enum PeerLifecycle {
         pending_accept: Option<PendingServerAccept>,
     },
     Connected,
+    PendingReject {
+        reason: reelback_core::DisconnectReason,
+        frame: Vec<u8>,
+        deadline: Option<Timestamp>,
+    },
     Rejecting {
         reason: reelback_core::DisconnectReason,
         close_at: Timestamp,
