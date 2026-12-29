@@ -116,6 +116,11 @@ pub struct ReconnectPolicy {
     pub max_backoff_us: u64,
     /// Additional cycles after cycle zero. `Some(0)` tries every candidate once,
     /// `Some(5)` permits six cycles in total, and `None` retries indefinitely.
+    ///
+    /// Exception: when parallel Happy Eyeballs racing causes a transient rival
+    /// [`crate::DUPLICATE_PEER_DISCONNECT_CODE`] (`409`) collision, [`FallbackTransportDriver`]
+    /// performs at most one bounded sequential recovery cycle (respecting [`Self::max_backoff_us`])
+    /// without consuming a retry cycle.
     pub max_cycles: Option<u32>,
     /// Symmetric jitter amplitude in thousandths, validated in `0..=500`.
     pub jitter_permille: u16,
@@ -135,7 +140,9 @@ pub struct ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// Tries the candidate list once with Happy Eyeballs racing and no subsequent retry cycles.
+    /// Tries the candidate list once with Happy Eyeballs racing and no subsequent retry cycles
+    /// (aside from at most one bounded sequential recovery pass if a Happy Eyeballs rival race
+    /// collides with [`crate::DUPLICATE_PEER_DISCONNECT_CODE`]).
     #[must_use]
     pub const fn no_reconnect() -> Self {
         Self {
@@ -434,10 +441,10 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
     }
 
     fn enter_rival_409_recovery(&mut self, now: Timestamp) {
-        let delay = self
-            .policy
-            .initial_backoff_us
-            .clamp(50_000, DEFAULT_STAGGER_DELAY_US);
+        let max = self.policy.max_backoff_us;
+        let low = 50_000u64.min(max);
+        let high = DEFAULT_STAGGER_DELAY_US.min(max);
+        let delay = self.policy.initial_backoff_us.clamp(low, high);
         self.force_sequential_cycle = true;
         self.state = Backoff {
             until: now.saturating_add_micros(delay),
@@ -777,28 +784,30 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 let mut terminal_reason: Option<DisconnectReason> = None;
                 let mut failed_reason: Option<DisconnectReason> = None;
                 let mut trailing_events: Vec<ClientTransportEvent> = Vec::new();
-                let mut same_batch_rival_409 = false;
+                let mut same_batch_rival_failure: Option<DisconnectReason> = None;
 
                 for ev in scratch.drain(..) {
                     if winner_connected.is_some() {
-                        // Only absorb a same-batch `DUPLICATE_PEER (409)` without promoting when
-                        // ZERO application messages arrived and a rival race was active; any
-                        // candidate that already delivered business messages commits identically
+                        // When a sibling Happy Eyeballs candidate is still racing and ZERO
+                        // application messages arrived on this candidate, absorb any same-batch
+                        // retryable failure (or rival `DUPLICATE_PEER (409)`) without promoting
+                        // this dead candidate and cancelling the healthy rival. Once any business
+                        // message arrives (or on non-retryable closes), commit identically
                         // regardless of PollBudget batching!
                         if has_rivals
                             && trailing_events
                                 .iter()
                                 .all(|e| !matches!(e, ClientTransportEvent::Message { .. }))
-                            && matches!(
-                                ev,
-                                ClientTransportEvent::Disconnected {
-                                    reason: DisconnectReason::AuthRejected(
-                                        DUPLICATE_PEER_DISCONNECT_CODE
+                            && let ClientTransportEvent::Disconnected { reason } = ev
+                            && (reason.is_retryable()
+                                || reason
+                                    == DisconnectReason::AuthRejected(
+                                        DUPLICATE_PEER_DISCONNECT_CODE,
                                     )
-                                }
-                            )
+                                || (self.policy.retry_on_remote_close
+                                    && matches!(reason, DisconnectReason::RemoteClose(_))))
                         {
-                            same_batch_rival_409 = true;
+                            same_batch_rival_failure = Some(reason);
                             break;
                         }
                         trailing_events.push(ev);
@@ -826,10 +835,9 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     }
                 }
 
-                if same_batch_rival_409 {
+                if let Some(reason) = same_batch_rival_failure {
                     winner_connected = None;
                     trailing_events.clear();
-                    let reason = DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
                     self.last_failure = Some(reason);
                     failed_reason = Some(reason);
                 }

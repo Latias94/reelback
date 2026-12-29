@@ -2134,3 +2134,98 @@ fn steam_rejects_oversized_handshake_ok() {
         ));
     }
 }
+
+#[test]
+fn close_all_sessions_retires_rejecting_and_connected_steam_sessions_unconditionally() {
+    use reelback_core::{ClientTransport, SessionId};
+    let net = MockGnsNetwork::new();
+    let sb = net.create_backend();
+    let cb1 = net.create_backend();
+    let cb2 = net.create_backend();
+    net.connect(&sb, &cb1, Default::default());
+    net.connect(&sb, &cb2, Default::default());
+    let mut server =
+        GnsTransportDriver::new_server(sb.clone(), Default::default(), |_: &[u8]| Ok(PeerId(1)))
+            .unwrap();
+    let mut c1 = GnsClientDriver::new(cb1, Default::default(), vec![]).unwrap();
+    let mut c2 = GnsClientDriver::new(cb2, Default::default(), vec![]).unwrap();
+    let now = Timestamp::ZERO;
+    let budget = PollBudget::default();
+    let _ = c1.poll_client(now, &mut vec![], budget);
+    let _ = c2.poll_client(now, &mut vec![], budget);
+    let mut se = vec![];
+    let _ = server.poll(now, &mut se, budget);
+    let _ = c1.poll_client(now, &mut vec![], budget);
+    let _ = c2.poll_client(now, &mut vec![], budget);
+    let sids: Vec<SessionId> = se
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sids.len(), 2);
+    // Saturate c1 receiver queue so server rejection enters Rejecting (BufferFull).
+    for i in 0..=255u8 {
+        server
+            .try_send(sids[0], OutboundMessage::reliable_ordered(vec![i]), now)
+            .unwrap();
+    }
+    server.disconnect(sids[0], DisconnectReason::AuthRejected(403));
+    assert_eq!(server.session_count(), 2);
+    // Unconditional teardown via close_all_sessions (even with ServerFull reason!) MUST retire
+    // BOTH the Rejecting session AND the Connected session with zero leaked links!
+    server.close_all_sessions(DisconnectReason::ServerFull);
+    assert_eq!(server.session_count(), 0);
+    assert_eq!(sb.active_link_count(), 0);
+}
+
+#[test]
+fn retry_control_multi_pass_poll_never_reports_blocked_min_bytes_within_caller_budget() {
+    use reelback_core::ClientTransport;
+    let net = MockGnsNetwork::new();
+    let sb = net.create_backend();
+    let cb1 = net.create_backend();
+    let cb2 = net.create_backend();
+    let cb3 = net.create_backend();
+    net.connect(&sb, &cb1, Default::default());
+    net.connect(&sb, &cb2, Default::default());
+    net.connect(&sb, &cb3, Default::default());
+    let mut server =
+        GnsTransportDriver::new_server(sb, Default::default(), |_: &[u8]| Ok(PeerId(1))).unwrap();
+    let mut c1 = GnsClientDriver::new(cb1, Default::default(), vec![]).unwrap();
+    let mut c2 = GnsClientDriver::new(cb2, Default::default(), vec![]).unwrap();
+    let mut c3 = GnsClientDriver::new(cb3, Default::default(), vec![]).unwrap();
+    let now = Timestamp::ZERO;
+    let full = PollBudget::default();
+    for c in [&mut c1, &mut c2, &mut c3] {
+        let _ = c.poll_client(now, &mut vec![], full);
+    }
+    let mut se = vec![];
+    let _ = server.poll(now, &mut se, full);
+    for c in [&mut c1, &mut c2, &mut c3] {
+        let _ = c.poll_client(now, &mut vec![], full);
+    }
+    // Queue 80B + 50B messages from c2, plus disconnects from c1 and c3.
+    c2.try_send(OutboundMessage::reliable_ordered(vec![1; 80]), now)
+        .unwrap();
+    c2.try_send(OutboundMessage::reliable_ordered(vec![2; 50]), now)
+        .unwrap();
+    c1.disconnect(DisconnectReason::LocalClose(1));
+    c3.disconnect(DisconnectReason::LocalClose(3));
+    se.clear();
+    let out = server.poll(
+        now,
+        &mut se,
+        PollBudget {
+            max_events: 10,
+            max_bytes: 100,
+        },
+    );
+    assert!(
+        out.blocked_event_min_bytes.is_none_or(|b| b > 100),
+        "blocked_event_min_bytes must strictly exceed caller budget (100), got {:?}",
+        out.blocked_event_min_bytes
+    );
+    assert!(out.has_pending_work);
+}

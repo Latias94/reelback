@@ -202,7 +202,7 @@ test('WT rejects malformed and wrong-lane post-connect rejection frames', async 
   }
 });
 
-test('WT stream EOF and reset let the transport close reason win for up to 25 ms', async () => {
+test('WT stream EOF and reset let the transport close reason win for up to 300 ms', async () => {
   for (const [action, info, kind, code, fallback, faultCode] of [
     ['end', { reason: 'AUTH:409' }, 'auth_rejected', 409, 'remote_close', 0],
     ['reset', { closeCode: 7 }, 'remote_close', 7, 'transport_fault', 12],
@@ -212,7 +212,7 @@ test('WT stream EOF and reset let the transport close reason win for up to 25 ms
       await f.connected;
       f.streams[1][action]();
       await settle();
-      f.advance(24);
+      f.advance(299);
       assert.equal(f.of('disconnected').length, 0);
       if (timeout) f.advance(1);
       f.resolveClosed(info);
@@ -224,7 +224,7 @@ test('WT stream EOF and reset let the transport close reason win for up to 25 ms
   }
 });
 
-function socketFixture({ url = 'ws://example.test', transport, openAt = 0, wsWriteStallTimeoutMs, maxOutboundCommands } = {}) {
+function socketFixture({ url = 'ws://example.test', transport, openAt = 0, wsWriteStallTimeoutMs, maxOutboundCommands, wsBackpressureBytes = 1024 } = {}) {
   const posted = [], writes = [], closes = [];
   const ws = {
     bufferedAmount: 0,
@@ -247,7 +247,7 @@ function socketFixture({ url = 'ws://example.test', transport, openAt = 0, wsWri
   });
   dispatch({ type: 'connect', url, transport, wsWriteStallTimeoutMs, maxOutboundCommands,
     handshakeTimeoutMs: 100, initialRxCredits: 1, preferredBulkChunk: 16,
-    maxReliable: 65536, maxUnreliable: 1200, wsBackpressureBytes: 1024, authPayload: bytes('abcd').buffer });
+    maxReliable: 65536, maxUnreliable: 1200, wsBackpressureBytes, authPayload: bytes('abcd').buffer });
   assert.equal(ws.binaryType, 'arraybuffer');
   now = openAt;
   ws.onopen();
@@ -836,7 +836,7 @@ test('WT exchanges cumulative payload watermarks without losing u64 precision', 
 test('WT and WS preserve server full across handshake and close', async () => {
   const response = '0000000b0301f746554c4c3a353033';
   const a = fixture({response}), b = fixture(), c = socketFixture(), d = socketFixture();
-  await a.connected; await b.connected; b.resolveClosed({reason:'FULL:503'});
+  await a.connected; await b.connected; b.resolveClosed({closeCode:503,reason:'FULL:503'});
   c.feed(response.slice(8)); d.feed(wsOk); d.ws.onclose({code:4503,reason:'FULL:503'}); await settle();
   for (const f of [a,b,c,d]) assert.deepEqual(f.of('disconnected'), [{type:'disconnected',kind:'server_full',code:503,marker:'FULL:503'}]);
 });
@@ -888,11 +888,11 @@ test('WT reliable progress extends the timer only for the stream that advanced',
 
 test('WT handshake FIN/reset allow a delayed application close to win', async () => {
   for (const action of ['end', 'reset']) {
-    for (const [reason, kind, code] of [['FULL:503','server_full',503], ['AUTH:403','auth_rejected',403]]) {
+    for (const [info, kind, code] of [[{ closeCode: 503, reason: 'FULL:503' },'server_full',503], [{ reason: 'AUTH:403' },'auth_rejected',403]]) {
       const f = fixture({ response: null });
       await settle(); f.streams[0][action](); await settle(); f.advance(24);
       assert.equal(f.closes, 0);
-      f.resolveClosed({ reason }); await settle(); f.advance(1);
+      f.resolveClosed(info); await settle(); f.advance(1);
       assert.deepEqual(f.of('disconnected'), [terminal(kind, code)]);
     }
     const f = fixture({ response: null }); await settle(); f.streams[0][action]();
@@ -1002,4 +1002,75 @@ test('delayed WT close code supersedes a sibling FIN even if Ordered stays block
   f.advance(30); f.resolveClosed({closeCode:17}); await settle();
   assert.equal(f.closes,0); f.advance(5000);
   assert.deepEqual(f.of('disconnected'),[terminal('remote_close',17)]);
+});
+
+test('WT and WS close events require matching 503/4503 code alongside FULL:503 marker', async () => {
+  for (const [info, expected] of [
+    [{ closeCode: 403, reason: 'FULL:503' }, terminal('remote_close', 403)],
+    [{ closeCode: 0, reason: 'FULL:503' }, terminal('remote_close', 0)],
+    [{ reason: 'FULL:503' }, terminal('remote_close', 0)],
+    [{ closeCode: 503, reason: 'FULL:503' }, terminal('server_full', 503)],
+  ]) {
+    const f = fixture(); await f.connected;
+    f.resolveClosed(info); await settle();
+    assert.deepEqual(f.of('disconnected'), [expected]);
+  }
+  for (const [code, expected] of [
+    [4403, terminal('remote_close', 403)],
+    [1000, terminal('remote_close', 0)],
+    [1006, terminal('transport_fault', 1)],
+    [4503, terminal('server_full', 503)],
+  ]) {
+    const ws = socketFixture(); ws.feed(wsOk);
+    ws.ws.onclose({ code, reason: 'FULL:503' });
+    assert.deepEqual(ws.of('disconnected'), [expected]);
+  }
+});
+
+test('WS zero backpressure drops Latest cleanly without timing out idle session', async () => {
+  const f = socketFixture({ wsBackpressureBytes: 0, wsWriteStallTimeoutMs: 50 });
+  f.feed(wsOk);
+  await f.send(1);
+  assert.deepEqual(f.of('tx_ack'), [{ type: 'tx_ack', lane: 1, bytes: 2, delivered: false }]);
+  assert.equal(f.of('app_drop').length, 1);
+  assert.equal(f.tick, undefined);
+  f.setNow(1000);
+  assert.deepEqual(f.of('disconnected'), []);
+  await f.send(4);
+  assert.equal(f.of('tx_ack').at(-1).delivered, true);
+});
+
+test('WT writeStallTimeoutMs bounds datagramWriter.ready wait and clears on item expiry', async () => {
+  // 1. Deadline-free Fast waiting on never-resolving ready times out at 50ms with one tx_ack.
+  const f = fixture({ writeStallTimeoutMs: 50 });
+  const writer1 = { desiredSize: 0, ready: new Promise(() => {}), write() {}, abort() {} };
+  f.datagrams.writable.getWriter = () => writer1;
+  await f.connected;
+  f.dispatch({ type: 'send', lane: 0, payload: bytes('aa').buffer });
+  await settle();
+  f.advance(49); assert.deepEqual(f.of('disconnected'), []);
+  f.advance(1); await settle();
+  assert.deepEqual(f.of('tx_ack'), [{ type: 'tx_ack', lane: 0, bytes: 1, delivered: false }]);
+  assert.deepEqual(f.of('disconnected'), [terminal('timed_out', 0)]);
+
+  // 2. Expiring the only queued Fast cancels the ready wait so no spurious stall timeout fires.
+  const f2 = fixture({ writeStallTimeoutMs: 50 });
+  const writer2 = { desiredSize: 0, ready: new Promise(() => {}), write() {}, abort() {} };
+  f2.datagrams.writable.getWriter = () => writer2;
+  await f2.connected;
+  f2.dispatch({ type: 'send', lane: 0, payload: bytes('bb').buffer, remainingMs: 5 });
+  await settle();
+  f2.advance(6); await settle();
+  assert.deepEqual(f2.of('tx_ack'), [{ type: 'tx_ack', lane: 0, bytes: 1, delivered: false }]);
+  f2.advance(200); await settle();
+  assert.deepEqual(f2.of('disconnected'), []);
+});
+
+test('WT sibling FIN waits 300ms for delayed APPLICATION_CLOSE even when Ordered is idle', async () => {
+  const f = fixture(); await f.connected;
+  f.streams[2].end(); await settle();
+  f.advance(120);
+  assert.deepEqual(f.of('disconnected'), []);
+  f.resolveClosed({ closeCode: 403, reason: 'AUTH:403' }); await settle();
+  assert.deepEqual(f.of('disconnected'), [terminal('auth_rejected', 403)]);
 });

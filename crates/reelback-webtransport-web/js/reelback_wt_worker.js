@@ -355,7 +355,9 @@ function createWorkerRuntime({
       postMessage(sample);
     }
 
-    // A sibling FIN can race the Ordered reader while it is parked on host credit.
+    // A sibling FIN can race the Ordered reader while it is parked on host credit, or arrive ahead
+    // of a server's rejection flush + APPLICATION_CLOSE (align initial grace with Native 300ms).
+    const STREAM_CLOSE_GRACE_MS = 300;
     function streamClosed(kind, code) {
       if (closed || closeTimer !== null) return;
       const deadline = nowMs() + 5000;
@@ -363,18 +365,18 @@ function createWorkerRuntime({
         if ((orderedBlocked || orderedReader?.availableBytes) && nowMs() < deadline) {
           closeTimer = setTimeout(check, Math.min(25, deadline - nowMs()));
         } else if (transportClose) {
-          cleanupAndNotify(transportClose.kind, transportClose.code);
+          cleanupAndNotify(transportClose.kind, transportClose.code, transportClose.marker);
         } else cleanupAndNotify(kind, code);
       }
-      closeTimer = setTimeout(check, 25);
+      closeTimer = setTimeout(check, STREAM_CLOSE_GRACE_MS);
     }
 
-    function transportEnded(kind, code) {
+    function transportEnded(kind, code, marker) {
       if (orderedBlocked || orderedReader?.availableBytes) {
-        transportClose = { kind, code };
+        transportClose = { kind, code, marker };
         return streamClosed(kind, code);
       }
-      cleanupAndNotify(kind, code);
+      cleanupAndNotify(kind, code, marker);
     }
 
     function reserveRxSlot(lane) {
@@ -578,8 +580,26 @@ function createWorkerRuntime({
       if (activeDatagram && kind === "timed_out") {
         postMessage({ type: "tx_ack", lane: activeDatagram.lane, bytes: activeDatagram.bytes, delivered: false });
       }
-      for (const item of outboundFast.splice(0)) finishPending(item);
-      if (pendingOutboundLatest) finishPending(pendingOutboundLatest);
+      activeDatagram = null;
+      if (cancelReadyWait) {
+        const wake = cancelReadyWait;
+        cancelReadyWait = null;
+        wake();
+      }
+      for (const item of outboundFast.splice(0)) {
+        if (kind === "timed_out") {
+          postMessage({ type: "tx_ack", lane: item.lane, bytes: item.bytes, delivered: false });
+        }
+        finishPending(item);
+      }
+      if (pendingOutboundLatest) {
+        const latest = pendingOutboundLatest;
+        pendingOutboundLatest = null;
+        if (kind === "timed_out") {
+          postMessage({ type: "tx_ack", lane: latest.lane, bytes: latest.bytes, delivered: false });
+        }
+        finishPending(latest);
+      }
       bulkWriters = [];
       datagramWriter = null;
       pendingPings.clear();
@@ -622,15 +642,16 @@ function createWorkerRuntime({
         transport = localTransport;
         localTransport.closed.then(
           (info) => {
-            if (info?.reason === SERVER_FULL_MARKER) {
-              return cleanupAndNotify("server_full", SERVER_FULL_CODE, info.reason);
+            const hasCode =
+              info && typeof info.closeCode === "number" && Number.isFinite(info.closeCode);
+            const code = hasCode
+              ? Math.max(0, Math.min(0xffff, info.closeCode >>> 0))
+              : 0;
+            if (hasCode && code === SERVER_FULL_CODE && info?.reason === SERVER_FULL_MARKER) {
+              return cleanupAndNotify("server_full", code, info.reason);
             }
             const auth = authCloseCode(info?.reason);
             if (auth !== null) return cleanupAndNotify("auth_rejected", auth);
-            const code =
-              info && typeof info.closeCode === "number" && Number.isFinite(info.closeCode)
-                ? Math.max(0, Math.min(0xffff, info.closeCode >>> 0))
-                : 0;
             transportEnded("remote_close", code);
           },
           () => transportEnded("transport_fault", 1)
@@ -758,6 +779,7 @@ function createWorkerRuntime({
     let fastTail = false;
     let fastEpoch = 0;
     let activeDatagram;
+    let cancelReadyWait = null;
     function finishPending(item) {
       if (item.timer != null) clearTimeout(item.timer);
       if (!closed) dropFast(item.lane, item.bytes);
@@ -777,6 +799,11 @@ function createWorkerRuntime({
         outboundFast.splice(index, 1);
       }
       finishPending(item);
+      if (!outboundFast.length && !pendingOutboundLatest && cancelReadyWait) {
+        const wake = cancelReadyWait;
+        cancelReadyWait = null;
+        wake();
+      }
     }
 
     async function pumpFast() {
@@ -791,8 +818,20 @@ function createWorkerRuntime({
         let valid = capacity != null && lastMaxUnreliable > 0 && bytes <= lastMaxUnreliable &&
           (deadline === undefined || nowMs() <= deadline);
         if (valid && capacity <= 0) {
-          // Per-item timers release credits independently, including behind a stalled write.
-          try { await datagramWriter.ready; continue; } catch (_) { valid = false; }
+          // Bound waiting on `datagramWriter.ready` under `writeStallTimeoutMs` even when the
+          // queued item has no message deadline; cancel immediately if all queued items expire.
+          let wakeIdle;
+          const idle = new Promise(resolve => { wakeIdle = resolve; });
+          cancelReadyWait = wakeIdle;
+          try {
+            await awaitWriterProgress(datagramWriter, Promise.race([datagramWriter.ready, idle]));
+            if (cancelReadyWait === wakeIdle) cancelReadyWait = null;
+            if (closed) break;
+            continue;
+          } catch (_) {
+            if (cancelReadyWait === wakeIdle) cancelReadyWait = null;
+            valid = false;
+          }
           if (closed || item !== (outboundFast[0] ?? pendingOutboundLatest)) continue;
         }
         if (lane === LANE_FAST) outboundFast.shift();
@@ -817,7 +856,7 @@ function createWorkerRuntime({
     }
 
     // Reset the stall deadline only on completion, never on enqueue behind a stuck write.
-    async function writeWithProgress(writer, frame) {
+    async function awaitWriterProgress(writer, promise) {
       let progress = writeProgress.get(writer);
       const arm = () => setTimeout(() => cleanupAndNotify("timed_out", 0), writeStallTimeoutMs);
       if (!progress) {
@@ -828,7 +867,7 @@ function createWorkerRuntime({
       const stopped = new Promise(resolve => { stop = resolve; });
       progress.pending.add(stop);
       try {
-        await Promise.race([writer.write(frame), stopped]);
+        await Promise.race([promise, stopped]);
       } finally {
         progress.pending.delete(stop);
         if (!closed) {
@@ -837,6 +876,10 @@ function createWorkerRuntime({
           else writeProgress.delete(writer);
         }
       }
+    }
+
+    function writeWithProgress(writer, frame) {
+      return awaitWriterProgress(writer, writer.write(frame));
     }
 
     async function send(item) {
@@ -948,7 +991,7 @@ function createWorkerRuntime({
       if (closed || wsClosingReason) return;
       socket = null;
       wsReady = false;
-      const full = reason === SERVER_FULL_MARKER;
+      const full = code === 4000 + SERVER_FULL_CODE && reason === SERVER_FULL_MARKER;
       if (!full && code !== 1000 && !(code >= 4000 && code <= 4999)) {
         return cleanupAndNotify("transport_fault", code === 1002 ? 15 : 1);
       }
@@ -1098,6 +1141,11 @@ function createWorkerRuntime({
     function send({ lane, bytes, payload, deadline }) {
       if (!wsReady) return postMessage({ type: "tx_ack", lane, bytes, delivered: false });
       if (!validSocketPayload(lane, bytes)) return cleanupAndNotify("transport_fault", 15);
+      // Zero backpressure threshold disables Latest snapshots without arming a stall timeout.
+      if (lane === LANE_LATEST && wsBackpressureBytes === 0) {
+        dropFast(lane, bytes);
+        return;
+      }
       const queue = wsQueues.get(lane);
       if (lane === LANE_LATEST && queue.length) {
         dropFast(lane, queue.shift().bytes);

@@ -1362,9 +1362,13 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         }
 
         let mut remaining = budget;
+        let mut blocked_min: Option<usize> = None;
         let drain_out = loop {
             let start = events.len();
             let outcome = self.pending_events.drain_with_budget(remaining, events);
+            if let Some(min_bytes) = outcome.blocked_event_min_bytes {
+                blocked_min = Some(blocked_min.map_or(min_bytes, |old| old.min(min_bytes)));
+            }
             for event in events.iter().skip(start) {
                 remaining.max_events = remaining.max_events.saturating_sub(1);
                 remaining.max_bytes = remaining.max_bytes.saturating_sub(event.budget_bytes());
@@ -1427,7 +1431,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                 || backend_had_more
                 || !self.retry_control.is_empty()
                 || !self.pending_events.is_empty(),
-            ..drain_out
+            blocked_event_min_bytes: blocked_min.filter(|&b| b > budget.max_bytes),
         }
     }
 
@@ -1609,9 +1613,8 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
     }
 
     fn close_all_sessions(&mut self, reason: DisconnectReason) {
-        let sessions: Vec<_> = self.sessions.keys().copied().collect();
-        for sid in sessions {
-            self.disconnect(sid, reason);
+        while let Some(&sid) = self.sessions.keys().next() {
+            self.teardown_session(sid, reason, true, false, false);
         }
     }
 }

@@ -1034,6 +1034,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
     }
 
     fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        self.pending.cancel_all_awaiting();
         let ids: Vec<SessionId> = self.registry.sessions.keys().copied().collect();
         for sid in ids {
             self.disconnect(sid, reason);
@@ -2436,21 +2437,22 @@ pub(super) mod tests {
         );
 
         // First flush: drop initial Ordered packets so Bulk chunk 0 reaches server first and claims
-        // the reassembly budget, then drive cleanly with CC enabled!
+        // the EXACT 16_704 B reassembly budget, then drive cleanly with CC enabled!
         client.flush(now);
         let first_burst = client.drain_outbound();
         let mut delivered_any_bulk = false;
         for d in first_burst.into_iter().rev() {
             if !delivered_any_bulk {
                 server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
-                if server.global.used() > 0 {
+                if server.global.used() == 16_704 {
                     delivered_any_bulk = true;
                 }
             }
         }
         assert!(
             delivered_any_bulk,
-            "bulk chunk 0 must occupy receiver reassembly budget"
+            "bulk chunk 0 must occupy exact 16_704 B receiver reassembly budget (used={})",
+            server.global.used()
         );
 
         let mut received_ordered = 0usize;
@@ -2497,6 +2499,8 @@ pub(super) mod tests {
         let mut cfg = UdpConfig {
             max_datagram_bytes: 576,
             max_reliable_message: 8_192,
+            max_packets_per_flush: 1,
+            max_messages_per_packet: 1,
             ..Default::default()
         };
         cfg.congestion.enabled = true;
@@ -2508,24 +2512,36 @@ pub(super) mod tests {
                 .is_ok()
         );
         let mut bulk_done = false;
+        let mut ordered_enqueued = 0usize;
+        let mut ordered_delivered = 0usize;
         for step in 0..300u32 {
             now = now.saturating_add_micros(15_000);
             // Continuously inject fresh single-chunk Ordered messages every tick!
-            let _ = client.try_send(
-                OutboundMessage::reliable_ordered(alloc::vec![(step & 0xFF) as u8; 256]),
-                now,
-            );
+            if client
+                .try_send(
+                    OutboundMessage::reliable_ordered(alloc::vec![(step & 0xFF) as u8; 256]),
+                    now,
+                )
+                .is_ok()
+            {
+                ordered_enqueued += 1;
+            }
             let _ = client.poll_client(now, &mut Vec::new(), PollBudget::default());
             for d in client.drain_outbound() {
                 server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
             }
             let mut s_evs = Vec::new();
             let _ = server.poll(now, &mut s_evs, PollBudget::default());
-            if s_evs
-                .iter()
-                .any(|e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk))
-            {
-                bulk_done = true;
+            for e in &s_evs {
+                if let TransportEvent::Message(m) = e {
+                    if m.lane == Lane::ReliableOrdered {
+                        ordered_delivered += 1;
+                    } else if m.lane == Lane::ReliableBulk {
+                        bulk_done = true;
+                    }
+                }
+            }
+            if bulk_done {
                 break;
             }
             for d in server.drain_outbound() {
@@ -2533,9 +2549,31 @@ pub(super) mod tests {
             }
         }
         assert!(
-            bulk_done,
-            "continuous single-chunk Ordered traffic must never starve admitted Bulk"
+            bulk_done && ordered_enqueued >= 16 && ordered_delivered >= 1,
+            "continuous single-chunk Ordered traffic (enq={ordered_enqueued}, del={ordered_delivered}) must advance alongside admitted Bulk without starving it"
         );
+        // After admitted Bulk releases receiver reassembly memory, all queued Ordered messages drain!
+        for _ in 0..80 {
+            if ordered_delivered == ordered_enqueued {
+                break;
+            }
+            now = now.saturating_add_micros(15_000);
+            let _ = client.poll_client(now, &mut Vec::new(), PollBudget::default());
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+            }
+            let mut s_evs = Vec::new();
+            let _ = server.poll(now, &mut s_evs, PollBudget::default());
+            for e in &s_evs {
+                if matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered) {
+                    ordered_delivered += 1;
+                }
+            }
+            for d in server.drain_outbound() {
+                client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+            }
+        }
+        assert_eq!(ordered_delivered, ordered_enqueued);
         Ok(())
     }
 
@@ -3038,12 +3076,17 @@ pub(super) mod tests {
             s3.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, t);
         }
         // On EVERY round, re-trigger a due ACK on lane 0 (ReliableUnordered) while flushing s3!
+        let mut unordered_enqueued = 0usize;
         for round in 0..8u64 {
             let t_send = t.saturating_add_micros(round * 40_000);
-            let _ = c3.try_send(
-                OutboundMessage::reliable_unordered(alloc::vec![1; 16]),
-                t_send,
+            assert!(
+                c3.try_send(
+                    OutboundMessage::reliable_unordered(alloc::vec![1; 16]),
+                    t_send,
+                )
+                .is_ok()
             );
+            unordered_enqueued += 1;
             c3.flush(t_send);
             for d in c3.drain_outbound() {
                 s3.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, t_send);
@@ -3055,11 +3098,113 @@ pub(super) mod tests {
             }
             t = t_ack;
         }
+        assert_eq!(unordered_enqueued, 8);
         let tel3 = c3.telemetry(t).ok_or(WireError::OutOfBounds)?;
         assert_eq!(
             tel3.lanes[Lane::ReliableOrderedGameplay.index()].queued_messages,
             0,
             "sustained due-ACK pressure on lane 0 must never starve Gameplay ACK"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_close_all_retires_pending_and_replayed_auth_pending_cannot_stall()
+    -> Result<(), WireError> {
+        let server_kp = UdpServerKeypair::from_secret_bytes([71; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([72; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+        let client_addr = UdpPeerAddr::Virtual(2);
+        let cfg = UdpConfig {
+            handshake_retry_us: 50_000,
+            handshake_timeout_us: 0,
+            ..Default::default()
+        };
+
+        // 1. Codex P1-4: close_all_sessions between ServerAccept and HandshakeConfirm retires
+        // pending handshake so delayed HandshakeConfirm creates 0 sessions!
+        let mut s1 = UdpServerCore::new(
+            server_kp.clone(),
+            psk.clone(),
+            [73; 32],
+            reelback_core::SequentialAuthHook::default(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut c1 = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk.clone(),
+            [74; 32],
+            Vec::new(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        )?;
+        for _ in 0..2 {
+            for d in c1.drain_outbound() {
+                s1.receive_datagram(client_addr, &d.payload, Timestamp::ZERO);
+            }
+            for d in s1.drain_outbound() {
+                c1.receive_datagram(server_addr, &d.payload, Timestamp::ZERO);
+            }
+        }
+        assert_eq!(s1.pending_handshake_count(), 1);
+        let in_flight_confirm = c1.drain_outbound();
+        assert_eq!(in_flight_confirm.len(), 1);
+        s1.close_all_sessions(DisconnectReason::LocalClose(9));
+        assert_eq!(s1.pending_handshake_count(), 0);
+        for d in in_flight_confirm {
+            s1.receive_datagram(client_addr, &d.payload, Timestamp::from_millis(5));
+        }
+        assert_eq!(s1.active_session_count(), 0);
+
+        // 2. Gemini P1-5: replaying a single captured INNER_AUTH_PENDING (seq = 1) packet MUST
+        // NOT reset `unacked_retries` indefinitely or block ClientHello recovery!
+        let mut s2 = UdpServerCore::new_deferred_auth(
+            server_kp,
+            psk.clone(),
+            [75; 32],
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut c2 = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [76; 32],
+            b"replay-test".to_vec(),
+            cfg,
+            Timestamp::ZERO,
+        )?;
+        let mut captured_pending = Vec::new();
+        for _ in 0..3 {
+            for d in c2.drain_outbound() {
+                s2.receive_datagram(client_addr, &d.payload, Timestamp::ZERO);
+            }
+            for d in s2.drain_outbound() {
+                if d.payload.first() == Some(&TAG_DATA) {
+                    captured_pending.push(d.payload.clone());
+                }
+                c2.receive_datagram(server_addr, &d.payload, Timestamp::ZERO);
+            }
+        }
+        assert_eq!(captured_pending.len(), 1);
+        // Now server disappears, and an attacker replays the captured seq=1 AuthPending every tick!
+        let mut saw_hello_restart = false;
+        for step in 1..=8u64 {
+            let t = Timestamp::from_millis(step * 50);
+            c2.receive_datagram(server_addr, &captured_pending[0], t);
+            let _ = c2.poll_client(t, &mut Vec::new(), PollBudget::default());
+            for d in c2.drain_outbound() {
+                if d.payload.first() == Some(&TAG_CLIENT_HELLO) {
+                    saw_hello_restart = true;
+                }
+            }
+        }
+        assert!(
+            saw_hello_restart,
+            "replayed INNER_AUTH_PENDING (seq=1) must never reset unacked_retries or stall ClientHello recovery"
         );
         Ok(())
     }

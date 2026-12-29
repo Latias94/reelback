@@ -1535,6 +1535,34 @@ impl TransportDriver for TransportMux {
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         TransportMux::disconnect(self, session, reason);
     }
+
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        for idx in 0..self.drivers.len() {
+            let mut removed_sessions: Vec<(SessionId, SessionId)> = Vec::new();
+            let range = (idx, SessionId::new(0, 0))..=(idx, SessionId::new(u32::MAX, u32::MAX));
+            for (&(_, local_session), &mux_id) in self.reverse.range(range) {
+                removed_sessions.push((local_session, mux_id));
+            }
+            let Some(slot) = self.drivers.get_mut(idx) else {
+                continue;
+            };
+            let Some(boxed) = slot.driver.as_mut() else {
+                continue;
+            };
+            let mut closed_locals = Vec::with_capacity(removed_sessions.len());
+            for (local_session, mux_id) in removed_sessions {
+                self.reverse.remove(&(idx, local_session));
+                self.routes.remove(&mux_id.index);
+                boxed.disconnect(local_session, reason);
+                closed_locals.push(local_session);
+            }
+            if let Some(close_fn) = slot.close_client {
+                close_fn(boxed.as_mut(), &closed_locals, reason);
+            } else if !slot.is_client {
+                boxed.close_all_sessions(reason);
+            }
+        }
+    }
 }
 impl TransportDriver for Box<dyn TransportDriver> {
     fn poll(
@@ -1573,6 +1601,10 @@ impl TransportDriver for Box<dyn TransportDriver> {
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         TransportDriver::disconnect(&mut **self, session, reason);
+    }
+
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        TransportDriver::close_all_sessions(&mut **self, reason);
     }
 }
 

@@ -1425,3 +1425,32 @@ fn zero_loss_probe_rates_and_first_idle_burst_goodput() {
         }
     }
 }
+
+#[test]
+fn close_all_sessions_retires_pending_reject_and_connected_webrtc_sessions() {
+    let (mut server, _client, sid, _, now) = edge_pair(WebRtcConfig {
+        max_reliable_message: 1024,
+        max_unreliable_payload: 1024,
+        sctp_max_buffered_amount: 1040,
+        stats_interval_ms: 0,
+        ..Default::default()
+    });
+    // Fill SCTP buffer then trigger post-connect rejection so session enters PendingReject!
+    server
+        .try_send(sid, OutboundMessage::reliable_ordered(vec![5; 1024]), now)
+        .unwrap();
+    server.disconnect(sid, DisconnectReason::AuthRejected(403));
+    assert_eq!(server.session_count(), 1);
+    // Unconditional close_all_sessions MUST tear down PendingReject cleanly!
+    server.close_all_sessions(DisconnectReason::LocalClose(7));
+    assert_eq!(server.session_count(), 0);
+
+    // Also verify close_all_sessions(ServerFull) tears down a Connected session immediately!
+    let (mut srv2, _cli2, _, _, _) = edge_pair(WebRtcConfig {
+        stats_interval_ms: 0,
+        ..Default::default()
+    });
+    assert_eq!(srv2.session_count(), 1);
+    srv2.close_all_sessions(DisconnectReason::ServerFull);
+    assert_eq!(srv2.session_count(), 0);
+}

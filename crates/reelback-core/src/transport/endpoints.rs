@@ -404,4 +404,7 @@ impl<C: ClientTransport> TransportDriver for ClientAsDriver<C> {
             self.client.disconnect(reason)
         }
     }
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        self.client.disconnect(reason);
+    }
 }

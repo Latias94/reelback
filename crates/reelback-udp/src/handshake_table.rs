@@ -189,6 +189,20 @@ impl PendingHandshakeTable {
             self.remove(id);
         }
     }
+    /// Retires all half-open `AwaitingConfirm` handshakes immediately so subsequent delayed
+    /// `HandshakeConfirm` packets cannot admit new sessions after driver teardown / unmount.
+    pub(super) fn cancel_all_awaiting(&mut self) {
+        let ids: Vec<u64> = self
+            .pending_accepts
+            .iter()
+            .filter_map(|(&id, entry)| {
+                matches!(entry, PendingEntry::AwaitingConfirm(_)).then_some(id)
+            })
+            .collect();
+        for id in ids {
+            let _ = self.remove(id);
+        }
+    }
     fn remove(&mut self, id: u64) -> Option<PendingEntry> {
         let entry = self.pending_accepts.remove(&id)?;
         if matches!(entry, PendingEntry::AwaitingConfirm(_)) {

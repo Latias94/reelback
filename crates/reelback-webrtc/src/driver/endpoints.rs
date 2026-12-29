@@ -94,10 +94,7 @@ impl TransportDriver for WebRtcServerDriver {
         self.engine.flush(now);
     }
     fn close_all_sessions(&mut self, reason: DisconnectReason) {
-        let ids: Vec<_> = self.engine.sessions.keys().copied().collect();
-        for id in ids {
-            self.engine.disconnect(id, reason);
-        }
+        self.engine.close_all_sessions(reason);
     }
     fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
         self.engine.disconnect(id, reason);

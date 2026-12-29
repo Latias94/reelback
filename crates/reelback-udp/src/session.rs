@@ -122,7 +122,7 @@ pub(super) struct DataPacketOutcome {
     inbound: Vec<InboundMessage>,
     pub(super) remote_disconnect: Option<DisconnectReason>,
     pub(super) saw_handshake_confirm: bool,
-    pub(super) saw_auth_pending: bool,
+    pub(super) auth_pending_seq: Option<u64>,
     pub(super) auth_accept: Option<PeerId>,
     pub(super) auth_reject: Option<u16>,
 }
@@ -591,7 +591,7 @@ impl UdpSessionState {
                         outcome.remote_disconnect = Some(DisconnectReason::ServerFull);
                     }
                     InnerFrame::AuthPending => {
-                        outcome.saw_auth_pending = true;
+                        outcome.auth_pending_seq = Some(seq);
                     }
                     InnerFrame::AuthTimeout => {
                         outcome.remote_disconnect = Some(DisconnectReason::TimedOut);

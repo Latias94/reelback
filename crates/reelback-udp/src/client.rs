@@ -29,6 +29,7 @@ enum ClientPhase {
     },
     Confirming {
         unacked_retries: u8,
+        highest_auth_pending_seq: u64,
         started_at: Timestamp,
         last_sent_at: Timestamp,
         sess: Box<UdpSessionState>,
@@ -349,6 +350,7 @@ impl UdpClientCore {
 
         self.phase = ClientPhase::Confirming {
             unacked_retries: 0,
+            highest_auth_pending_seq: 0,
             started_at,
             last_sent_at: now,
             sess,
@@ -363,6 +365,7 @@ impl UdpClientCore {
         match phase {
             ClientPhase::Confirming {
                 mut unacked_retries,
+                mut highest_auth_pending_seq,
                 started_at,
                 last_sent_at,
                 mut sess,
@@ -370,6 +373,7 @@ impl UdpClientCore {
                 if sess.keys.conn_id() != conn_id {
                     self.phase = ClientPhase::Confirming {
                         unacked_retries,
+                        highest_auth_pending_seq,
                         started_at,
                         last_sent_at,
                         sess,
@@ -394,11 +398,18 @@ impl UdpClientCore {
                     sess.release_reassembly(&mut self.global);
                     self.close_with_reason(reason);
                 } else {
-                    if outcome.saw_auth_pending {
+                    // Anti-replay: server strictly increments `server_tx_seq` on every
+                    // `INNER_AUTH_PENDING`, so replaying a captured packet can never reset
+                    // `unacked_retries` or indefinitely stall NAT-eviction recovery.
+                    if let Some(pending_seq) = outcome.auth_pending_seq
+                        && pending_seq > highest_auth_pending_seq
+                    {
+                        highest_auth_pending_seq = pending_seq;
                         unacked_retries = 0;
                     }
                     self.phase = ClientPhase::Confirming {
                         unacked_retries,
+                        highest_auth_pending_seq,
                         started_at,
                         last_sent_at,
                         sess,
@@ -527,6 +538,7 @@ impl UdpClientCore {
                 started_at,
                 last_sent_at,
                 sess,
+                ..
             } => {
                 if self.config.handshake_timeout_us != 0
                     && now.saturating_sub(*started_at) >= self.config.handshake_timeout_us

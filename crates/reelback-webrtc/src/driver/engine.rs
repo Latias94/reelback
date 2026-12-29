@@ -1349,6 +1349,13 @@ impl WebRtcEngine {
             self.teardown_session(session, reason);
         }
     }
+
+    pub(super) fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for sid in ids {
+            self.teardown_session(sid, reason);
+        }
+    }
 }
 
 #[cfg(test)]
