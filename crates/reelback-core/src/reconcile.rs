@@ -117,10 +117,8 @@ pub struct PresentationSmoother {
     pub visual_rot_offset: [f32; 4],
     /// Maximum smoothed turn in radians.
     pub rot_snap_rad: f32,
-    /// Half-life for post-replay pose decay, in seconds.
+    /// Single source of truth half-life for translation & rotation decay, in seconds.
     pub half_life_s: f32,
-    /// Base decay rate per second (`1/s`).
-    pub base_decay_rate: f32,
     /// Extra multiplier applied along the entity's velocity direction (`>= 1.0`).
     pub directional_decay_multiplier: f32,
     /// Minimum offset magnitude (m) below which visual error snaps cleanly to zero.
@@ -136,7 +134,6 @@ impl Default for PresentationSmoother {
             visual_rot_offset: IDENTITY,
             rot_snap_rad: 1.5,
             half_life_s: core::f32::consts::LN_2 / 12.,
-            base_decay_rate: 12.0,
             directional_decay_multiplier: 1.75,
             snap_floor_m: 0.002,
             teleport_snap_m: 3.0,
@@ -255,12 +252,35 @@ impl PresentationSmoother {
         }
     }
 
-    /// Advances visual offset decay by `dt_secs` given current entity velocity `vel`.
+    /// Accumulates a simulation rotation correction (`pre_rot` -> `post_rot`) into render space,
+    /// snapping cleanly to identity when the residual exceeds [`Self::rot_snap_rad`] or inputs are
+    /// non-finite.
+    pub fn on_rotation_correction(&mut self, pre_rot: [f32; 4], post_rot: [f32; 4]) {
+        if !pre_rot.iter().chain(&post_rot).all(|v| v.is_finite()) {
+            self.visual_rot_offset = IDENTITY;
+            return;
+        }
+        let rendered_rot = quat_mul(self.visual_rot_offset, normalize_quat_or_identity(pre_rot));
+        let [x, y, z, w] = normalize_quat_or_identity(post_rot);
+        let mut err = quat_mul(rendered_rot, [-x, -y, -z, w]);
+        if err[3] < 0.0 {
+            err = err.map(|v| -v);
+        }
+        self.visual_rot_offset = if rotation_distance(err, IDENTITY) <= self.rot_snap_rad {
+            err
+        } else {
+            IDENTITY
+        };
+    }
+
+    /// Advances visual offset decay by `dt_secs` given current entity velocity `vel` using
+    /// exponential decay driven by [`Self::half_life_s`] (single source of truth).
     pub fn step_visual(&mut self, dt_secs: f32, vel: [f32; 3]) {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
-        self.decay_rotation(decay_factor(dt_secs, self.half_life_s));
+        let perp_factor = decay_factor(dt_secs, self.half_life_s);
+        self.decay_rotation(perp_factor);
         let err_sq = dot3(self.visual_offset, self.visual_offset);
         if !err_sq.is_finite() || err_sq <= self.snap_floor_m * self.snap_floor_m {
             self.visual_offset = [0.0; 3];
@@ -276,21 +296,21 @@ impl PresentationSmoother {
                 self.visual_offset[1] - par[1],
                 self.visual_offset[2] - par[2],
             ];
-            let par_rate = self.base_decay_rate * self.directional_decay_multiplier;
-            let par_factor = 1.0 / (1.0 + par_rate * dt_secs);
-            let perp_factor = 1.0 / (1.0 + self.base_decay_rate * dt_secs);
+            let dir_mult = if self.directional_decay_multiplier.is_finite()
+                && self.directional_decay_multiplier > 1.0
+            {
+                self.directional_decay_multiplier
+            } else {
+                1.0
+            };
+            let par_factor = decay_factor(dt_secs * dir_mult, self.half_life_s);
             self.visual_offset = [
-                par[0] * par_factor + perp[0] * perp_factor,
-                par[1] * par_factor + perp[1] * perp_factor,
-                par[2] * par_factor + perp[2] * perp_factor,
+                flush_small(par[0] * par_factor + perp[0] * perp_factor),
+                flush_small(par[1] * par_factor + perp[1] * perp_factor),
+                flush_small(par[2] * par_factor + perp[2] * perp_factor),
             ];
         } else {
-            let factor = 1.0 / (1.0 + self.base_decay_rate * dt_secs);
-            self.visual_offset = [
-                self.visual_offset[0] * factor,
-                self.visual_offset[1] * factor,
-                self.visual_offset[2] * factor,
-            ];
+            self.visual_offset = self.visual_offset.map(|v| flush_small(v * perp_factor));
         }
 
         let clamped_speed_sq = if speed_sq.is_finite() { speed_sq } else { 0.0 };
@@ -386,6 +406,8 @@ pub struct CorrectionPlan {
     /// Selected simulation action.
     pub zone: ReconcileZone,
     delta: [f32; 3],
+    pre_rot: [f32; 4],
+    post_rot: [f32; 4],
 }
 /// Result of committing a classified correction.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -417,7 +439,6 @@ impl PredictedEntityController {
         let mut smoother = PresentationSmoother::default();
         if half_life_s.is_finite() && half_life_s > 0.0 {
             smoother.half_life_s = half_life_s;
-            smoother.base_decay_rate = core::f32::consts::LN_2 / half_life_s;
         }
         if max_snap_distance_m.is_finite() && max_snap_distance_m >= 0.0 {
             smoother.teleport_snap_m = max_snap_distance_m;
@@ -473,6 +494,8 @@ impl PredictedEntityController {
         CorrectionPlan {
             zone,
             delta: delta.map(|x| x as f32),
+            pre_rot: predicted.rotation_xyzw,
+            post_rot: authoritative.rotation_xyzw,
         }
     }
     /// Advances presentation state at most once per monotonically increasing tick.
@@ -491,13 +514,19 @@ impl PredictedEntityController {
             };
         }
         self.last_authoritative_tick = Some(tick);
-        let CorrectionPlan { zone, delta } = plan;
+        let CorrectionPlan {
+            zone,
+            delta,
+            pre_rot,
+            post_rot,
+        } = plan;
         if matches!(
             zone,
             ReconcileZone::SoftReconcile | ReconcileZone::HardRollback
         ) && self.pre_replay.is_none()
         {
             self.smoother.on_simulation_correction(delta);
+            self.smoother.on_rotation_correction(pre_rot, post_rot);
         }
         CorrectionOutcome::Applied(PredictedCorrectionResult {
             zone,

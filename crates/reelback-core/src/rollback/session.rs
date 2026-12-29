@@ -211,7 +211,13 @@ pub struct SettledFrame<I> {
     pub inputs: Vec<I>,
     /// Post-step digest when enabled for this tick.
     pub state_digest: Option<[u8; 32]>,
+    /// True when an authoritative Mode B state patch or digest correction altered this tick after
+    /// prediction, meaning input-only replay from a prior anchor will not reproduce `state_digest`.
+    pub authoritative_correction: bool,
 }
+
+/// Hard byte budget for the pre-allocated settled frame ring (`16 MiB`).
+const MAX_SETTLED_FRAME_RING_BYTES: usize = 16 * 1024 * 1024;
 
 /// Pre-allocated flat ring retaining committed frames without per-frame heap allocations.
 struct SettledFrameRing<I> {
@@ -219,12 +225,16 @@ struct SettledFrameRing<I> {
     capacity: usize,
     head: usize,
     len: usize,
-    meta: Vec<(CompletedTick, Option<[u8; 32]>)>,
+    meta: Vec<(CompletedTick, Option<[u8; 32]>, bool)>,
     inputs: Vec<I>,
 }
 
 impl<I: Clone + PartialEq> SettledFrameRing<I> {
-    fn new(capacity: usize, player_count: usize, default_input: &I) -> Self {
+    fn try_new(
+        capacity: usize,
+        player_count: usize,
+        default_input: &I,
+    ) -> Result<Self, SessionConfigError> {
         let mut ring = Self {
             player_count,
             capacity: 0,
@@ -233,8 +243,15 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
             meta: Vec::new(),
             inputs: Vec::new(),
         };
-        ring.resize(capacity, default_input);
-        ring
+        ring.try_resize(capacity, default_input)?;
+        Ok(ring)
+    }
+
+    fn max_budget_capacity(player_count: usize) -> usize {
+        let per_frame = core::mem::size_of::<(CompletedTick, Option<[u8; 32]>, bool)>()
+            .saturating_add(player_count.saturating_mul(core::mem::size_of::<I>()))
+            .max(1);
+        (MAX_SETTLED_FRAME_RING_BYTES / per_frame).min(MAX_SETTLED_LOG_CAPACITY)
     }
 
     fn clear(&mut self) {
@@ -242,19 +259,44 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
         self.len = 0;
     }
 
-    fn resize(&mut self, requested_capacity: usize, default_input: &I) {
-        let max_cap = usize::MAX / self.player_count.max(1);
-        let new_capacity = requested_capacity.min(max_cap);
-        if new_capacity == self.capacity {
-            return;
+    fn try_resize(
+        &mut self,
+        requested_capacity: usize,
+        default_input: &I,
+    ) -> Result<(), SessionConfigError> {
+        if requested_capacity > MAX_SETTLED_LOG_CAPACITY {
+            return Err(SessionConfigError::CapacityLimitExceeded);
         }
-        let keep = self.len.min(new_capacity);
+        let total_inputs = requested_capacity
+            .checked_mul(self.player_count)
+            .ok_or(SessionConfigError::CapacityLimitExceeded)?;
+        let meta_bytes = requested_capacity
+            .checked_mul(core::mem::size_of::<(CompletedTick, Option<[u8; 32]>, bool)>())
+            .ok_or(SessionConfigError::CapacityLimitExceeded)?;
+        let input_bytes = total_inputs
+            .checked_mul(core::mem::size_of::<I>())
+            .ok_or(SessionConfigError::CapacityLimitExceeded)?;
+        if meta_bytes
+            .checked_add(input_bytes)
+            .is_none_or(|bytes| bytes > MAX_SETTLED_FRAME_RING_BYTES)
+        {
+            return Err(SessionConfigError::CapacityLimitExceeded);
+        }
+        if requested_capacity == self.capacity {
+            return Ok(());
+        }
+        let keep = self.len.min(requested_capacity);
         let skip = self.len.saturating_sub(keep);
-        let mut new_meta = alloc::vec![(CompletedTick(0), None); new_capacity];
-        let mut new_inputs = alloc::vec![
-            default_input.clone();
-            new_capacity.saturating_mul(self.player_count)
-        ];
+        let mut new_meta = Vec::new();
+        new_meta
+            .try_reserve_exact(requested_capacity)
+            .map_err(|_| SessionConfigError::CapacityLimitExceeded)?;
+        new_meta.resize(requested_capacity, (CompletedTick(0), None, false));
+        let mut new_inputs = Vec::new();
+        new_inputs
+            .try_reserve_exact(total_inputs)
+            .map_err(|_| SessionConfigError::CapacityLimitExceeded)?;
+        new_inputs.resize(total_inputs, default_input.clone());
         if self.capacity > 0 {
             for dst in 0..keep {
                 let src = (self.head + skip + dst) % self.capacity;
@@ -271,11 +313,12 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
                 }
             }
         }
-        self.capacity = new_capacity;
+        self.capacity = requested_capacity;
         self.head = 0;
         self.len = keep;
         self.meta = new_meta;
         self.inputs = new_inputs;
+        Ok(())
     }
 
     fn push_from_queues(
@@ -285,6 +328,7 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
         queues: &[InputQueue<I>],
         default_input: &I,
         state_digest: Option<[u8; 32]>,
+        authoritative_correction: bool,
     ) {
         if self.capacity == 0 {
             return;
@@ -299,7 +343,7 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
             s
         };
         if let Some(m) = self.meta.get_mut(slot) {
-            *m = (tick, state_digest);
+            *m = (tick, state_digest, authoritative_correction);
         }
         let start = slot.saturating_mul(self.player_count);
         if let Some(dst_slice) = self.inputs.get_mut(start..start + self.player_count) {
@@ -318,13 +362,14 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
         let slot = self.head;
         self.head = (self.head + 1) % self.capacity;
         self.len -= 1;
-        let (tick, state_digest) = *self.meta.get(slot)?;
+        let (tick, state_digest, authoritative_correction) = *self.meta.get(slot)?;
         let start = slot.saturating_mul(self.player_count);
         let inputs = self.inputs.get(start..start + self.player_count)?.to_vec();
         Some(SettledFrame {
             tick,
             inputs,
             state_digest,
+            authoritative_correction,
         })
     }
 
@@ -333,7 +378,7 @@ impl<I: Clone + PartialEq> SettledFrameRing<I> {
             let slot = self.head;
             self.head = (self.head + 1) % self.capacity;
             self.len -= 1;
-            let Some(&(tick, state_digest)) = self.meta.get(slot) else {
+            let Some(&(tick, state_digest, _)) = self.meta.get(slot) else {
                 continue;
             };
             let start = slot.saturating_mul(self.player_count);
@@ -375,6 +420,7 @@ struct ScopeCutState {
     materialized: BTreeMap<ScopeId, CompletedTick>,
     reconciled: BTreeMap<ScopeId, CompletedTick>,
     applied: BTreeSet<(ScopeId, CompletedTick)>,
+    corrected_ticks: BTreeSet<CompletedTick>,
     invalidated: Vec<(ScopeId, CompletedTick)>,
     restore_frame: Option<BeforeFrame>,
 }
@@ -388,6 +434,7 @@ impl ScopeCutState {
         self.materialized.clear();
         self.reconciled.clear();
         self.applied.clear();
+        self.corrected_ticks.clear();
         self.invalidated.clear();
         self.restore_frame = None;
     }
@@ -407,6 +454,8 @@ impl ScopeCutState {
             self.invalidated.push((scope, tick));
             false
         });
+        self.corrected_ticks
+            .retain(|tick| tick.get() < restore_frame.get());
         let clamp = |_: &ScopeId, tick: &mut CompletedTick| {
             if tick.get() < restore_frame.get() {
                 return true;
@@ -434,7 +483,15 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         config.validate()?;
         let steps = usize::from(config.max_prediction) + 1;
         let n = steps * config.player_count;
-        let settled_frames = SettledFrameRing::new(256, config.player_count, &default_input);
+        let initial_settled =
+            config
+                .settled_log_capacity
+                .min(256)
+                .min(SettledFrameRing::<I>::max_budget_capacity(
+                    config.player_count,
+                ));
+        let settled_frames =
+            SettledFrameRing::try_new(initial_settled, config.player_count, &default_input)?;
         Ok(Self {
             state: CoreState {
                 config,
@@ -716,6 +773,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                     EffectReconcile::ClearTick => edit.clear(),
                     EffectReconcile::Custom(f) => f(&mut edit),
                 }
+                c.corrected_ticks.insert(tick);
                 for &scope in scopes {
                     c.applied.insert((scope, tick));
                     c.materialized.insert(scope, tick);
@@ -1087,11 +1145,10 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             for raw in start.get()..=target.get() {
                 let tick = CompletedTick(raw);
                 let frame = BeforeFrame(raw);
-                if self.settled_frames.capacity > 0
-                    && !self
-                        .queues
-                        .iter()
-                        .all(|q| q.settled_input(frame, &self.default_input).is_some())
+                if !self
+                    .queues
+                    .iter()
+                    .all(|q| q.settled_input(frame, &self.default_input).is_some())
                 {
                     self.status = SessionStatus::Resynchronizing(ResyncReason::InputGap);
                     break;
@@ -1102,6 +1159,9 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                 {
                     break;
                 }
+                let authoritative_correction = cuts
+                    .as_deref()
+                    .is_some_and(|c| c.corrected_ticks.contains(&tick));
                 if self.settled_frames.capacity > 0 {
                     self.settled_frames.push_from_queues(
                         tick,
@@ -1109,6 +1169,7 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                         &self.queues,
                         &self.default_input,
                         digest,
+                        authoritative_correction,
                     );
                 }
                 if let Some(d) = digest {
@@ -1129,6 +1190,7 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             && let Some(comm) = self.frontier.committed()
         {
             c.applied.retain(|(_, t)| *t > comm);
+            c.corrected_ticks.retain(|t| *t > comm);
         }
     }
     /// Starts a fresh match transactionally. Peers reusing a connection must agree
@@ -1545,10 +1607,14 @@ macro_rules! common_api {
             ) {
                 self.core.state.settled_frames.drain_with(f);
             }
-            /// Retain at most this many frames (default 256). Zero disables capture.
-            pub fn set_settled_frame_capacity(&mut self, cap: usize) {
+            /// Retain at most this many frames (default `config.settled_log_capacity.min(256)`).
+            /// Zero disables capture; excessive capacities fail cleanly without aborting.
+            pub fn set_settled_frame_capacity(
+                &mut self,
+                cap: usize,
+            ) -> Result<(), SessionConfigError> {
                 let state = &mut self.core.state;
-                state.settled_frames.resize(cap, &state.default_input);
+                state.settled_frames.try_resize(cap, &state.default_input)
             }
             /// Settled state digests and running prefixes.
             pub const fn settled_log(&self) -> &SettledPrefixLog {
@@ -2043,11 +2109,12 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
             .entry(scope)
             .and_modify(|v| *v = (*v).max(tick))
             .or_insert(tick);
-        if let AuthoritativeDigest::Corrected(d) = digest
-            && state.should_digest_tick(tick)
-            && state.frontier.committed().is_none_or(|c| c < tick)
-        {
-            state.speculative_digests.insert(tick.get(), d);
+        if let AuthoritativeDigest::Corrected(d) = digest {
+            self.cuts.corrected_ticks.insert(tick);
+            if state.should_digest_tick(tick) && state.frontier.committed().is_none_or(|c| c < tick)
+            {
+                state.speculative_digests.insert(tick.get(), d);
+            }
         }
         state.commit(Some(&mut self.cuts));
         true

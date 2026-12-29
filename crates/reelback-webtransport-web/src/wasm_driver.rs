@@ -510,6 +510,19 @@ fn parse_lane(raw: u64) -> Option<Lane> {
     Lane::from_u8(u8::try_from(raw).ok()?)
 }
 
+fn decode_worker_fault(code: u16) -> reelback_core::TransportFaultKind {
+    use reelback_core::TransportFaultKind;
+    match code {
+        1 => TransportFaultKind::ConnectFailed,
+        6 | 7 => TransportFaultKind::HandshakeFailed,
+        10 | 12 | 13 => TransportFaultKind::IoError,
+        11 | 15 => TransportFaultKind::ProtocolViolation,
+        22 => TransportFaultKind::IngressOverflow,
+        426 => TransportFaultKind::ProtocolMismatch,
+        other => TransportFaultKind::from_wire_code(other),
+    }
+}
+
 fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
     let kind = get_str(data, "type")?;
     match kind.as_str() {
@@ -567,7 +580,7 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
                 "timed_out" => DisconnectReason::TimedOut,
                 "local_close" => DisconnectReason::LocalClose(code),
                 "remote_close" => DisconnectReason::RemoteClose(code),
-                _ => DisconnectReason::transport_fault(code),
+                _ => DisconnectReason::TransportFault(decode_worker_fault(code)),
             };
             Some(WorkerEvent::Disconnected { reason })
         }

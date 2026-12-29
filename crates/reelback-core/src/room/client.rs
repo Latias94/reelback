@@ -1322,8 +1322,23 @@ impl<D: ClientTransport> ClientRoom<D> {
             .all(|c| self.schemas.get(*c).is_some())
             && self.layouts.register(layout)
     }
-    /// Exports this room's canonical [`reelback_wire::ProtocolManifest`] (schemas + spawn layouts
-    /// under [`crate::ROOM_PROTOCOL_VERSION`]) for structured mismatch diagnostics.
+    /// Registers a versioned application/gameplay event contract into this room's canonical
+    /// [`reelback_wire::ProtocolManifest`] before calling [`Self::signal_in_game`].
+    pub fn register_manifest_event(
+        &mut self,
+        event: reelback_wire::ManifestEvent,
+    ) -> Result<bool, reelback_wire::SchemaError> {
+        if !matches!(
+            self.lifecycle,
+            ClientLifecycle::Offline | ClientLifecycle::Loading(_)
+        ) {
+            return Ok(false);
+        }
+        self.layouts.register_event(event)?;
+        Ok(true)
+    }
+    /// Exports this room's canonical [`reelback_wire::ProtocolManifest`] (schemas + events + spawn
+    /// layouts under [`crate::ROOM_PROTOCOL_VERSION`]) matching the wire readiness fingerprint.
     #[must_use]
     pub fn protocol_manifest(&self) -> reelback_wire::ProtocolManifest {
         self.layouts.protocol_manifest(&self.schemas)

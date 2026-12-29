@@ -642,12 +642,43 @@ pub trait Interpolatable: Clone {
 }
 impl Interpolatable for f32 {
     fn interpolate(&self, other: &Self, alpha: f32) -> Self {
-        self + (other - self) * alpha
+        if alpha <= 0.0 {
+            return *self;
+        }
+        if alpha >= 1.0 {
+            return *other;
+        }
+        let a = f64::from(alpha);
+        ((1.0 - a) * f64::from(*self) + a * f64::from(*other)) as f32
+    }
+
+    fn extrapolate(&self, next: &Self, overshoot: f32) -> Self {
+        let o = f64::from(overshoot);
+        let diff = f64::from(*next) - f64::from(*self);
+        (f64::from(*next) + diff * o).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
     }
 }
 impl Interpolatable for f64 {
     fn interpolate(&self, other: &Self, alpha: f32) -> Self {
-        self + (other - self) * f64::from(alpha)
+        if alpha <= 0.0 {
+            return *self;
+        }
+        if alpha >= 1.0 {
+            return *other;
+        }
+        let a = f64::from(alpha);
+        (1.0 - a) * (*self) + a * (*other)
+    }
+
+    fn extrapolate(&self, next: &Self, overshoot: f32) -> Self {
+        let o = f64::from(overshoot);
+        let diff = *next - *self;
+        if diff.is_finite() {
+            (*next + diff * o).clamp(f64::MIN, f64::MAX)
+        } else {
+            let half_diff = (*next * 0.5) - (*self * 0.5);
+            (*next + half_diff * (2.0 * o)).clamp(f64::MIN, f64::MAX)
+        }
     }
 }
 impl<T: Interpolatable, const N: usize> Interpolatable for [T; N] {
@@ -655,6 +686,14 @@ impl<T: Interpolatable, const N: usize> Interpolatable for [T; N] {
         let mut out = self.clone();
         for (v, b) in out.iter_mut().zip(other) {
             *v = v.interpolate(b, alpha);
+        }
+        out
+    }
+
+    fn extrapolate(&self, next: &Self, overshoot: f32) -> Self {
+        let mut out = self.clone();
+        for (v, b) in out.iter_mut().zip(next) {
+            *v = v.extrapolate(b, overshoot);
         }
         out
     }
@@ -775,12 +814,12 @@ impl<T: Interpolatable> SampleHistory<T> {
     }
 }
 
-/// Optional client-side render state. Feed events directly inside ClientRoom::poll_with.
+/// Optional client-side render state. Feed events directly inside `ClientRoom::poll` or `poll_with`.
 ///
 /// ```rust
 /// use reelback_core::{ClientPresentation, CompletedTick, InterpConfig};
 /// let mut view = ClientPresentation::new(InterpConfig::default());
-/// let time = view.advance_render_time(0, CompletedTick(42), 0, 0, 16_667);
+/// let time = view.advance_render_time(0, CompletedTick(42), 16_667);
 /// assert_eq!(time.whole, CompletedTick(42));
 /// ```
 #[derive(Default)]
@@ -811,28 +850,38 @@ impl ClientPresentation {
         &mut self.interpolation
     }
 
-    /// Samples available tracks in input order, reusing the caller's output allocation.
+    /// Samples available tracks in input order at `time`, reusing the caller's output allocation.
     pub fn sample_interpolated_batch(
         &self,
         entities: &[EntityKey],
-        render_tick: u64,
-        render_frac: f32,
+        time: RenderTime,
         dt_secs: f32,
         out: &mut alloc::vec::Vec<(EntityKey, InterpOutput)>,
     ) {
         out.clear();
         for &entity in entities {
-            if let Some(sample) = self.interpolation.sample(
-                entity,
-                crate::RenderTime {
-                    whole: CompletedTick(render_tick),
-                    fraction: render_frac,
-                },
-                dt_secs,
-            ) {
+            if let Some(sample) = self.interpolation.sample(entity, time, dt_secs) {
                 out.push((entity, sample));
             }
         }
+    }
+
+    /// Recommends a remote interpolation delay in ticks (`>= 2`) to absorb network jitter
+    /// without pushing the render cursor ahead of received snapshots.
+    #[inline]
+    #[must_use]
+    pub const fn recommended_interpolation_delay_ticks(
+        jitter_us: u64,
+        tick_duration_us: u64,
+    ) -> u16 {
+        let dt = if tick_duration_us == 0 {
+            1
+        } else {
+            tick_duration_us
+        };
+        let jitter_ticks = jitter_us.saturating_mul(2).div_ceil(dt);
+        let delay = 2u64.saturating_add(jitter_ticks);
+        if delay > 16 { 16 } else { delay as u16 }
     }
 
     /// Read the fractional render clock.
@@ -851,29 +900,24 @@ impl ClientPresentation {
     pub fn smoother_mut(&mut self, key: EntityKey) -> &mut crate::PresentationSmoother {
         self.smoothers.entry(key).or_default()
     }
-    /// Advance from the room's latest observation and measured network conditions.
+    /// Advance the remote interpolation clock anchored to the room's latest received authoritative
+    /// snapshot tick (never projecting `+RTT/2` ahead of received samples).
     pub fn advance_from_room<D: crate::ClientTransport>(
         &mut self,
         room: &crate::ClientRoom<D>,
         dt_us: u64,
         tick_duration_us: u64,
     ) -> Option<RenderTime> {
-        Some(self.advance_render_time(
-            dt_us,
-            room.last_server_tick()?,
-            room.rtt().srtt_us().unwrap_or_default(),
-            room.rtt().jitter_us().unwrap_or_default(),
-            tick_duration_us,
-        ))
+        Some(self.advance_render_time(dt_us, room.last_server_tick()?, tick_duration_us))
     }
-    /// Estimate the head at receipt using half the RTT less jitter. The buffer applies its own delay.
+    /// Advance the fractional render clock anchored to the received authoritative `server_tick`.
+    /// [`SnapshotInterpolationBuffer::sample`] subtracts [`InterpConfig::interpolation_delay_ticks`]
+    /// from the returned [`RenderTime`] so WAN links interpolate cleanly between received snapshots.
     /// Zero tick duration is clamped to one microsecond.
     pub fn advance_render_time(
         &mut self,
         dt_us: u64,
         server_tick: CompletedTick,
-        srtt_us: u64,
-        jitter_us: u64,
         tick_duration_us: u64,
     ) -> RenderTime {
         let dt = core::num::NonZeroU64::new(tick_duration_us).unwrap_or(core::num::NonZeroU64::MIN);
@@ -884,9 +928,7 @@ impl ClientPresentation {
                 .0
                 .saturating_add(dt_us),
         );
-        let lead = (srtt_us / 2).saturating_sub(jitter_us) / dt;
-        self.render_clock
-            .observe(CompletedTick(server_tick.get().saturating_add(lead)), now);
+        self.render_clock.observe(server_tick, now);
         self.render_clock
             .advance_render_time(now, dt)
             .unwrap_or(RenderTime {
@@ -894,14 +936,15 @@ impl ClientPresentation {
                 fraction: 1. - f32::EPSILON,
             })
     }
-    /// Release presentation state when a scope or connection ends.
-    pub fn on_client_event(&mut self, event: &crate::ClientEventRef<'_>) {
+    /// Release presentation state when a scope or connection ends (accepts both borrowed
+    /// [`crate::ClientEventRef`] and owned [`crate::ClientRoomEvent`]).
+    pub fn on_client_event<W, B>(&mut self, event: &crate::ClientEvent<W, B>) {
         match event {
-            crate::ClientEventRef::EntityDespawned { entity, .. } => {
+            crate::ClientEvent::EntityDespawned { entity, .. } => {
                 self.interpolation.remove_entity(*entity);
                 self.smoothers.remove(entity);
             }
-            crate::ClientEventRef::Disconnected { .. } => self.clear(),
+            crate::ClientEvent::Disconnected { .. } => self.clear(),
             _ => {}
         }
     }

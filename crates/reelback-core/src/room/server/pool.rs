@@ -31,17 +31,33 @@ struct Job {
     batch: Batch,
 }
 impl Job {
-    fn run(mut self) -> Batch {
-        let context = self.world.context();
-        for (_, peer) in &mut self.batch {
-            peer.work.prepared = Some(context.prepare(peer));
+    fn run(mut self) -> (Batch, bool) {
+        let mut completed = Vec::with_capacity(self.batch.len());
+        let mut panicked = false;
+        let world = self.world;
+        for (sid, mut peer) in self.batch.drain(..) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let context = world.context();
+                peer.work.prepared = Some(context.prepare(&mut peer));
+                peer
+            }));
+            match result {
+                Ok(peer) => completed.push((sid, peer)),
+                Err(_) => {
+                    // Drop the potentially half-mutated peer so the coordinator disconnects it
+                    // fail-closed, while continuing to return all healthy peers in the batch.
+                    panicked = true;
+                }
+            }
         }
-        self.batch
+        // Release the world Arc before returning the completed batch.
+        drop(world);
+        (completed, panicked)
     }
 }
 struct Worker {
     send: mpsc::SyncSender<Job>,
-    done: mpsc::Receiver<Batch>,
+    done: mpsc::Receiver<(Batch, bool)>,
     handle: thread::JoinHandle<()>,
     scratch: Batch,
 }
@@ -53,7 +69,6 @@ impl Worker {
             .name("reelback-pack".into())
             .spawn(move || {
                 while let Ok(job) = recv.recv() {
-                    // Release the world reference before signaling completion.
                     if reply.send(job.run()).is_err() {
                         break;
                     }
@@ -121,12 +136,14 @@ impl ServerRoom {
         });
         let active = workers.len().min(count - 1);
         let mut peers = self.peers.iter_mut().filter(|(_, p)| p.game().is_some());
-        let mut pending = 0;
+        let mut dispatched = alloc::vec![false; active];
+        let mut dead = alloc::vec![false; active];
+        let mut panicked = false;
         for (index, worker) in workers.iter_mut().take(active).enumerate() {
             let size = count / (active + 1) + usize::from(index < count % (active + 1));
             for (&sid, peer) in peers.by_ref().take(size) {
                 if let PeerPhase::InGame(game) =
-                    core::mem::replace(&mut peer.state, PeerPhase::Entering)
+                    core::mem::replace(&mut peer.state, PeerPhase::Packing)
                 {
                     worker.scratch.push((sid, game));
                 }
@@ -136,23 +153,40 @@ impl ServerRoom {
                 batch: core::mem::take(&mut worker.scratch),
             };
             if let Err(err) = worker.send.send(job) {
-                worker.scratch = err.0.run();
+                let (done_batch, p) = err.0.run();
+                worker.scratch = done_batch;
+                panicked |= p;
+                if let Some(slot) = dead.get_mut(index) {
+                    *slot = true;
+                }
                 break;
             }
-            pending += 1;
-        }
-        let context = world.context();
-        for (_, peer) in peers {
-            if let Some(game) = peer.game_mut() {
-                game.work.prepared = Some(context.prepare(game));
+            if let Some(slot) = dispatched.get_mut(index) {
+                *slot = true;
             }
         }
-        let mut failed = false;
+        {
+            let context = world.context();
+            for (_, peer) in peers {
+                if let Some(game) = peer.game_mut() {
+                    game.work.prepared = Some(context.prepare(game));
+                }
+            }
+        }
+        let mut failed = panicked;
         for (index, worker) in workers.iter_mut().take(active).enumerate() {
-            if index < pending {
+            if dispatched.get(index).copied().unwrap_or(false) {
                 match worker.done.recv() {
-                    Ok(batch) => worker.scratch = batch,
-                    Err(_) => failed = true,
+                    Ok((batch, p)) => {
+                        worker.scratch = batch;
+                        failed |= p;
+                    }
+                    Err(_) => {
+                        failed = true;
+                        if let Some(slot) = dead.get_mut(index) {
+                            *slot = true;
+                        }
+                    }
                 }
             }
             for (sid, game) in worker.scratch.drain(..) {
@@ -161,7 +195,44 @@ impl ServerRoom {
                 }
             }
         }
-        let world = Arc::try_unwrap(world).map_err(|_| ReplicationError::PreparedBatchMismatch)?;
+        // Join & prune any dead workers BEFORE unwrapping `world` so every Arc clone is dropped
+        // and the room's schemas/shadow/dependencies are guaranteed to be restored.
+        for index in (0..active).rev() {
+            if dead.get(index).copied().unwrap_or(false) {
+                let worker = self.workers.0.remove(index);
+                drop(worker.send);
+                let _ = worker.handle.join();
+            }
+        }
+        // Fail-closed disconnect any peer still left in `PeerPhase::Packing` (never `Entering`).
+        let mut orphaned = Vec::new();
+        for (&sid, peer) in &mut self.peers {
+            if matches!(peer.state, PeerPhase::Packing) {
+                peer.state = PeerPhase::Disconnecting;
+                orphaned.push(sid);
+            }
+        }
+        for sid in orphaned {
+            self.mux.disconnect(
+                sid,
+                DisconnectReason::TransportFault(crate::TransportFaultKind::IoError),
+            );
+        }
+        let world = match Arc::try_unwrap(world) {
+            Ok(w) => w,
+            Err(world) => {
+                // Force-drain remaining workers so every Arc clone is dropped and world state is restored.
+                for worker in self.workers.0.drain(..) {
+                    drop(worker.send);
+                    let _ = worker.handle.join();
+                }
+                let Ok(w) = Arc::try_unwrap(world) else {
+                    return Err(ReplicationError::PreparedBatchMismatch);
+                };
+                failed = true;
+                w
+            }
+        };
         self.schemas = world.schemas;
         self.shadow = world.shadow;
         self.dependencies = world.dependencies;

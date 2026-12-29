@@ -194,13 +194,13 @@ struct ClientHandshake<'a> {
 impl ClientHandshake<'_> {
     async fn io<T, E>(
         &mut self,
-        stage: u16,
+        fault: reelback_core::TransportFaultKind,
         operation: impl std::future::IntoFuture<Output = Result<T, E>>,
     ) -> Option<T> {
         match handshake_io(self.deadline, self.shutdown, operation).await {
             Ok(value) => Some(value),
             Err(error) => {
-                report_handshake_error(error, self.events, self.session, stage).await;
+                report_handshake_error(error, self.events, self.session, fault).await;
                 None
             }
         }
@@ -241,7 +241,13 @@ pub(super) async fn run_client_session(
     let conn = match handshake_io(deadline, &mut shutdown_rx, endpoint.connect(&url)).await {
         Ok(c) => Arc::new(c),
         Err(error) => {
-            report_handshake_error(error, &event_tx, session_id, 1).await;
+            report_handshake_error(
+                error,
+                &event_tx,
+                session_id,
+                reelback_core::TransportFaultKind::ConnectFailed,
+            )
+            .await;
             return;
         }
     };
@@ -252,14 +258,26 @@ pub(super) async fn run_client_session(
         events: &event_tx,
         session: session_id,
     };
-    let Some(opening) = steps.io(2, conn.open_bi()).await else {
+    let Some(opening) = steps
+        .io(
+            reelback_core::TransportFaultKind::HandshakeFailed,
+            conn.open_bi(),
+        )
+        .await
+    else {
         return;
     };
-    let Some((mut ord_send, mut ord_recv)) = steps.io(2, opening).await else {
+    let Some((mut ord_send, mut ord_recv)) = steps
+        .io(reelback_core::TransportFaultKind::HandshakeFailed, opening)
+        .await
+    else {
         return;
     };
     let Some(()) = steps
-        .io(3, ord_send.write_all(&[STREAM_ROLE_ORDERED]))
+        .io(
+            reelback_core::TransportFaultKind::HandshakeFailed,
+            ord_send.write_all(&[STREAM_ROLE_ORDERED]),
+        )
         .await
     else {
         return;
@@ -277,7 +295,13 @@ pub(super) async fn run_client_session(
             .await;
         return;
     };
-    let Some(()) = steps.io(5, ord_send.write_all(&req_frame)).await else {
+    let Some(()) = steps
+        .io(
+            reelback_core::TransportFaultKind::HandshakeFailed,
+            ord_send.write_all(&req_frame),
+        )
+        .await
+    else {
         return;
     };
     let (resp_tag, resp_body) = match handshake_io(
@@ -300,7 +324,13 @@ pub(super) async fn run_client_session(
             return;
         }
         Err(error) => {
-            report_handshake_error(error, &event_tx, session_id, 10).await;
+            report_handshake_error(
+                error,
+                &event_tx,
+                session_id,
+                reelback_core::TransportFaultKind::HandshakeFailed,
+            )
+            .await;
             return;
         }
     };
@@ -325,27 +355,46 @@ pub(super) async fn run_client_session(
                     .await;
                 return;
             }
-            Err(_) => {
+            Err(err) => {
                 conn_guard.close_now(3, b"invalid handshake response");
+                let fault = match err {
+                    crate::ProtocolError::UnsupportedVersion(_) => {
+                        reelback_core::TransportFaultKind::ProtocolMismatch
+                    }
+                    _ => reelback_core::TransportFaultKind::HandshakeFailed,
+                };
                 let _ = event_tx
                     .send_control(InternalEvent::Disconnected {
                         session: session_id,
-                        reason: DisconnectReason::TransportFault(
-                            reelback_core::TransportFaultKind::HandshakeFailed,
-                        ),
+                        reason: DisconnectReason::TransportFault(fault),
                     })
                     .await;
                 return;
             }
         };
 
-    let Some(opening) = steps.io(7, conn.open_bi()).await else {
+    let Some(opening) = steps
+        .io(
+            reelback_core::TransportFaultKind::HandshakeFailed,
+            conn.open_bi(),
+        )
+        .await
+    else {
         return;
     };
-    let Some((mut send, recv)) = steps.io(8, opening).await else {
+    let Some((mut send, recv)) = steps
+        .io(reelback_core::TransportFaultKind::HandshakeFailed, opening)
+        .await
+    else {
         return;
     };
-    let Some(()) = steps.io(9, send.write_all(&[STREAM_ROLE_GAMEPLAY])).await else {
+    let Some(()) = steps
+        .io(
+            reelback_core::TransportFaultKind::HandshakeFailed,
+            send.write_all(&[STREAM_ROLE_GAMEPLAY]),
+        )
+        .await
+    else {
         return;
     };
     let gameplay = (send, recv);
@@ -353,19 +402,43 @@ pub(super) async fn run_client_session(
     // Open the fixed `2..=4` bulk stream pool ONCE for the lifetime of the connection!
     let mut bulk_streams = Vec::with_capacity(usize::from(negotiated_pool));
     for slot in 0..negotiated_pool {
-        let Some(opening_b) = steps.io(7, conn.open_bi()).await else {
+        let Some(opening_b) = steps
+            .io(
+                reelback_core::TransportFaultKind::HandshakeFailed,
+                conn.open_bi(),
+            )
+            .await
+        else {
             return;
         };
-        let Some((mut s, r)) = steps.io(8, opening_b).await else {
+        let Some((mut s, r)) = steps
+            .io(
+                reelback_core::TransportFaultKind::HandshakeFailed,
+                opening_b,
+            )
+            .await
+        else {
             return;
         };
-        let Some(()) = steps.io(9, s.write_all(&[bulk_role_for_slot(slot)])).await else {
+        let Some(()) = steps
+            .io(
+                reelback_core::TransportFaultKind::HandshakeFailed,
+                s.write_all(&[bulk_role_for_slot(slot)]),
+            )
+            .await
+        else {
             return;
         };
         bulk_streams.push((s, r));
     }
 
-    let Some(ready) = steps.io(10, event_tx.reserve_control()).await else {
+    let Some(ready) = steps
+        .io(
+            reelback_core::TransportFaultKind::ControlEgressOverflow,
+            event_tx.reserve_control(),
+        )
+        .await
+    else {
         return;
     };
     run_active_session(

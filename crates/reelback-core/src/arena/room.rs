@@ -262,8 +262,11 @@ where
     }
 
     /// Set the maximum number of unread committed frames. Zero disables capture.
-    pub fn set_settled_frame_capacity(&mut self, capacity: usize) {
-        self.session.set_settled_frame_capacity(capacity);
+    pub fn set_settled_frame_capacity(
+        &mut self,
+        capacity: usize,
+    ) -> Result<(), crate::SessionConfigError> {
+        self.session.set_settled_frame_capacity(capacity)
     }
 
     /// Exports the confirmed boundary while preserving the live speculative world.

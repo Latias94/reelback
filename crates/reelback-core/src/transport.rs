@@ -617,22 +617,21 @@ impl TransportFaultKind {
         }
     }
 
-    /// Maps a wire or worker diagnostic fault code into a typed [`TransportFaultKind`].
+    /// Maps a canonical wire fault code into a typed [`TransportFaultKind`] (1:1 inverse of
+    /// [`Self::wire_code`] for every named variant and every non-reserved `Custom(code)`).
     #[inline]
     #[must_use]
     pub const fn from_wire_code(code: u16) -> Self {
         use crate::transport_framing::fault;
         match code {
-            fault::CONNECT | 20 => Self::ConnectFailed,
-            fault::HANDSHAKE_REQUEST | fault::HANDSHAKE_RESPONSE | 6 | 10 => Self::HandshakeFailed,
+            fault::CONNECT => Self::ConnectFailed,
+            fault::HANDSHAKE_REQUEST | fault::HANDSHAKE_RESPONSE => Self::HandshakeFailed,
+            fault::PROTOCOL_VIOLATION => Self::ProtocolViolation,
+            fault::INGRESS_OVERFLOW => Self::IngressOverflow,
+            fault::CONTROL_EGRESS_OVERFLOW => Self::ControlEgressOverflow,
+            fault::IO_ERROR => Self::IoError,
+            fault::PAYLOAD_TOO_LARGE => Self::PayloadTooLarge,
             fault::PROTOCOL_MISMATCH => Self::ProtocolMismatch,
-            fault::PAYLOAD_TOO_LARGE | 12 => Self::PayloadTooLarge,
-            fault::CONTROL_EGRESS_OVERFLOW | 23 | 0x4345 | 0x4947 | 0x5341 => {
-                Self::ControlEgressOverflow
-            }
-            fault::INGRESS_OVERFLOW | 13 | 0x4150 => Self::IngressOverflow,
-            fault::PROTOCOL_VIOLATION | 3 | 8 | 11 | 14 | 22 => Self::ProtocolViolation,
-            fault::IO_ERROR | 16 | 18 | 21 => Self::IoError,
             other => Self::Custom(other),
         }
     }

@@ -795,7 +795,13 @@ async fn run_client_ws_session(
     let mut ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
         Ok((s, _)) => s,
         Err(error) => {
-            report_handshake_error(error, &event_tx, session_id, 1).await;
+            report_handshake_error(
+                error,
+                &event_tx,
+                session_id,
+                reelback_core::TransportFaultKind::ConnectFailed,
+            )
+            .await;
             return;
         }
     };
@@ -820,7 +826,13 @@ async fn run_client_ws_session(
     )
     .await
     {
-        report_handshake_error(error, &event_tx, session_id, 3).await;
+        report_handshake_error(
+            error,
+            &event_tx,
+            session_id,
+            reelback_core::TransportFaultKind::HandshakeFailed,
+        )
+        .await;
         return;
     }
     let resp_raw = match read_handshake_binary(&mut ws, deadline, &mut shutdown_rx, 4096).await {
@@ -832,7 +844,13 @@ async fn run_client_ws_session(
             return;
         }
         Err(error) => {
-            report_handshake_error(error, &event_tx, session_id, 4).await;
+            report_handshake_error(
+                error,
+                &event_tx,
+                session_id,
+                reelback_core::TransportFaultKind::HandshakeFailed,
+            )
+            .await;
             return;
         }
     };
@@ -860,14 +878,18 @@ async fn run_client_ws_session(
                     .await;
                 return;
             }
-            Err(_) => {
+            Err(err) => {
                 close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
+                let fault = match err {
+                    crate::protocol::ProtocolError::UnsupportedVersion(_) => {
+                        reelback_core::TransportFaultKind::ProtocolMismatch
+                    }
+                    _ => reelback_core::TransportFaultKind::HandshakeFailed,
+                };
                 let _ = event_tx
                     .send_control(InternalEvent::Disconnected {
                         session: session_id,
-                        reason: DisconnectReason::TransportFault(
-                            reelback_core::TransportFaultKind::HandshakeFailed,
-                        ),
+                        reason: DisconnectReason::TransportFault(fault),
                     })
                     .await;
                 return;
@@ -877,7 +899,13 @@ async fn run_client_ws_session(
     let ready = match handshake_io(deadline, &mut shutdown_rx, event_tx.reserve_control()).await {
         Ok(ready) => ready,
         Err(error) => {
-            report_handshake_error(error, &event_tx, session_id, 6).await;
+            report_handshake_error(
+                error,
+                &event_tx,
+                session_id,
+                reelback_core::TransportFaultKind::ControlEgressOverflow,
+            )
+            .await;
             return;
         }
     };
@@ -1213,13 +1241,14 @@ async fn run_active_ws_session<S>(
                                         return (DisconnectReason::LocalClose(0), false);
                                     }
                                 }
-                                Err(_) => {
-                                    return (
-                                        DisconnectReason::TransportFault(
-                                            reelback_core::TransportFaultKind::PayloadTooLarge,
-                                        ),
-                                        false,
-                                    );
+                                Err(err) => {
+                                    let fault = match err {
+                                        crate::protocol::ProtocolError::PayloadTooLarge => {
+                                            reelback_core::TransportFaultKind::PayloadTooLarge
+                                        }
+                                        _ => reelback_core::TransportFaultKind::ProtocolViolation,
+                                    };
+                                    return (DisconnectReason::TransportFault(fault), false);
                                 }
                             }
                         }

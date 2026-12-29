@@ -539,15 +539,15 @@ fn batch_interpolation_skips_missing_tracks_and_reuses_output() {
     }
     let mut out = Vec::with_capacity(2);
     let ptr = out.as_ptr();
+    let time = reelback_core::RenderTime {
+        whole: CompletedTick(3),
+        fraction: 0.5,
+    };
     for _ in 0..2 {
-        client.sample_interpolated_batch(&keys, 3, 0.5, 0.016, &mut out);
+        client.sample_interpolated_batch(&keys, time, 0.016, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].0, keys[0]);
         assert_eq!(out[0].1.position_f64, [1.5, 2.0, 0.0]);
-        let time = reelback_core::RenderTime {
-            whole: CompletedTick(3),
-            fraction: 0.5,
-        };
         assert_eq!(
             client.interpolation().sample(keys[0], time, 0.016),
             Some(out[0].1)
@@ -555,7 +555,7 @@ fn batch_interpolation_skips_missing_tracks_and_reuses_output() {
         assert_eq!(out[1].0, keys[2]);
         assert_eq!(out.as_ptr(), ptr);
     }
-    client.sample_interpolated_batch(&[], 3, 0.5, 0.016, &mut out);
+    client.sample_interpolated_batch(&[], time, 0.016, &mut out);
     assert!(out.is_empty());
 }
 
@@ -704,7 +704,7 @@ fn standalone_view_tracks_poll_with_lifecycle() {
             .push_sample(key, Default::default());
         view.smoother_mut(key).visual_offset = [1.; 3];
     }
-    let _ = view.advance_render_time(0, CompletedTick(10), 0, 0, 1000);
+    let _ = view.advance_render_time(0, CompletedTick(10), 1000);
     let _ = broadcast(
         &mut server,
         &mut client,
@@ -739,5 +739,174 @@ fn standalone_view_tracks_poll_with_lifecycle() {
         view.render_clock_mut()
             .advance_render_time(now, core::num::NonZeroU64::MIN)
             .is_none()
+    );
+}
+
+#[test]
+fn track_h2_presentation_wan_window_extreme_lerp_and_rotation_smoothing() {
+    use reelback_core::{
+        AuthRejectReason, CandidateSpec, ClientPresentation, ClientTransport, CorrectionOutcome,
+        DisconnectReason, DiscontinuityPolicy, FallbackStopReason, FallbackTransportDriver,
+        Interpolatable, PredictedEntityController, PredictedPose, ReconcileThresholds,
+        ReconnectPolicy, RenderTime, SampleHistory, SmoothingAction, TransportFaultKind,
+    };
+
+    // 1. WAN render clock stays strictly behind latest server tick without +RTT/2 overshoot.
+    let mut view = ClientPresentation::new(Default::default());
+    let delay = ClientPresentation::recommended_interpolation_delay_ticks(10_000, 16_667);
+    assert!((2..=8).contains(&delay));
+    for tick in 10..=30u64 {
+        let rt = view.advance_render_time(16_667, CompletedTick(tick), 16_667);
+        assert!(
+            rt.whole.get() <= tick,
+            "render clock {rt:?} must never overshoot latest received server tick {tick}"
+        );
+    }
+
+    // 2. Extreme-magnitude lerp must not overflow to Inf/NaN, and [T; N]::extrapolate works.
+    let mut history: SampleHistory<[f32; 2]> = SampleHistory::new(4);
+    history.push(CompletedTick(1), 0, [-f32::MAX, 10.0]);
+    history.push(CompletedTick(2), 0, [f32::MAX, 20.0]);
+    let mid = history
+        .sample(
+            RenderTime {
+                whole: CompletedTick(1),
+                fraction: 0.5,
+            },
+            SmoothingAction::InterpolateAndExtrapolate {
+                max_extrapolation_ticks: 2,
+            },
+            DiscontinuityPolicy::Snap,
+        )
+        .unwrap();
+    assert!(mid[0].is_finite() && mid[0].abs() < 1.0);
+    assert!((mid[1] - 15.0).abs() < 1e-4);
+    let extrap = <[f32; 2] as Interpolatable>::extrapolate(&[10.0, 2.0], &[20.0, 6.0], 0.5);
+    assert!((extrap[0] - 25.0).abs() < 1e-4 && (extrap[1] - 8.0).abs() < 1e-4);
+
+    // 3. Non-replay commit_correction smooths rotation deltas and decays exponentially.
+    let mut controller = PredictedEntityController::new(ReconcileThresholds::default(), 0.05, 2.0);
+    let predicted = PredictedPose {
+        position_m: [0.0; 3],
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        linear_velocity_mps: [0.0; 3],
+        angular_velocity_rps: [0.0; 3],
+        sleeping: false,
+    };
+    let auth = PredictedPose {
+        rotation_xyzw: [0.0, 0.0, 0.04, 0.999_199_7],
+        ..predicted
+    };
+    let plan = controller.classify(&predicted, &auth);
+    assert!(matches!(
+        controller.commit_correction(CompletedTick(1), plan),
+        CorrectionOutcome::Applied(_)
+    ));
+    let before = controller.smoother().visual_rot_offset;
+    assert!(before[2].abs() > 0.01);
+    let _ = controller.step_visual_offset(0.05, [0.0; 3]);
+    let after = controller.smoother().visual_rot_offset;
+    assert!(after[2].abs() < before[2].abs());
+
+    // 4. Exhaustive 0..=u16::MAX round-trip parity for AuthRejectReason and TransportFaultKind.
+    for raw in 0..=u16::MAX {
+        let auth_r = AuthRejectReason::from_code(raw);
+        assert_eq!(auth_r.code(), raw);
+        let fault = TransportFaultKind::from_wire_code(raw);
+        if raw != reelback_core::transport_framing::fault::HANDSHAKE_RESPONSE {
+            assert_eq!(fault.wire_code(), raw);
+        } else {
+            assert_eq!(fault, TransportFaultKind::HandshakeFailed);
+        }
+    }
+
+    // 5. FallbackTransportDriver::disconnect preserves ProtocolMismatch & AuthRejected stop reasons.
+    let driver =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = driver.connector();
+    let mut fb = FallbackTransportDriver::boxed(
+        vec![CandidateSpec::new("primary", 1_000_000)],
+        ReconnectPolicy::default(),
+        move |_| {
+            Ok(alloc::boxed::Box::new(
+                conn.connect_local_client(Vec::new()),
+            ))
+        },
+    )
+    .unwrap();
+    let _ = fb.poll_client(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
+    fb.disconnect(DisconnectReason::TransportFault(
+        TransportFaultKind::ProtocolMismatch,
+    ));
+    assert_eq!(fb.stop_reason(), Some(FallbackStopReason::ProtocolMismatch));
+}
+
+#[test]
+fn server_pool_preserves_global_despawns_across_parallel_broadcast() {
+    let driver =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = driver.connector();
+    let mut c1 = ClientRoom::new(
+        conn.connect_local_client(Vec::new()),
+        SchemaTable::new(),
+        ClientRoomConfig::default(),
+    );
+    let mut c2 = ClientRoom::new(
+        conn.connect_local_client(Vec::new()),
+        SchemaTable::new(),
+        ClientRoomConfig::default(),
+    );
+    let mut server = ServerRoom::new(
+        SchemaTable::new(),
+        ServerRoomConfig {
+            parallel_peer_threshold: 2,
+            parallel_max_threads: 2,
+            ..Default::default()
+        },
+    );
+    server.mount_driver(driver);
+    let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    let _ = c1.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    let _ = c2.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    c1.signal_in_game().unwrap();
+    c2.signal_in_game().unwrap();
+    let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+
+    let doomed = entity(99, 0);
+    let alive = entity(100, 0);
+    server.despawn_entity(doomed);
+    let now = Timestamp::from_millis(16);
+    server
+        .broadcast_tick(
+            CompletedTick(1),
+            now,
+            |_, _, vis, _| {
+                vis.push((doomed, ViewMask::PUBLIC));
+                vis.push((alive, ViewMask::PUBLIC));
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    let _ = c1.poll(now, PollBudget::default(), &mut Vec::new());
+    let _ = c2.poll(now, PollBudget::default(), &mut Vec::new());
+    assert!(!c1.is_entity_spawned(doomed) && c1.is_entity_spawned(alive));
+    assert!(!c2.is_entity_spawned(doomed) && c2.is_entity_spawned(alive));
+    // Verify globally_despawned survived the Arc::try_unwrap round-trip on tick 2 as well!
+    let now2 = Timestamp::from_millis(32);
+    server
+        .broadcast_tick(
+            CompletedTick(2),
+            now2,
+            |_, _, vis, _| {
+                vis.push((doomed, ViewMask::PUBLIC));
+                vis.push((alive, ViewMask::PUBLIC));
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    let _ = c1.poll(now2, PollBudget::default(), &mut Vec::new());
+    assert!(
+        !c1.is_entity_spawned(doomed),
+        "global despawn tombstone must survive pooled broadcast_tick"
     );
 }

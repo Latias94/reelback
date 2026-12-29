@@ -442,7 +442,14 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         }
         self.pending_events
             .push_back(ClientTransportEvent::Disconnected { reason });
-        self.state = Stopped(FallbackStopReason::LocalCancelled);
+        let stop = match reason {
+            DisconnectReason::TransportFault(TransportFaultKind::ProtocolMismatch) => {
+                FallbackStopReason::ProtocolMismatch
+            }
+            DisconnectReason::AuthRejected(auth) => FallbackStopReason::AuthRejected(auth),
+            _ => FallbackStopReason::LocalCancelled,
+        };
+        self.state = Stopped(stop);
     }
 
     fn enter_rival_409_recovery(&mut self, now: Timestamp) {
@@ -812,13 +819,13 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                                 .iter()
                                 .all(|e| !matches!(e, ClientTransportEvent::Message { .. }))
                             && let ClientTransportEvent::Disconnected { reason } = ev
-                            && (reason.is_retryable()
+                            && ((reason.is_retryable()
+                                && (!matches!(reason, DisconnectReason::RemoteClose(_))
+                                    || self.policy.retry_on_remote_close))
                                 || reason
                                     == DisconnectReason::AuthRejected(
                                         AuthRejectReason::DuplicatePeer,
-                                    )
-                                || (self.policy.retry_on_remote_close
-                                    && matches!(reason, DisconnectReason::RemoteClose(_))))
+                                    ))
                         {
                             same_batch_rival_failure = Some(reason);
                             break;

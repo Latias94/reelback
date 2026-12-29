@@ -63,9 +63,12 @@ pub struct SpawnLayout {
     /// Required initial components.
     pub required_components: Vec<ComponentId>,
 }
-/// Canonical readiness manifest.
+/// Canonical readiness manifest combining spawn layouts and optional event contracts.
 #[derive(Debug, Default, Clone)]
-pub struct SpawnLayoutRegistry(BTreeMap<SpawnLayoutId, SpawnLayout>);
+pub struct SpawnLayoutRegistry {
+    layouts: BTreeMap<SpawnLayoutId, SpawnLayout>,
+    events: BTreeMap<u16, reelback_wire::ManifestEvent>,
+}
 impl SpawnLayoutRegistry {
     /// Empty manifest.
     pub fn new() -> Self {
@@ -73,39 +76,38 @@ impl SpawnLayoutRegistry {
     }
     /// Reject duplicate IDs and normalize component sets.
     pub fn register(&mut self, mut layout: SpawnLayout) -> bool {
-        if self.0.contains_key(&layout.id) {
+        if self.layouts.contains_key(&layout.id) {
             return false;
         }
         layout.required_components.sort_unstable();
         layout.required_components.dedup();
-        self.0.insert(layout.id, layout);
+        self.layouts.insert(layout.id, layout);
         true
+    }
+    /// Registers a versioned event contract into the canonical readiness manifest.
+    pub fn register_event(
+        &mut self,
+        event: reelback_wire::ManifestEvent,
+    ) -> Result<(), reelback_wire::SchemaError> {
+        if self.events.contains_key(&event.id) {
+            return Err(reelback_wire::SchemaError::DuplicateEvent(event.id));
+        }
+        self.events.insert(event.id, event);
+        Ok(())
     }
     /// Resolve a registered entry.
     pub fn get(&self, id: SpawnLayoutId) -> Option<&SpawnLayout> {
-        self.0.get(&id)
+        self.layouts.get(&id)
     }
-    /// Bind all normalized layout contracts to the handshake.
+    /// Bind all normalized schemas, events, and layout contracts to the handshake using the exact
+    /// same canonical digest as [`Self::protocol_manifest`].
     pub fn readiness_fingerprint(&self, schemas: &reelback_wire::SchemaTable) -> [u8; 32] {
-        let base = crate::readiness_fingerprint(schemas);
-        if self.0.is_empty() {
-            return base;
-        }
-        let mut h = blake3::Hasher::new_derive_key("reelback.room.layouts");
-        h.update(&base);
-        for (id, l) in &self.0 {
-            h.update(&id.0.to_le_bytes());
-            h.update(&(l.required_components.len() as u64).to_le_bytes());
-            for c in &l.required_components {
-                h.update(&c.0.to_le_bytes());
-            }
-        }
-        *h.finalize().as_bytes()
+        self.protocol_manifest(schemas).fingerprint()
     }
 
     /// Exports a canonical [`reelback_wire::ProtocolManifest`] combining the registered component
-    /// schemas and spawn layouts under [`crate::ROOM_PROTOCOL_VERSION`] for peer compatibility
-    /// diagnostics (`ProtocolManifest::diff`).
+    /// schemas, events, and spawn layouts under [`crate::ROOM_PROTOCOL_VERSION`] for peer
+    /// compatibility diagnostics (`ProtocolManifest::diff`).
     #[must_use]
     pub fn protocol_manifest(
         &self,
@@ -113,7 +115,10 @@ impl SpawnLayoutRegistry {
     ) -> reelback_wire::ProtocolManifest {
         let mut manifest =
             reelback_wire::ProtocolManifest::from_schemas(crate::ROOM_PROTOCOL_VERSION, schemas);
-        for (id, layout) in &self.0 {
+        for event in self.events.values() {
+            let _ = manifest.add_event(event.clone());
+        }
+        for (id, layout) in &self.layouts {
             let _ = manifest.add_layout(reelback_wire::ManifestLayout {
                 id: id.0,
                 name: alloc::format!("layout_{}", id.0),

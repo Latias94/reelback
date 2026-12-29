@@ -750,12 +750,16 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     payload: data,
                 }));
             }
-            Err(_) => {
+            Err(err) => {
+                let fault = match err {
+                    crate::ProtocolError::PayloadTooLarge => {
+                        reelback_core::TransportFaultKind::PayloadTooLarge
+                    }
+                    _ => reelback_core::TransportFaultKind::ProtocolViolation,
+                };
                 self.teardown_session(
                     sid,
-                    DisconnectReason::TransportFault(
-                        reelback_core::TransportFaultKind::PayloadTooLarge,
-                    ),
+                    DisconnectReason::TransportFault(fault),
                     true,
                     false,
                     true,
@@ -1066,17 +1070,24 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 );
                 return;
             }
-            let Ok(req) = decode_handshake_request(payload) else {
-                self.teardown_session(
-                    sid,
-                    DisconnectReason::TransportFault(
-                        reelback_core::TransportFaultKind::ProtocolViolation,
-                    ),
-                    true,
-                    false,
-                    false,
-                );
-                return;
+            let req = match decode_handshake_request(payload) {
+                Ok(req) => req,
+                Err(err) => {
+                    let fault = match err {
+                        crate::ProtocolError::UnsupportedVersion(_) => {
+                            reelback_core::TransportFaultKind::ProtocolMismatch
+                        }
+                        _ => reelback_core::TransportFaultKind::ProtocolViolation,
+                    };
+                    self.teardown_session(
+                        sid,
+                        DisconnectReason::TransportFault(fault),
+                        true,
+                        false,
+                        false,
+                    );
+                    return;
+                }
             };
             let neg_rel = self
                 .config
@@ -1178,12 +1189,16 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         true,
                     );
                 }
-                Err(_) => {
+                Err(err) => {
+                    let fault = match err {
+                        crate::ProtocolError::UnsupportedVersion(_) => {
+                            reelback_core::TransportFaultKind::ProtocolMismatch
+                        }
+                        _ => reelback_core::TransportFaultKind::HandshakeFailed,
+                    };
                     self.teardown_session(
                         sid,
-                        DisconnectReason::TransportFault(
-                            reelback_core::TransportFaultKind::HandshakeFailed,
-                        ),
+                        DisconnectReason::TransportFault(fault),
                         true,
                         false,
                         true,

@@ -12,11 +12,14 @@ pub enum HandshakeStepError {
 impl HandshakeStepError {
     /// Maps a client-side handshake failure to its disconnect reason (`None` on clean shutdown).
     #[must_use]
-    pub const fn disconnect_reason(self, stage: u16) -> Option<reelback_core::DisconnectReason> {
+    pub const fn disconnect_reason(
+        self,
+        fault: reelback_core::TransportFaultKind,
+    ) -> Option<reelback_core::DisconnectReason> {
         match self {
             Self::Shutdown => None,
             Self::Deadline => Some(reelback_core::DisconnectReason::TimedOut),
-            Self::Io => Some(reelback_core::DisconnectReason::transport_fault(stage)),
+            Self::Io => Some(reelback_core::DisconnectReason::TransportFault(fault)),
         }
     }
 }
@@ -228,9 +231,9 @@ pub async fn report_handshake_error<H>(
     error: HandshakeStepError,
     tx: &EventSender<H>,
     session: SessionId,
-    stage: u16,
+    fault: reelback_core::TransportFaultKind,
 ) {
-    let Some(reason) = error.disconnect_reason(stage) else {
+    let Some(reason) = error.disconnect_reason(fault) else {
         return;
     };
     let _ = tx

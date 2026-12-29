@@ -261,6 +261,9 @@ enum PeerPhase {
     Loading,
     Entering,
     InGame(Box<InGamePeerState>),
+    /// Temporarily checked out to a parallel pack worker (`ServerRoom::prepare_pooled`).
+    /// Never treated as `Entering`, and fail-closed disconnected if a worker exits abnormally.
+    Packing,
     Disconnecting,
 }
 impl PeerPhase {
@@ -268,7 +271,7 @@ impl PeerPhase {
         Some(match self {
             Self::Loading => PeerStage::Loading,
             Self::Entering => PeerStage::Entering,
-            Self::InGame(_) => PeerStage::InGame,
+            Self::InGame(_) | Self::Packing => PeerStage::InGame,
             Self::Disconnecting => return None,
         })
     }
@@ -1033,8 +1036,24 @@ impl ServerRoom {
                 .all(|c| self.schemas.get(*c).is_some())
             && self.layouts.register(l)
     }
-    /// Exports this room's canonical [`reelback_wire::ProtocolManifest`] (schemas + spawn layouts
-    /// under [`crate::ROOM_PROTOCOL_VERSION`]) for structured mismatch diagnostics.
+    /// Registers a versioned application/gameplay event contract into this room's canonical
+    /// [`reelback_wire::ProtocolManifest`] before peers enter `InGame`.
+    pub fn register_manifest_event(
+        &mut self,
+        event: reelback_wire::ManifestEvent,
+    ) -> Result<bool, reelback_wire::SchemaError> {
+        if !self
+            .peers
+            .values()
+            .all(|p| matches!(p.state, PeerPhase::Loading))
+        {
+            return Ok(false);
+        }
+        self.layouts.register_event(event)?;
+        Ok(true)
+    }
+    /// Exports this room's canonical [`reelback_wire::ProtocolManifest`] (schemas + events + spawn
+    /// layouts under [`crate::ROOM_PROTOCOL_VERSION`]) matching the wire readiness fingerprint.
     #[must_use]
     pub fn protocol_manifest(&self) -> reelback_wire::ProtocolManifest {
         self.layouts.protocol_manifest(&self.schemas)

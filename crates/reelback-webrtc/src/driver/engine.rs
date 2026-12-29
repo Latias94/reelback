@@ -741,14 +741,24 @@ impl WebRtcEngine {
                     }
                     Lane::ReliableOrdered => {
                         let max_rel = limits.max_reliable_message;
-                        let Ok(frame) = decode_ordered_frame(&data.data, max_rel) else {
-                            self.teardown_session(
-                                session_id,
-                                DisconnectReason::TransportFault(
-                                    reelback_core::TransportFaultKind::ProtocolViolation,
-                                ),
-                            );
-                            return;
+                        let frame = match decode_ordered_frame(&data.data, max_rel) {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                let fault = match err {
+                                    crate::ProtocolError::UnsupportedVersion(_) => {
+                                        reelback_core::TransportFaultKind::ProtocolMismatch
+                                    }
+                                    crate::ProtocolError::PayloadTooLarge => {
+                                        reelback_core::TransportFaultKind::PayloadTooLarge
+                                    }
+                                    _ => reelback_core::TransportFaultKind::ProtocolViolation,
+                                };
+                                self.teardown_session(
+                                    session_id,
+                                    DisconnectReason::TransportFault(fault),
+                                );
+                                return;
+                            }
                         };
                         match frame {
                             OrderedFrame::HandshakeReq(req) => {

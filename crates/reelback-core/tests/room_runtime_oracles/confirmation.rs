@@ -1152,16 +1152,30 @@ fn feedback_sequence_advances_without_a_receipt_frontier() {
 fn readiness_v3_matches_independent_hello_and_ack_vectors() {
     assert_eq!(crate::ROOM_PROTOCOL_VERSION, 3);
     let (schemas, _) = make_schema_table();
-    let mut expected = blake3::Hasher::new_derive_key("reelback.room.readiness");
+    let mut expected = blake3::Hasher::new_derive_key("reelback.protocol-manifest.v1");
     expected.update(&[3]);
-    expected.update(&schemas.fingerprint().0);
+    expected.update(&(schemas.schemas().len() as u64).to_le_bytes());
+    for s in schemas.schemas() {
+        expected.update(&s.id().0.to_le_bytes());
+        expected.update(&(s.name().len() as u64).to_le_bytes());
+        expected.update(s.name().as_bytes());
+        expected.update(&s.fingerprint().0);
+        expected.update(&(s.word_count() as u64).to_le_bytes());
+        expected.update(&(s.fields().len() as u64).to_le_bytes());
+    }
+    expected.update(&0u64.to_le_bytes()); // events
+    expected.update(&0u64.to_le_bytes()); // layouts
+    let digest = *expected.finalize().as_bytes();
+    assert_eq!(digest, crate::readiness_fingerprint(&schemas));
     let mut hello = vec![0x47];
-    hello.extend(expected.finalize().as_bytes());
+    hello.extend(digest);
     let mut c = ClientRoom::new(driver(), schemas.clone(), ClientRoomConfig::default());
+    assert_eq!(c.protocol_manifest().fingerprint(), digest);
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     c.signal_in_game().unwrap();
     assert_eq!(c.driver().staged_outbound[0].1.payload, hello);
     let mut s = ServerRoom::new(schemas, Default::default());
+    assert_eq!(s.protocol_manifest().fingerprint(), digest);
     let mut d = driver();
     d.inbound.push_back(message(Lane::ReliableOrdered, hello));
     let k = s.mount_driver(d);

@@ -693,8 +693,11 @@ function createWorkerRuntime({
         const ver = respView.getUint16(0, false);
         const negotiatedPool = resp.body[2];
         const negotiatedMaxRel = respView.getUint32(3, false);
+        if (ver !== WT_PROTOCOL_VERSION) {
+          cleanupAndNotify("transport_fault", 426);
+          return;
+        }
         if (
-          ver !== WT_PROTOCOL_VERSION ||
           negotiatedPool < MIN_BULK_STREAMS ||
           negotiatedPool > reqPool || negotiatedMaxRel > maxReliable ||
           negotiatedMaxRel === 0
@@ -1028,8 +1031,12 @@ function createWorkerRuntime({
       if (frame[0] === FRAME_TAG_HANDSHAKE_REJECT) {
         return handleRejection(frame.subarray(1), 6);
       }
+      if (frame[0] === FRAME_TAG_HANDSHAKE_OK && frame.length === 11 &&
+          view.getUint16(1) !== WS_PROTOCOL_VERSION) {
+        return cleanupAndNotify("transport_fault", 426);
+      }
       if (frame[0] !== FRAME_TAG_HANDSHAKE_OK || frame.length !== 11 ||
-          view.getUint16(1) !== WS_PROTOCOL_VERSION || !view.getUint32(3) || !view.getUint32(7) ||
+          !view.getUint32(3) || !view.getUint32(7) ||
           view.getUint32(3) > maxReliable || view.getUint32(7) > lastMaxUnreliable) {
         return cleanupAndNotify("transport_fault", 6);
       }

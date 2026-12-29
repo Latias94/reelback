@@ -1074,3 +1074,15 @@ test('WT sibling FIN waits 300ms for delayed APPLICATION_CLOSE even when Ordered
   f.resolveClosed({ closeCode: 403, reason: 'AUTH:403' }); await settle();
   assert.deepEqual(f.of('disconnected'), [terminal('auth_rejected', 403)]);
 });
+
+test('WT and WS report protocol mismatch code 426 on unsupported wire versions', async () => {
+  const wtOldVer = '000000080200010200010000';
+  const f = fixture({ response: wtOldVer });
+  await f.connected;
+  assert.deepEqual(f.of('disconnected'), [terminal('transport_fault', 426)]);
+
+  const wsOldVer = '0200010001000000000400';
+  const ws = socketFixture();
+  ws.feed(wsOldVer);
+  assert.deepEqual(ws.of('disconnected'), [terminal('transport_fault', 426)]);
+});

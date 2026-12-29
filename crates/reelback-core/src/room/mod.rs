@@ -101,13 +101,11 @@ pub const PROTOCOL_MISMATCH: u16 = 426;
 /// The link cannot carry mandatory input acknowledgements.
 pub const CONTROL_MTU_FAULT: u16 = 413;
 
-/// Version-bound schema fingerprint. Keeping the original hello length makes older
-/// servers explicitly reject incompatible clients at their schema gate too.
+/// Canonical protocol-manifest readiness fingerprint bound to [`ROOM_PROTOCOL_VERSION`].
+/// Matches [`reelback_wire::ProtocolManifest::from_schemas`] identically so any handshake
+/// `AuthRejectReason::SchemaMismatch` can be diagnosed via [`reelback_wire::ProtocolManifest::diff`].
 pub fn readiness_fingerprint(schemas: &reelback_wire::SchemaTable) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("reelback.room.readiness");
-    h.update(&[ROOM_PROTOCOL_VERSION]);
-    h.update(&schemas.fingerprint().0);
-    *h.finalize().as_bytes()
+    reelback_wire::ProtocolManifest::from_schemas(ROOM_PROTOCOL_VERSION, schemas).fingerprint()
 }
 /// Default safety ceiling on packed state datagram payload bytes.
 pub(crate) const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1200;

@@ -70,9 +70,21 @@ async fn shutdown_precedes_deadline_and_io() {
         DisconnectReason::LocalClose(37)
     );
     let (sender, mut queue) = EventSender::<()>::channel(config()).unwrap();
-    report_handshake_error(HandshakeStepError::Shutdown, &sender, A, 9).await;
+    report_handshake_error(
+        HandshakeStepError::Shutdown,
+        &sender,
+        A,
+        reelback_core::TransportFaultKind::ControlEgressOverflow,
+    )
+    .await;
     assert!(queue.is_empty());
-    report_handshake_error(HandshakeStepError::Io, &sender, A, 9).await;
+    report_handshake_error(
+        HandshakeStepError::Io,
+        &sender,
+        A,
+        reelback_core::TransportFaultKind::ControlEgressOverflow,
+    )
+    .await;
     assert!(matches!(
         queue.try_recv(),
         Ok((
