@@ -360,35 +360,6 @@ impl Default for ClientRoomConfig {
     }
 }
 
-/// Typed access shared by borrowed updates, buffered events and confirmation cuts.
-struct ViewFilteredWords<'a> {
-    id: ComponentId,
-    view: ViewMask,
-    words: &'a [u32],
-}
-impl ViewFilteredWords<'_> {
-    fn apply<T: reelback_wire::ReplicateShadow>(
-        &self,
-        component: reelback_wire::TypedComponent<T>,
-        target: &mut T,
-    ) -> Result<(), reelback_wire::DecodeError> {
-        if self.id != component.id() {
-            return Err(reelback_wire::DecodeError::SchemaMismatch);
-        }
-        target.apply_shadow_for_view(self.words, self.view)
-    }
-    fn decode<T: reelback_wire::ReplicateShadow>(
-        &self,
-        component: reelback_wire::TypedComponent<T>,
-        schema: &reelback_wire::ComponentSchema,
-    ) -> Result<T, reelback_wire::DecodeError> {
-        if self.id != component.id() || !schema.is_full_view(self.view) {
-            return Err(reelback_wire::DecodeError::SchemaMismatch);
-        }
-        T::decode_shadow(self.words)
-    }
-}
-
 /// Full authoritative component projection for one observer view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmationCutEntry {
@@ -404,18 +375,19 @@ pub struct ConfirmationCutEntry {
     pub words: Vec<u32>,
 }
 impl ConfirmationCutEntry {
+    /// Borrows this entry as a [`reelback_wire::ComponentProjection`].
+    #[inline]
+    #[must_use]
+    pub fn projection(&self) -> reelback_wire::ComponentProjection<'_> {
+        reelback_wire::ComponentProjection::new(self.component, self.view, &self.words)
+    }
     /// Updates visible fields of the matching typed component.
     pub fn apply<T: reelback_wire::ReplicateShadow>(
         &self,
         component: reelback_wire::TypedComponent<T>,
         target: &mut T,
     ) -> Result<(), reelback_wire::DecodeError> {
-        ViewFilteredWords {
-            id: self.component,
-            view: self.view,
-            words: &self.words,
-        }
-        .apply(component, target)
+        self.projection().apply(component, target)
     }
     /// Decodes a complete value only when all registered fields were visible.
     pub fn decode<T: reelback_wire::ReplicateShadow>(
@@ -426,12 +398,7 @@ impl ConfirmationCutEntry {
         let schema = schemas
             .get(self.component)
             .ok_or(reelback_wire::DecodeError::SchemaMismatch)?;
-        ViewFilteredWords {
-            id: self.component,
-            view: self.view,
-            words: &self.words,
-        }
-        .decode(component, schema)
+        self.projection().decode(component, schema)
     }
 }
 
@@ -694,6 +661,27 @@ impl ClientEventRef<'_> {
 }
 
 impl<W: AsRef<[u32]>, B> ClientEvent<W, B> {
+    /// Borrows the delivered [`reelback_wire::ComponentProjection`] when this event is a
+    /// [`Self::ComponentUpdated`], unifying buffered and borrowed update inspection with
+    /// [`ConfirmationCutEntry::projection`].
+    #[inline]
+    #[must_use]
+    pub fn projection(&self) -> Option<reelback_wire::ComponentProjection<'_>> {
+        match self {
+            Self::ComponentUpdated {
+                component,
+                view,
+                words,
+                ..
+            } => Some(reelback_wire::ComponentProjection::new(
+                *component,
+                *view,
+                words.as_ref(),
+            )),
+            _ => None,
+        }
+    }
+
     /// Applies a matching buffered [`Self::ComponentUpdated`] snapshot onto `target` using only
     /// fields visible under the delivered [`ViewMask`], preserving hidden fields untouched.
     ///
@@ -711,13 +699,9 @@ impl<W: AsRef<[u32]>, B> ClientEvent<W, B> {
                 tick,
                 ..
             } if *comp_id == component.id() => Some(
-                ViewFilteredWords {
-                    id: *comp_id,
-                    view: *view,
-                    words: words.as_ref(),
-                }
-                .apply(component, target)
-                .map(|()| *tick),
+                reelback_wire::ComponentProjection::new(*comp_id, *view, words.as_ref())
+                    .apply(component, target)
+                    .map(|()| *tick),
             ),
             _ => None,
         }
@@ -745,13 +729,9 @@ impl<W: AsRef<[u32]>, B> ClientEvent<W, B> {
                     return Some(Err(reelback_wire::DecodeError::SchemaMismatch));
                 };
                 Some(
-                    ViewFilteredWords {
-                        id: *comp_id,
-                        view: *view,
-                        words: words.as_ref(),
-                    }
-                    .decode(component, schema)
-                    .map(|value| (*entity, *tick, *view, value)),
+                    reelback_wire::ComponentProjection::new(*comp_id, *view, words.as_ref())
+                        .decode(component, schema)
+                        .map(|value| (*entity, *tick, *view, value)),
                 )
             }
             _ => None,

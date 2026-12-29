@@ -10,8 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
-    World3d,
+    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
 };
 use reelback::core::{
     BeforeFrame, ClientRoom, ClientRoomConfig, CompletedTick, DecodedRecordAction, DesyncPolicy,
@@ -27,7 +26,9 @@ use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
     FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
 };
-use reelback_baryx::{BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d};
+use reelback_baryx::{
+    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
+};
 
 struct CountingAlloc;
 
@@ -282,19 +283,19 @@ fn check_shadow_table_warm_upsert_zero_alloc() {
 
 struct ZeroAllocDriver;
 
-impl BaryxSimDriver3d for ZeroAllocDriver {
+impl BaryxSimDriver<Dim3d> for ZeroAllocDriver {
     type Input = i8;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        _entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 

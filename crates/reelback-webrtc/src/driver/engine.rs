@@ -520,7 +520,12 @@ impl WebRtcEngine {
                 match sess.rtc.poll_output() {
                     Ok(out) => out,
                     Err(_) => {
-                        self.teardown_session(session_id, DisconnectReason::TransportFault(5));
+                        self.teardown_session(
+                            session_id,
+                            DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::IoError,
+                            ),
+                        );
                         return;
                     }
                 }
@@ -587,7 +592,12 @@ impl WebRtcEngine {
         match event {
             Event::ChannelOpen(id, label) => {
                 let Some(lane) = lane_from_label(&label) else {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                    self.teardown_session(
+                        session_id,
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::ProtocolViolation,
+                        ),
+                    );
                     return;
                 };
                 let valid_open = {
@@ -611,7 +621,12 @@ impl WebRtcEngine {
                     }
                 };
                 if !valid_open {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                    self.teardown_session(
+                        session_id,
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::ProtocolViolation,
+                        ),
+                    );
                     return;
                 }
                 match self.role {
@@ -669,7 +684,12 @@ impl WebRtcEngine {
                     // Text and binary use distinct SCTP PPIDs, so binary [0] stays intact.
                     data.data.clear();
                 } else if !data.binary {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                    self.teardown_session(
+                        session_id,
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::ProtocolViolation,
+                        ),
+                    );
                     return;
                 }
 
@@ -693,7 +713,12 @@ impl WebRtcEngine {
                             limits.max_reliable_message
                         };
                         if data.data.len() > ceiling {
-                            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                            self.teardown_session(
+                                session_id,
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::PayloadTooLarge,
+                                ),
+                            );
                             return;
                         }
                         let len = data.data.len() as u64;
@@ -706,13 +731,23 @@ impl WebRtcEngine {
                             received_at: now,
                             payload: data.data.into(),
                         })) {
-                            self.teardown_session(session_id, DisconnectReason::TransportFault(7));
+                            self.teardown_session(
+                                session_id,
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::IngressOverflow,
+                                ),
+                            );
                         }
                     }
                     Lane::ReliableOrdered => {
                         let max_rel = limits.max_reliable_message;
                         let Ok(frame) = decode_ordered_frame(&data.data, max_rel) else {
-                            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                            self.teardown_session(
+                                session_id,
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ProtocolViolation,
+                                ),
+                            );
                             return;
                         };
                         match frame {
@@ -720,7 +755,9 @@ impl WebRtcEngine {
                                 if self.role != Role::Server {
                                     self.teardown_session(
                                         session_id,
-                                        DisconnectReason::TransportFault(2),
+                                        DisconnectReason::TransportFault(
+                                            reelback_core::TransportFaultKind::ProtocolViolation,
+                                        ),
                                     );
                                     return;
                                 }
@@ -730,7 +767,9 @@ impl WebRtcEngine {
                                 if self.role != Role::Client {
                                     self.teardown_session(
                                         session_id,
-                                        DisconnectReason::TransportFault(2),
+                                        DisconnectReason::TransportFault(
+                                            reelback_core::TransportFaultKind::ProtocolViolation,
+                                        ),
                                     );
                                     return;
                                 }
@@ -744,7 +783,9 @@ impl WebRtcEngine {
                                 if !is_connected {
                                     self.teardown_session(
                                         session_id,
-                                        DisconnectReason::TransportFault(2),
+                                        DisconnectReason::TransportFault(
+                                            reelback_core::TransportFaultKind::ProtocolViolation,
+                                        ),
                                     );
                                     return;
                                 }
@@ -765,7 +806,9 @@ impl WebRtcEngine {
                                 })) {
                                     self.teardown_session(
                                         session_id,
-                                        DisconnectReason::TransportFault(7),
+                                        DisconnectReason::TransportFault(
+                                            reelback_core::TransportFaultKind::IngressOverflow,
+                                        ),
                                     );
                                 }
                             }
@@ -862,7 +905,12 @@ impl WebRtcEngine {
                         .application_drops
                         .saturating_add((before + 1 - early_frames.len()) as u64)
                 }
-                Err(_) => self.teardown_session(id, DisconnectReason::TransportFault(7)),
+                Err(_) => self.teardown_session(
+                    id,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::IngressOverflow,
+                    ),
+                ),
             }
         }
     }
@@ -1029,7 +1077,12 @@ impl WebRtcEngine {
                     }
                 }
                 if fault {
-                    self.teardown_session(sid, DisconnectReason::TransportFault(5));
+                    self.teardown_session(
+                        sid,
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::IoError,
+                        ),
+                    );
                     continue;
                 }
                 self.drain_session(sid, now);
@@ -1489,19 +1542,23 @@ mod tests {
         for (frame, reason) in [
             (
                 encode_handshake_ok(u32::MAX, 1),
-                DisconnectReason::TransportFault(2),
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
             ),
             (
                 encode_handshake_ok(1, u32::MAX),
-                DisconnectReason::TransportFault(2),
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
             ),
             (
                 encode_handshake_reject(403, "FULL:503"),
-                DisconnectReason::AuthRejected(403),
+                DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
             ),
             (
                 encode_handshake_reject(503, "FULL:maintenance"),
-                DisconnectReason::AuthRejected(503),
+                DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
             ),
             (
                 encode_handshake_reject(503, "FULL:503"),
@@ -1543,7 +1600,7 @@ mod tests {
         let prefix = server.outbound_datagrams.len();
         assert!(prefix > 0);
         server.config.max_outbound_datagrams = prefix + 1;
-        let reason = DisconnectReason::AuthRejected(403);
+        let reason = DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403));
         server.disconnect(sid, reason);
         assert!(server.pending_events.is_empty());
         assert_eq!(server.pending_connections, 0);
@@ -1763,7 +1820,7 @@ mod tests {
             }
             let _ = client.poll(now, &mut events, PollBudget::default());
             assert!(events.iter().any(|e| matches!(
-            e, TransportEvent::Disconnected { session, reason: DisconnectReason::AuthRejected(1) }
+            e, TransportEvent::Disconnected { session, reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(1)) }
                 if *session == client_id
         )));
         }

@@ -1173,7 +1173,7 @@ fn readiness_v3_matches_independent_hello_and_ack_vectors() {
 }
 #[test]
 fn readiness_rejects_old_protocol_and_links_below_control_mtu() {
-    use reelback_core::room::{CONTROL_MTU_FAULT, PROTOCOL_MISMATCH, SERVER_INPUT_ACK_BYTES};
+    use reelback_core::room::SERVER_INPUT_ACK_BYTES;
     let mut c = ClientRoom::new(driver(), make_schema_table().0, ClientRoomConfig::default());
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     c.signal_in_game().unwrap();
@@ -1183,7 +1183,10 @@ fn readiness_rejects_old_protocol_and_links_below_control_mtu() {
     );
     assert_eq!(
         c.driver().disconnected,
-        [(SID, DisconnectReason::TransportFault(PROTOCOL_MISMATCH))]
+        [(
+            SID,
+            DisconnectReason::TransportFault(crate::TransportFaultKind::ProtocolMismatch)
+        )]
     );
     for shrink in [false, true] {
         let mut d = driver();
@@ -1206,7 +1209,10 @@ fn readiness_rejects_old_protocol_and_links_below_control_mtu() {
         let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
         assert_eq!(
             s.mux_mut().driver_mut(key).unwrap().disconnected,
-            [(SID, DisconnectReason::TransportFault(CONTROL_MTU_FAULT))]
+            [(
+                SID,
+                DisconnectReason::TransportFault(crate::TransportFaultKind::PayloadTooLarge)
+            )]
         );
     }
 }

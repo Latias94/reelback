@@ -5,7 +5,6 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use reelback_core::ReassemblyBudget;
 use reelback_core::{
     AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, IngressError,
     Lane, LaneTelemetry, OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome,
@@ -20,7 +19,7 @@ use crate::crypto::{
     HandshakeKeys, HandshakeTranscript, ReplayWindow, ServerEphemeralRng, SessionKeys, UdpPsk,
     UdpPublicKey, UdpServerKeypair,
 };
-use crate::fragment::{Credits, MIN_PMTU_PAYLOAD, ReassemblyLedger};
+use crate::fragment::{Credits, MIN_PMTU_PAYLOAD, ReassemblyBudget, ReassemblyLedger};
 use crate::reliable::{
     IncomingChunk, ReliableLaneConfig, ReliableLaneState, TxChunkBudget,
     max_refragmentable_message_bytes,

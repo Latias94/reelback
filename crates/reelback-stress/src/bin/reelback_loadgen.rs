@@ -100,7 +100,8 @@ fn poll_probes(probes: &mut Probes, now: Timestamp) -> PollOutcome {
         for ev in events.drain(..) {
             match ev {
                 ClientTransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(403),
+                    reason:
+                        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
                 } => *rejected = true,
                 ClientTransportEvent::Connected { .. }
                 | ClientTransportEvent::Disconnected { .. } => {

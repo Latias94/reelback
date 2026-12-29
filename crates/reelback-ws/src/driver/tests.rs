@@ -18,7 +18,7 @@ fn auth_close_requires_unsigned_ascii_digits() {
             DisconnectReason::RemoteClose(409)
         );
     }
-    let auth = DisconnectReason::AuthRejected(409);
+    let auth = DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer);
     assert_eq!(decode_ws_close_code(Some(ws_close_frame(auth)), true), auth);
 }
 
@@ -842,7 +842,7 @@ async fn explicit_disconnect_survives_immediate_driver_drop()
     use tokio_tungstenite::tungstenite::protocol::Role;
     for reason in [
         DisconnectReason::LocalClose(73),
-        DisconnectReason::AuthRejected(409),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer),
     ] {
         let (core, tx) = harness()?;
         let id = SessionId::new(1, 1);
@@ -1273,7 +1273,7 @@ fn full_and_hook_503_have_distinct_handshake_and_close_reasons()
         (AdmissionRejection::Full, DisconnectReason::ServerFull),
         (
             AdmissionRejection::Auth(503),
-            DisconnectReason::AuthRejected(503),
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
         ),
     ] {
         let (code, body) = rejection.reason();
@@ -1335,7 +1335,10 @@ async fn exhausted_listener_and_hook_send_distinct_503_frames()
     };
     for (token, expected) in [
         (vec![1], DisconnectReason::ServerFull),
-        (vec![], DisconnectReason::AuthRejected(503)),
+        (
+            vec![],
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
+        ),
     ] {
         let (server, client) = tokio::io::duplex(1024);
         let task = tokio::spawn(run_server_ws_session(

@@ -95,7 +95,9 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
                 };
                 if i == MAX_MESSAGES || payload.len() > remaining {
                     if !matches!(reason, DisconnectReason::AuthRejected(_)) {
-                        reason = DisconnectReason::TransportFault(413);
+                        reason = DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::IngressOverflow,
+                        );
                     }
                     break;
                 }

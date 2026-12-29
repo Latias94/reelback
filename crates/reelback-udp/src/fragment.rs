@@ -6,6 +6,27 @@ use reelback_core::{InboundMessage, Lane, SessionId, Timestamp};
 
 pub(crate) const MIN_PMTU_PAYLOAD: usize = 64;
 pub(crate) const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
+
+/// Independent memory limits for incomplete reliable UDP messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReassemblyBudget {
+    /// Maximum single logical reliable message size in bytes.
+    pub max_reliable_message_bytes: usize,
+    /// Maximum unfinished fragment reassembly bytes held per peer.
+    pub max_per_peer_reassembly_bytes: usize,
+    /// Maximum unfinished fragment reassembly bytes held globally across all peers.
+    pub max_global_reassembly_bytes: usize,
+}
+
+impl Default for ReassemblyBudget {
+    fn default() -> Self {
+        Self {
+            max_reliable_message_bytes: 256 * 1024,
+            max_per_peer_reassembly_bytes: 1024 * 1024,
+            max_global_reassembly_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
 const MAX_BULK_SLOTS: usize = 64;
 // Four ARQ layouts span at most 256 messages. Bound distance from the
 // first hole so a live completion can never be evicted by a later one.
@@ -74,7 +95,7 @@ fn bill(len: usize, parts: usize) -> usize {
 }
 // Invert the reservation formula before negotiation. Even with zero fragment
 // credit a single minimum-sized chunk can be delivered directly.
-pub(crate) fn message_ceiling(budget: reelback_core::ReassemblyBudget) -> usize {
+pub(crate) fn message_ceiling(budget: ReassemblyBudget) -> usize {
     let cap = budget
         .max_global_reassembly_bytes
         .min(budget.max_per_peer_reassembly_bytes);
@@ -531,7 +552,7 @@ mod tests {
     #[test]
     fn advertised_ceiling_inverts_layout_reservations() {
         for cap in [0, 512, 577, 1024, 4416, 65535] {
-            let max = message_ceiling(reelback_core::ReassemblyBudget {
+            let max = message_ceiling(ReassemblyBudget {
                 max_global_reassembly_bytes: cap,
                 ..Default::default()
             });

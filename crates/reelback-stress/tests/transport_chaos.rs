@@ -128,7 +128,9 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                     matches!(
                         e,
                         ClientTransportEvent::Disconnected {
-                            reason: DisconnectReason::AuthRejected(403),
+                            reason: DisconnectReason::AuthRejected(
+                                reelback_core::AuthRejectReason::Custom(403)
+                            ),
                         }
                     )
                 }) {
@@ -294,7 +296,10 @@ fn webrtc_str0m_stateful_chaos_fuzz_with_impairment() {
                         match ev {
                             ClientTransportEvent::Connected { .. } => *connected = true,
                             ClientTransportEvent::Disconnected {
-                                reason: DisconnectReason::AuthRejected(403),
+                                reason:
+                                    DisconnectReason::AuthRejected(
+                                        reelback_core::AuthRejectReason::Custom(403),
+                                    ),
                             } => *rejected = true,
                             _ => {}
                         }
@@ -518,7 +523,9 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 matches!(
                     e,
                     ClientTransportEvent::Disconnected {
-                        reason: DisconnectReason::AuthRejected(403),
+                        reason: DisconnectReason::AuthRejected(
+                            reelback_core::AuthRejectReason::Custom(403)
+                        ),
                     }
                 )
             }) {

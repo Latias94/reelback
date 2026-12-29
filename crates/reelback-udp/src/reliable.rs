@@ -1273,7 +1273,7 @@ mod tests {
     fn two_step_bulk_shrink_keeps_successor_behind_replacement_head()
     -> Result<(), crate::wire::WireError> {
         use crate::wire::{WireError, decode_inner_frames_bounded};
-        let limits = reelback_core::ReassemblyBudget {
+        let limits = crate::ReassemblyBudget {
             max_per_peer_reassembly_bytes: 89_789,
             max_global_reassembly_bytes: 89_789,
             ..Default::default()

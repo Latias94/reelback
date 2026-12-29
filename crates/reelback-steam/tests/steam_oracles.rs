@@ -101,7 +101,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
     assert!(bad_evs.iter().any(|ev| matches!(
         ev,
         TransportEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(403),
+            reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
             ..
         }
     )));
@@ -719,7 +719,7 @@ fn fast_eviction_and_reliable_overflow_are_observable() {
         .unwrap();
     let _ = server.poll(now, &mut events, PollBudget::default());
     assert!(
-        matches!(events.as_slice(), [TransportEvent::Message(x),TransportEvent::Message(y),TransportEvent::Disconnected {session, reason: DisconnectReason::TransportFault(13)}] if x.payload == [4] && y.payload == [5] && *session == sid)
+        matches!(events.as_slice(), [TransportEvent::Message(x),TransportEvent::Message(y),TransportEvent::Disconnected {session, reason: DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IngressOverflow)}] if x.payload == [4] && y.payload == [5] && *session == sid)
     );
     assert_eq!(server.session_count(), 0);
 }
@@ -784,7 +784,7 @@ fn overflow_consumes_pending_remote_close_without_a_second_dial_failure() {
             TransportEvent::Message(b),
             TransportEvent::Message(c),
             TransportEvent::Message(d),
-            TransportEvent::Disconnected { session, reason: DisconnectReason::TransportFault(13) },
+            TransportEvent::Disconnected { session, reason: DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IngressOverflow) },
         ] if a.payload == [0] && b.payload == [1] && c.payload == [2] && d.payload == [3] && *session == remote));
     assert!(cli.capabilities(cli.session_id()).is_none());
 }
@@ -1362,7 +1362,7 @@ mod callbacks {
             let remote = DisconnectReason::RemoteClose(7);
             backend.closed(h, remote);
             let expected = if reject {
-                DisconnectReason::AuthRejected(403)
+                DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403))
             } else {
                 remote
             };
@@ -1479,7 +1479,9 @@ mod callbacks {
             assert!(matches!(
                 events.last(),
                 Some(GnsInboundFrame::Closed {
-                    reason: DisconnectReason::TransportFault(413),
+                    reason: DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::IngressOverflow
+                    ),
                     ..
                 })
             ));
@@ -1524,11 +1526,11 @@ mod callbacks {
         for (frame, reason) in [
             (
                 encode_handshake_reject(403, "FULL:503"),
-                DisconnectReason::AuthRejected(403),
+                DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
             ),
             (
                 encode_handshake_reject(503, "FULL:maintenance"),
-                DisconnectReason::AuthRejected(503),
+                DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
             ),
             (
                 encode_handshake_reject(503, "FULL:503"),
@@ -1536,7 +1538,9 @@ mod callbacks {
             ),
             (
                 encode_handshake_ok(64, 64),
-                DisconnectReason::TransportFault(6),
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
             ),
         ] {
             let mut client = GnsClientDriver::new(
@@ -1611,7 +1615,9 @@ fn deferred_ticket_and_independent_native_streams() {
             assert!(matches!(
                 ce.as_slice(),
                 [ClientTransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(409)
+                    reason: DisconnectReason::AuthRejected(
+                        reelback_core::AuthRejectReason::DuplicatePeer
+                    )
                 }]
             ));
             assert_eq!(server.active_session_count(), 0);
@@ -1765,7 +1771,7 @@ fn expired_ticket_cannot_authenticate_another_connection() {
 fn typed_rejections_survive_steam_linger_and_capacity() {
     use reelback_core::{ClientTransport, ClientTransportEvent};
     for reason in [
-        DisconnectReason::AuthRejected(503),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
         DisconnectReason::ServerFull,
     ] {
         let net = MockGnsNetwork::new();
@@ -2018,7 +2024,7 @@ fn rejection_retries_across_full_receiver_queue_or_expires() {
     use reelback_core::{ClientTransport, ClientTransportEvent};
     for reason in [
         DisconnectReason::ServerFull,
-        DisconnectReason::AuthRejected(503),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
     ] {
         for expire in [true, false] {
             let net = MockGnsNetwork::new();
@@ -2129,7 +2135,9 @@ fn steam_rejects_oversized_handshake_ok() {
         assert!(matches!(
             events.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::TransportFault(6)
+                reason: DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed
+                )
             }]
         ));
     }
@@ -2171,7 +2179,10 @@ fn close_all_sessions_retires_rejecting_and_connected_steam_sessions_uncondition
             .try_send(sids[0], OutboundMessage::reliable_ordered(vec![i]), now)
             .unwrap();
     }
-    server.disconnect(sids[0], DisconnectReason::AuthRejected(403));
+    server.disconnect(
+        sids[0],
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
+    );
     assert_eq!(server.session_count(), 2);
     // Unconditional teardown via close_all_sessions (even with ServerFull reason!) MUST retire
     // BOTH the Rejecting session AND the Connected session with zero leaked links!

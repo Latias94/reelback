@@ -77,7 +77,9 @@ async fn shutdown_precedes_deadline_and_io() {
         queue.try_recv(),
         Ok((
             DriverEvent::Disconnected {
-                reason: DisconnectReason::TransportFault(9),
+                reason: DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ControlEgressOverflow
+                ),
                 ..
             },
             _
@@ -1221,11 +1223,17 @@ async fn unreliable_flood_reserves_sibling_slots_and_bytes_in_each_lane() {
 
 #[test]
 fn capacity_marker_is_exact_and_server_only() {
-    use DisconnectReason::{AuthRejected, ServerFull};
+    use DisconnectReason::ServerFull;
     assert_eq!(rejection_reason(503, "FULL:503"), ServerFull);
-    assert_eq!(rejection_reason(403, "FULL:503"), AuthRejected(403));
+    assert_eq!(
+        rejection_reason(403, "FULL:503"),
+        DisconnectReason::auth_rejected(403)
+    );
     for marker in ["FULL:503x", "FULL:403", "FULL:503 ", "FULL:"] {
-        assert_eq!(rejection_reason(503, marker), AuthRejected(503));
+        assert_eq!(
+            rejection_reason(503, marker),
+            DisconnectReason::auth_rejected(503)
+        );
         assert_eq!(server_close_reason(marker, true), None);
     }
     assert_eq!(server_close_reason("FULL:503", true), Some(ServerFull));

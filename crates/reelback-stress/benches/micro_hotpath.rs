@@ -2,14 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
-    World3d,
+    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
 };
 use reelback_baryx::{
-    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d, LagCompRing3d, LagCompVolume3d,
+    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, LagCompRing3d,
+    LagCompVolume3d, StepContext,
 };
 use reelback_core::{
     BeforeFrame, CompletedTick, DualRadiusInterest, EntityKey, FastAckMessage, LagCompBackend,
@@ -68,19 +66,19 @@ fn pack_transform_words(pos_m: [f64; 3], vx_i16: i16, hp: u32, flags: u32) -> [u
 
 struct BenchPhysicsDriver;
 
-impl BaryxSimDriver3d for BenchPhysicsDriver {
+impl BaryxSimDriver<Dim3d> for BenchPhysicsDriver {
     type Input = ();
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        _entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 
@@ -389,6 +387,7 @@ fn main() {
                 let gz = 5.0 + (i / 16) as f64 * 3.0;
                 vols.push(LagCompVolume3d {
                     entity: EntityKey::new(NetworkEntityId::new(1 + i).unwrap(), 0),
+                    owner: None,
                     volume_id: 0,
                     center_f64: [gx, 1.5, gz],
                     half_extents: [0.45, 0.9, 0.45],

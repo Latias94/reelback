@@ -511,33 +511,219 @@ pub struct RejectedMessage {
     pub error: SendError,
 }
 
+/// Semantic reason for an authentication or admission rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthRejectReason {
+    /// Peer presented a mismatched schema or protocol manifest fingerprint (`0x5343`).
+    SchemaMismatch,
+    /// Peer presented an incompatible room or transport protocol version (`426`).
+    ProtocolMismatch,
+    /// Authenticated `PeerId` already owns an active session (`409`).
+    DuplicatePeer,
+    /// Application- or auth-hook-defined rejection code (for example `401` or `403`).
+    Custom(u16),
+}
+
+impl AuthRejectReason {
+    /// Canonicalizes a wire rejection code into a typed [`AuthRejectReason`].
+    #[inline]
+    #[must_use]
+    pub const fn from_code(code: u16) -> Self {
+        match code {
+            crate::room::SCHEMA_MISMATCH_DISCONNECT_CODE => Self::SchemaMismatch,
+            crate::room::PROTOCOL_MISMATCH => Self::ProtocolMismatch,
+            crate::room::DUPLICATE_PEER_DISCONNECT_CODE => Self::DuplicatePeer,
+            other => Self::Custom(other),
+        }
+    }
+
+    /// Returns the canonical wire code for this authentication rejection.
+    #[inline]
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::SchemaMismatch => crate::room::SCHEMA_MISMATCH_DISCONNECT_CODE,
+            Self::ProtocolMismatch => crate::room::PROTOCOL_MISMATCH,
+            Self::DuplicatePeer => crate::room::DUPLICATE_PEER_DISCONNECT_CODE,
+            Self::Custom(code) => code,
+        }
+    }
+}
+
+impl From<u16> for AuthRejectReason {
+    #[inline]
+    fn from(code: u16) -> Self {
+        Self::from_code(code)
+    }
+}
+
+impl From<AuthRejectReason> for u16 {
+    #[inline]
+    fn from(reason: AuthRejectReason) -> Self {
+        reason.code()
+    }
+}
+
+impl fmt::Display for AuthRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SchemaMismatch => f.write_str("schema or manifest mismatch (0x5343)"),
+            Self::ProtocolMismatch => f.write_str("protocol version mismatch (426)"),
+            Self::DuplicatePeer => f.write_str("duplicate active peer (409)"),
+            Self::Custom(code) => write!(f, "auth rejected ({code})"),
+        }
+    }
+}
+
+/// Semantic category for a transport or room-protocol fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransportFaultKind {
+    /// Connection setup, dial, or worker initialization failed.
+    ConnectFailed,
+    /// Handshake framing or negotiation failed.
+    HandshakeFailed,
+    /// Incompatible room or transport protocol version (`426`).
+    ProtocolMismatch,
+    /// Control or reliable message exceeded negotiated payload or MTU limits (`413`).
+    PayloadTooLarge,
+    /// Control or reliable egress queue or backpressure limit exceeded.
+    ControlEgressOverflow,
+    /// Inbound event, early-message, or reassembly queue capacity exceeded.
+    IngressOverflow,
+    /// Peer violated transport or room wire framing / state-machine protocol.
+    ProtocolViolation,
+    /// Underlying socket, stream, QUIC, WebSocket, or worker I/O failure.
+    IoError,
+    /// Driver- or host-specific numeric diagnostic code.
+    Custom(u16),
+}
+
+impl TransportFaultKind {
+    /// Returns the canonical wire fault code for this fault category.
+    #[inline]
+    #[must_use]
+    pub const fn wire_code(self) -> u16 {
+        use crate::transport_framing::fault;
+        match self {
+            Self::ConnectFailed => fault::CONNECT,
+            Self::HandshakeFailed => fault::HANDSHAKE_REQUEST,
+            Self::ProtocolViolation => fault::PROTOCOL_VIOLATION,
+            Self::IngressOverflow => fault::INGRESS_OVERFLOW,
+            Self::ControlEgressOverflow => fault::CONTROL_EGRESS_OVERFLOW,
+            Self::IoError => fault::IO_ERROR,
+            Self::PayloadTooLarge => fault::PAYLOAD_TOO_LARGE,
+            Self::ProtocolMismatch => fault::PROTOCOL_MISMATCH,
+            Self::Custom(code) => code,
+        }
+    }
+
+    /// Maps a wire or worker diagnostic fault code into a typed [`TransportFaultKind`].
+    #[inline]
+    #[must_use]
+    pub const fn from_wire_code(code: u16) -> Self {
+        use crate::transport_framing::fault;
+        match code {
+            fault::CONNECT | 20 => Self::ConnectFailed,
+            fault::HANDSHAKE_REQUEST | fault::HANDSHAKE_RESPONSE | 6 | 10 => Self::HandshakeFailed,
+            fault::PROTOCOL_MISMATCH => Self::ProtocolMismatch,
+            fault::PAYLOAD_TOO_LARGE | 12 => Self::PayloadTooLarge,
+            fault::CONTROL_EGRESS_OVERFLOW | 23 | 0x4345 | 0x4947 | 0x5341 => {
+                Self::ControlEgressOverflow
+            }
+            fault::INGRESS_OVERFLOW | 13 | 0x4150 => Self::IngressOverflow,
+            fault::PROTOCOL_VIOLATION | 3 | 8 | 11 | 14 | 22 => Self::ProtocolViolation,
+            fault::IO_ERROR | 16 | 18 | 21 => Self::IoError,
+            other => Self::Custom(other),
+        }
+    }
+}
+
+impl fmt::Display for TransportFaultKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectFailed => f.write_str("connect failed"),
+            Self::HandshakeFailed => f.write_str("handshake failed"),
+            Self::ProtocolMismatch => f.write_str("protocol mismatch"),
+            Self::PayloadTooLarge => f.write_str("payload too large"),
+            Self::ControlEgressOverflow => f.write_str("control egress overflow"),
+            Self::IngressOverflow => f.write_str("ingress overflow"),
+            Self::ProtocolViolation => f.write_str("protocol violation"),
+            Self::IoError => f.write_str("transport I/O error"),
+            Self::Custom(code) => write!(f, "transport fault ({code})"),
+        }
+    }
+}
+
 /// Structured disconnect reason surfaced by transport drivers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisconnectReason {
     /// Clean local shutdown.
     LocalClose(u16),
     /// Peer initiated close.
     RemoteClose(u16),
-    /// Handshake or authentication rejected (permanent credential/identity failure).
-    AuthRejected(u16),
+    /// Handshake or authentication rejected (permanent credential/identity/schema failure).
+    AuthRejected(AuthRejectReason),
     /// Server rejected admission due to temporary session capacity exhaustion (retryable).
     ServerFull,
     /// Idle or keepalive timeout.
     TimedOut,
-    /// Underlying protocol or I/O error.
-    TransportFault(u16),
+    /// Underlying protocol, backpressure, or I/O fault.
+    TransportFault(TransportFaultKind),
 }
 
 impl DisconnectReason {
+    /// Constructs a typed [`DisconnectReason::AuthRejected`] from a raw wire rejection code.
+    #[inline]
+    #[must_use]
+    pub const fn auth_rejected(code: u16) -> Self {
+        Self::AuthRejected(AuthRejectReason::from_code(code))
+    }
+
+    /// Constructs a typed [`DisconnectReason::TransportFault`] from a wire/worker fault code.
+    #[inline]
+    #[must_use]
+    pub const fn transport_fault(code: u16) -> Self {
+        Self::TransportFault(TransportFaultKind::from_wire_code(code))
+    }
+
+    /// Returns the canonical wire close/fault code associated with this disconnect reason.
+    #[inline]
+    #[must_use]
+    pub const fn wire_code(self) -> u16 {
+        match self {
+            Self::LocalClose(code) | Self::RemoteClose(code) => code,
+            Self::AuthRejected(reason) => reason.code(),
+            Self::TransportFault(kind) => kind.wire_code(),
+            Self::ServerFull => SERVER_FULL_CODE,
+            Self::TimedOut => 0,
+        }
+    }
+
     /// Returns `true` when automatic fallback/reconnect may safely try another candidate or retry
-    /// after backoff, and `false` for permanent local cancellations or authentication rejections.
+    /// after backoff, and `false` for permanent local cancellations, authentication rejections,
+    /// or incompatible protocol versions.
     #[inline]
     #[must_use]
     pub const fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::ServerFull | Self::TimedOut | Self::TransportFault(_) | Self::RemoteClose(_)
-        )
+        match self {
+            Self::ServerFull | Self::TimedOut | Self::RemoteClose(_) => true,
+            Self::TransportFault(TransportFaultKind::ProtocolMismatch) => false,
+            Self::TransportFault(_) => true,
+            Self::LocalClose(_) | Self::AuthRejected(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalClose(code) => write!(f, "local close ({code})"),
+            Self::RemoteClose(code) => write!(f, "remote close ({code})"),
+            Self::AuthRejected(reason) => write!(f, "auth rejected: {reason}"),
+            Self::ServerFull => f.write_str("server full"),
+            Self::TimedOut => f.write_str("timed out"),
+            Self::TransportFault(kind) => write!(f, "transport fault: {kind}"),
+        }
     }
 }
 
@@ -1612,23 +1798,3 @@ impl TransportDriver for Box<dyn TransportDriver> {
 
 impl core::error::Error for SendError {}
 pub use crate::memory_transport::{InMemoryClientDriver, InMemoryConnector, InMemoryServerDriver};
-
-/// Independent memory limits for incomplete reliable messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReassemblyBudget {
-    /// Maximum single logical reliable message size in bytes.
-    pub max_reliable_message_bytes: usize,
-    /// Maximum unfinished fragment reassembly bytes held per peer.
-    pub max_per_peer_reassembly_bytes: usize,
-    /// Maximum unfinished fragment reassembly bytes held globally across all peers.
-    pub max_global_reassembly_bytes: usize,
-}
-impl Default for ReassemblyBudget {
-    fn default() -> Self {
-        Self {
-            max_reliable_message_bytes: 256 * 1024,
-            max_per_peer_reassembly_bytes: 1024 * 1024,
-            max_global_reassembly_bytes: 16 * 1024 * 1024,
-        }
-    }
-}

@@ -9,7 +9,6 @@
 //!   3. `reelback_cow_zero_alloc` — `&mut Option<Self::Snapshot>` + `recycle_slot` CoW reuse
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -19,7 +18,9 @@ use baryx_3d::{
 };
 use ggrs::{Config, GgrsRequest, SessionBuilder};
 use reelback::ArenaRollbackPreset;
-use reelback_baryx::{BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d};
+use reelback_baryx::{
+    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
+};
 use reelback_core::{
     BeforeFrame, DeterministicSession, EntityKey, NetworkEntityId, NoopTelemetrySink,
     RepeatLastInputPredictor, RollbackBackend,
@@ -157,29 +158,29 @@ fn step_raw_world(world: &mut World3d, players: [BodyId; 2], inputs: [RollbackIn
 
 struct ReelbackCompareDriver;
 
-impl BaryxSimDriver3d for ReelbackCompareDriver {
+impl BaryxSimDriver<Dim3d> for ReelbackCompareDriver {
     type Input = RollbackInput;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
         for (idx, inp) in inputs.iter().enumerate() {
             if let Some(net_id) = NetworkEntityId::new((idx + 1) as u64)
-                && let Some(&id) = entities.get(&EntityKey::new(net_id, 0))
+                && let Some(id) = step.body_id(EntityKey::new(net_id, 0))
             {
-                let _ = world.apply_force(
+                let _ = step.world_mut().apply_force(
                     id,
                     Vec3::new(f32::from(inp.fx) * 0.6, 0.0, f32::from(inp.fz) * 0.6),
                 );
             }
         }
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 

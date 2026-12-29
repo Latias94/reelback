@@ -13,8 +13,7 @@
 use std::collections::BTreeMap;
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
-    World3d,
+    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
 };
 use reelback::AuthoritativePreset;
 use reelback::core::{
@@ -31,7 +30,9 @@ use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
     FieldDesc, FieldKind, SchemaTable, StateEncoding, ViewMask, q_abs_from_f64, q_abs_to_f64,
 };
-use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+use reelback_baryx::{
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
+};
 use reelback_simnet::{LinkProfile, SimNetwork};
 
 const TAG_HANDSHAKE: u8 = 0x01;
@@ -94,26 +95,26 @@ fn unpack_dyadic_i64_words(words: &[u32; 6]) -> [i64; 3] {
 
 struct ModeBDriver;
 
-impl BaryxSimDriver3d for ModeBDriver {
+impl BaryxSimDriver<Dim3d> for ModeBDriver {
     type Input = i8;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
         let push = f32::from(inputs.first().copied().unwrap_or(0)) * 5.0;
         let actor_key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
-        if let Some(&id) = entities.get(&actor_key)
-            && world.is_body_enabled(id).unwrap_or(false)
+        if let Some(id) = step.body_id(actor_key)
+            && step.world().is_body_enabled(id).unwrap_or(false)
         {
-            let _ = world.apply_force(id, Vec3::new(push, 0.0, 0.0));
+            let _ = step.world_mut().apply_force(id, Vec3::new(push, 0.0, 0.0));
         }
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 
@@ -1081,6 +1082,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         ClientRoomConfig::default(),
     );
 
+    let mut remote_presentation = reelback::core::ClientPresentation::default();
     let mut s_evs = Vec::new();
     let mut h_evs = Vec::new();
     let mut r_evs = Vec::new();
@@ -1180,6 +1182,11 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         r_evs.clear();
         let _ = remote_client.poll(now, PollBudget::default(), &mut r_evs);
         for ev in &r_evs {
+            if let ClientRoomEvent::EntityDespawned { entity, .. } = *ev {
+                remote_presentation
+                    .interpolation_mut()
+                    .remove_entity(entity);
+            }
             if let ClientRoomEvent::ComponentUpdated {
                 entity,
                 component,
@@ -1196,7 +1203,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
                     let qx = (u64::from(words[0]) | (u64::from(words[1]) << 32)) as i64;
                     let px = q_abs_to_f64(qx, POS_AXIS.frac_bits).unwrap();
                     let vx = if rec_tick.get() < 120 { 7.5 } else { 0.0 };
-                    remote_client.interpolation_mut().push_sample(
+                    remote_presentation.interpolation_mut().push_sample(
                         entity,
                         InterpTransformSample {
                             tick: rec_tick,
@@ -1247,7 +1254,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
             Some(expected.as_slice()),
             "remote mismatch on entity {idx}"
         );
-        let sampled = remote_client
+        let sampled = remote_presentation
             .interpolation()
             .sample(
                 ent,
@@ -1282,7 +1289,9 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
             )
             .unwrap();
         let _ = host_client.poll(now, PollBudget::default(), &mut h_evs);
-        let _ = remote_client.poll(now, PollBudget::default(), &mut r_evs);
+        let _ = remote_client.poll_with(now, PollBudget::default(), |ev| {
+            remote_presentation.on_client_event(&ev);
+        });
     }
     assert_eq!(host_client.spawned_entity_count(), 6);
     assert_eq!(remote_client.spawned_entity_count(), 6);
@@ -1291,7 +1300,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         assert!(!remote_client.is_entity_spawned(ent));
         assert!(remote_client.latest_component_words(ent, comp_id).is_none());
         assert!(
-            remote_client
+            remote_presentation
                 .interpolation()
                 .sample(
                     ent,
@@ -1597,7 +1606,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
                     reason: reelback::core::DisconnectReason::RemoteClose(
                         reelback::core::DUPLICATE_PEER_DISCONNECT_CODE
                     ) | reelback::core::DisconnectReason::AuthRejected(
-                        reelback::core::DUPLICATE_PEER_DISCONNECT_CODE
+                        reelback::core::AuthRejectReason::DuplicatePeer
                     )
                 }
             )
@@ -1834,7 +1843,13 @@ fn clock_preset_round_trip() {
     let _ = mem.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(client.clock_dilation().config(), preset.clock);
-    assert!(client.interpolation().sample(id, time, 0.016).is_none());
+    let presentation = reelback::core::ClientPresentation::default();
+    assert!(
+        presentation
+            .interpolation()
+            .sample(id, time, 0.016)
+            .is_none()
+    );
 }
 #[test]
 fn typed_mux_and_application_broadcast_enforce_lane_and_exclusion() {

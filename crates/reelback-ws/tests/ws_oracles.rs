@@ -118,7 +118,9 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
         matches!(
             ev,
             ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(401),
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    401
+                )),
             }
         )
     });
@@ -540,7 +542,7 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
                 ev,
                 TransportEvent::Disconnected {
                     session,
-                    reason: DisconnectReason::AuthRejected(401),
+                    reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401)),
                 } if session == mux_sid
             ) {
                 rejected = true;
@@ -1030,11 +1032,21 @@ mod rfc6455 {
         let mut raw = vec![0x82, data.len() as u8];
         raw.extend(data);
         ws.get_mut().write_all(&raw).await.unwrap();
-        disconnected(&mut server, id, DisconnectReason::TransportFault(15)).await;
+        disconnected(
+            &mut server,
+            id,
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
+        )
+        .await;
 
         let (mut ws, id) = open(&mut server).await;
         ws.send(Message::Text("hi".into())).await.unwrap();
-        disconnected(&mut server, id, DisconnectReason::TransportFault(14)).await;
+        disconnected(
+            &mut server,
+            id,
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::ProtocolViolation),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1042,10 +1054,26 @@ mod rfc6455 {
         let mut server = server();
         // Every new handshake requires the previous session's sole permit.
         for (code, reason, expected) in [
-            (1000, &[0xff][..], DisconnectReason::TransportFault(15)),
-            (1005, &[], DisconnectReason::TransportFault(15)),
-            (1006, &[], DisconnectReason::TransportFault(15)),
-            (2999, &[], DisconnectReason::TransportFault(15)),
+            (
+                1000,
+                &[0xff][..],
+                DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
+            ),
+            (
+                1005,
+                &[],
+                DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
+            ),
+            (
+                1006,
+                &[],
+                DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
+            ),
+            (
+                2999,
+                &[],
+                DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
+            ),
             (1000, b"done", DisconnectReason::RemoteClose(0)),
             (4042, &[], DisconnectReason::RemoteClose(42)),
         ] {
@@ -1062,7 +1090,12 @@ mod rfc6455 {
         let data =
             encode_data_frame(Lane::ReliableOrdered, &vec![1; LIMIT + 1], LIMIT + 1).unwrap();
         ws.send(Message::Binary(data.into())).await.unwrap();
-        disconnected(&mut server, id, DisconnectReason::TransportFault(12)).await;
+        disconnected(
+            &mut server,
+            id,
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::PayloadTooLarge),
+        )
+        .await;
 
         // A masked frame declaring 1 GiB must be rejected from the header alone.
         let (mut ws, id) = open(&mut server).await;
@@ -1070,7 +1103,12 @@ mod rfc6455 {
         header.extend_from_slice(&(1u64 << 30).to_be_bytes());
         header.extend_from_slice(&[1, 2, 3, 4]);
         ws.get_mut().write_all(&header).await.unwrap();
-        disconnected(&mut server, id, DisconnectReason::TransportFault(15)).await;
+        disconnected(
+            &mut server,
+            id,
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
+        )
+        .await;
 
         let (mut ws, id) = open(&mut server).await;
         let data = encode_data_frame(Lane::ReliableOrdered, b"ok", LIMIT).unwrap();
@@ -1147,7 +1185,7 @@ mod rfc6455 {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             let sid = srv_sid.unwrap();
-            server.disconnect(sid, DisconnectReason::AuthRejected(auth_code));
+            server.disconnect(sid, DisconnectReason::auth_rejected(auth_code));
             let mut observed = None;
             let mut srv_closed = false;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1169,7 +1207,7 @@ mod rfc6455 {
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            assert_eq!(observed, Some(DisconnectReason::AuthRejected(auth_code)));
+            assert_eq!(observed, Some(DisconnectReason::auth_rejected(auth_code)));
             assert!(srv_closed);
         }
     }
@@ -1286,7 +1324,9 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         assert!(matches!(
             denied.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(503)
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    503
+                ))
             }]
         ));
         let mut overflow = connect(vec![3]);

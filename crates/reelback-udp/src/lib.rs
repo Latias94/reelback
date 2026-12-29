@@ -119,6 +119,7 @@ pub use crypto::{
     ReplayWindow, SessionKeys, UdpPsk, UdpPublicKey, UdpServerKeypair,
 };
 pub use endpoint::{DeferredAuthHook, UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
+pub use fragment::ReassemblyBudget;
 pub use reliable::ReliableLaneConfig;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub use socket::{UdpClientDriver, UdpEndpoint, UdpServerDriver, UdpSocketBridge};

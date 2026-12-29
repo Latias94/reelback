@@ -50,7 +50,8 @@ fn fuzz_udp_pmtu_and_reassembly_liveness() {
 mod udp {
     use super::*;
     use reelback_udp::{
-        UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair, wire,
+        ReassemblyBudget, UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore,
+        UdpServerKeypair, wire,
     };
     const SERVER: UdpPeerAddr = UdpPeerAddr::V4([127, 0, 0, 1], 41000);
     const CLIENT: UdpPeerAddr = UdpPeerAddr::V4([127, 0, 0, 1], 41001);

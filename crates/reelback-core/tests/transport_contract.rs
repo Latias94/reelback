@@ -321,7 +321,8 @@ fn wire_handshake_golden_vectors() {
 }
 use std::cell::Cell;
 const ROUTE: CandidateSpec = CandidateSpec::new("memory", 1);
-const FAULT: DisconnectReason = DisconnectReason::TransportFault(17);
+const FAULT: DisconnectReason =
+    DisconnectReason::TransportFault(reelback_core::TransportFaultKind::Custom(17));
 const ZERO: PollBudget = PollBudget {
     max_events: 0,
     max_bytes: 0,
@@ -356,7 +357,10 @@ fn cancellation_before_admission_does_not_invoke_the_hook_or_consume_a_slot() {
 
 #[test]
 fn sync_failures_are_bounded_and_never_invent_sessions() {
-    for fault in [FAULT, DisconnectReason::AuthRejected(401)] {
+    for fault in [
+        FAULT,
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401)),
+    ] {
         let calls = Cell::new(0);
         let mut driver = FallbackTransportDriver::boxed(
             vec![ROUTE; 300],
@@ -383,7 +387,7 @@ fn sync_failures_are_bounded_and_never_invent_sessions() {
             Some(if fault == FAULT {
                 FallbackStopReason::Exhausted
             } else {
-                FallbackStopReason::AuthRejected(401)
+                FallbackStopReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401))
             })
         );
     }
@@ -555,8 +559,8 @@ fn clean_remote_close_and_post_connect_auth_are_terminal() {
             FallbackStopReason::RemoteClosed(4),
         ),
         (
-            DisconnectReason::AuthRejected(401),
-            FallbackStopReason::AuthRejected(401),
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401)),
+            FallbackStopReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401)),
         ),
     ] {
         let mut server =
@@ -973,7 +977,7 @@ fn wave_b4_transport_mux_zero_budget_idle_and_mount_client_lifecycle() {
     assert!(matches!(
         out.as_slice(),
         [TransportEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(401),
+            reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401)),
             ..
         }]
     ));
@@ -1200,7 +1204,7 @@ fn wave_b4_fallback_rfc8305_stagger_server_full_zero_budget_and_duplicate_peer_r
                     event_at: Timestamp::from_millis(300),
                     event: Some(ClientTransportEvent::Disconnected {
                         reason: DisconnectReason::AuthRejected(
-                            reelback_core::DUPLICATE_PEER_DISCONNECT_CODE,
+                            reelback_core::AuthRejectReason::DuplicatePeer,
                         ),
                     }),
                 }))
@@ -1555,7 +1559,7 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
                         Timestamp::from_millis(300),
                         ClientTransportEvent::Disconnected {
                             reason: DisconnectReason::AuthRejected(
-                                reelback_core::DUPLICATE_PEER_DISCONNECT_CODE,
+                                reelback_core::AuthRejectReason::DuplicatePeer,
                             ),
                         },
                     ));
@@ -1582,7 +1586,7 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
                 ClientTransportEvent::Connected { .. },
                 ClientTransportEvent::Message { payload, .. },
                 ClientTransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(409)
+                    reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer)
                 }
             ] if payload.as_slice() == b"welcome"
         ));
@@ -1645,7 +1649,7 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
                     Timestamp::from_millis(300),
                     ClientTransportEvent::Disconnected {
                         reason: DisconnectReason::AuthRejected(
-                            reelback_core::DUPLICATE_PEER_DISCONNECT_CODE,
+                            reelback_core::AuthRejectReason::DuplicatePeer,
                         ),
                     },
                 ));
@@ -1654,7 +1658,9 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
                 evs.push_back((
                     Timestamp::from_millis(280),
                     ClientTransportEvent::Disconnected {
-                        reason: DisconnectReason::TransportFault(7),
+                        reason: DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::IngressOverflow,
+                        ),
                     },
                 ));
             } else if idx == 0 {
@@ -1720,7 +1726,7 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
                         Timestamp::from_millis(300),
                         ClientTransportEvent::Disconnected {
                             reason: DisconnectReason::AuthRejected(
-                                reelback_core::DUPLICATE_PEER_DISCONNECT_CODE,
+                                reelback_core::AuthRejectReason::DuplicatePeer,
                             ),
                         },
                     ));
@@ -1728,7 +1734,9 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
                     evs.push_back((
                         Timestamp::from_millis(280),
                         ClientTransportEvent::Disconnected {
-                            reason: DisconnectReason::TransportFault(7),
+                            reason: DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::IngressOverflow,
+                            ),
                         },
                     ));
                 } else if idx == 0 {
@@ -1776,7 +1784,10 @@ fn wave_b5_transport_primitives_fallback_and_mux_oracles() {
     // 5b-iii. Same-batch [Connected, Disconnected(retryable)] with ZERO business messages while a
     // sibling Happy Eyeballs rival is alive MUST fail candidate 0 and let candidate 1 win!
     for (reason, retry_remote) in [
-        (DisconnectReason::TransportFault(1), false),
+        (
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::ConnectFailed),
+            false,
+        ),
         (DisconnectReason::TimedOut, false),
         (DisconnectReason::ServerFull, false),
         (DisconnectReason::RemoteClose(7), true),

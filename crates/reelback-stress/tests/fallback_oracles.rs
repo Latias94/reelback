@@ -264,12 +264,14 @@ fn rejected_websocket_never_dials_open_server() {
     assert_eq!(
         events,
         vec![ClientRoomEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(401)
+            reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401))
         }]
     );
     assert_eq!(
         client.driver().stop_reason(),
-        Some(FallbackStopReason::AuthRejected(401))
+        Some(FallbackStopReason::AuthRejected(
+            reelback_core::AuthRejectReason::Custom(401)
+        ))
     );
     assert_eq!(outcome.next_wakeup, None);
 }
@@ -291,10 +293,10 @@ fn live_websocket_reconnects_and_replication_resumes() {
     let mut client = ClientRoom::new(driver, game.schemas.clone(), ClientRoomConfig::default());
     game.play(&mut client, 80);
     let (sid, _) = game.server.in_game_peers().next().unwrap();
-    assert!(
-        game.server
-            .disconnect_peer(sid, DisconnectReason::TransportFault(99))
-    );
+    assert!(game.server.disconnect_peer(
+        sid,
+        DisconnectReason::TransportFault(reelback_core::TransportFaultKind::Custom(99))
+    ));
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut events = Vec::new();
     loop {
@@ -419,10 +421,10 @@ fn assert_stops_after_one_dial<D: ClientTransport + 'static>(
     }
     assert_eq!(
         disconnected,
-        Some(DisconnectReason::AuthRejected(code)),
+        Some(DisconnectReason::auth_rejected(code)),
         "{se:?}"
     );
-    let reason = FallbackStopReason::AuthRejected(code);
+    let reason = FallbackStopReason::AuthRejected(reelback_core::AuthRejectReason::from_code(code));
     assert_eq!(client.driver().stop_reason(), Some(reason));
     let out = client.poll(
         Timestamp::from_millis(60_000),
@@ -650,7 +652,9 @@ fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_w
             );
             assert_eq!(
                 driver.stop_reason(),
-                Some(FallbackStopReason::AuthRejected(403))
+                Some(FallbackStopReason::AuthRejected(
+                    reelback_core::AuthRejectReason::Custom(403)
+                ))
             );
             assert_eq!(calls.get(), 1);
         }

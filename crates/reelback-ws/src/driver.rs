@@ -806,7 +806,9 @@ async fn run_client_ws_session(
         let _ = event_tx
             .send_control(InternalEvent::Disconnected {
                 session: session_id,
-                reason: DisconnectReason::TransportFault(2),
+                reason: DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
             })
             .await;
         return;
@@ -863,7 +865,9 @@ async fn run_client_ws_session(
                 let _ = event_tx
                     .send_control(InternalEvent::Disconnected {
                         session: session_id,
-                        reason: DisconnectReason::TransportFault(5),
+                        reason: DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::HandshakeFailed,
+                        ),
                     })
                     .await;
                 return;
@@ -900,10 +904,11 @@ fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
             code: CloseCode::Library(4000 + reelback_core::SERVER_FULL_CODE),
             reason: FULL_REASON.into(),
         },
-        DisconnectReason::AuthRejected(c) => {
+        DisconnectReason::AuthRejected(auth) => {
             // Preserve the full `u16` rejection code unambiguously across RFC 6455 close frames
             // (including `0x5343` schema mismatch & `409` duplicate identity) so clients never
             // confuse post-connect auth rejection with a retryable `RemoteClose`.
+            let c = auth.code();
             let code = if (1..=899).contains(&c) {
                 CloseCode::Library(4000 + c)
             } else {
@@ -914,13 +919,13 @@ fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
                 reason: encode_auth_close_reason(c).into(),
             }
         }
-        DisconnectReason::LocalClose(c)
-        | DisconnectReason::RemoteClose(c)
-        | DisconnectReason::TransportFault(c)
-            if (1..=999).contains(&c) =>
+        DisconnectReason::LocalClose(_)
+        | DisconnectReason::RemoteClose(_)
+        | DisconnectReason::TransportFault(_)
+            if (1..=999).contains(&reason.wire_code()) =>
         {
             CloseFrame {
-                code: CloseCode::Library(4000 + c),
+                code: CloseCode::Library(4000 + reason.wire_code()),
                 reason: Default::default(),
             }
         }
@@ -937,7 +942,7 @@ fn decode_ws_close_code(frame: Option<CloseFrame>, accept_auth_reject: bool) -> 
         Some(CloseFrame {
             code: CloseCode::Protocol,
             ..
-        }) => DisconnectReason::TransportFault(15),
+        }) => DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
         Some(CloseFrame {
             code: CloseCode::Library(code),
             reason,
@@ -1141,7 +1146,12 @@ async fn run_active_ws_session<S>(
                         let Some(msg) = queued.dequeue() else { continue };
                         let max = if msg.lane.is_unreliable() { max_unreliable_payload } else { max_reliable_message };
                         let Ok(bytes) = encode_data_frame(msg.lane, &msg.payload, max) else {
-                            return (DisconnectReason::TransportFault(11), false);
+                            return (
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ProtocolViolation,
+                                ),
+                                false,
+                            );
                         };
                         (Some(Message::Binary(bytes.into())), msg.payload.len())
                     }
@@ -1154,7 +1164,14 @@ async fn run_active_ws_session<S>(
                 };
                 match tokio::time::timeout(config.reliable_write_timeout, write).await {
                     Ok(Ok(())) => { st.record_sent(payload_len); }
-                    Ok(Err(_)) => return (DisconnectReason::TransportFault(10), false),
+                    Ok(Err(_)) => {
+                        return (
+                            DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::IoError,
+                            ),
+                            false,
+                        );
+                    }
                     Err(_) => return (DisconnectReason::TimedOut, false),
                 }
             }
@@ -1196,7 +1213,14 @@ async fn run_active_ws_session<S>(
                                         return (DisconnectReason::LocalClose(0), false);
                                     }
                                 }
-                                Err(_) => return (DisconnectReason::TransportFault(12), false),
+                                Err(_) => {
+                                    return (
+                                        DisconnectReason::TransportFault(
+                                            reelback_core::TransportFaultKind::PayloadTooLarge,
+                                        ),
+                                        false,
+                                    );
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(_))) => {
@@ -1224,10 +1248,22 @@ async fn run_active_ws_session<S>(
                             return (DisconnectReason::RemoteClose(0), false);
                         }
                         Some(Ok(Message::Text(_))) => {
-                            return (DisconnectReason::TransportFault(14), false);
+                            return (
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ProtocolViolation,
+                                ),
+                                false,
+                            );
                         }
                         Some(Ok(Message::Frame(_))) => {}
-                        Some(Err(_)) => return (DisconnectReason::TransportFault(15), false),
+                        Some(Err(_)) => {
+                            return (
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::IoError,
+                                ),
+                                false,
+                            );
+                        }
                     }
                 }
             },
@@ -1248,7 +1284,12 @@ async fn run_active_ws_session<S>(
                 match done {
                     Some(Ok((reason, true))) => (reason, Some(WriterCloseCmd::FlushPeerClose)),
                     Some(Ok((reason, false))) => (reason, None),
-                    _ => (DisconnectReason::TransportFault(16), None),
+                    _ => (
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::IoError,
+                        ),
+                        None,
+                    ),
                 }
             }
         },

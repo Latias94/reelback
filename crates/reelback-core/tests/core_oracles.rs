@@ -2188,22 +2188,8 @@ fn td01_same_basis_checkpoint_rewind_is_rejected() {
 
 #[test]
 fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
-    use reelback_core::{AuthoritativeDigest, SnapshotRing};
+    use reelback_core::AuthoritativeDigest;
     let mut host = ToyBackend::new();
-    let mut ring = SnapshotRing::new(1);
-    ring.capture_from_backend(&mut host, BeforeFrame(0))
-        .unwrap();
-    let generation = ring.generation(BeforeFrame(0)).unwrap();
-    assert_ne!(generation, 0);
-    let snapshot = ring.get(BeforeFrame(0)).unwrap().clone();
-    host.fault = FaultKind::FailCapture;
-    assert!(
-        ring.capture_from_backend(&mut host, BeforeFrame(1))
-            .is_err()
-    );
-    assert_eq!(ring.generation(BeforeFrame(0)), Some(generation));
-    assert_eq!(ring.get(BeforeFrame(0)), Some(&snapshot));
-    assert_eq!(ring.generation(BeforeFrame(1)), None);
     let mut session = AuthoritativeSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
         RollbackConfig {
             player_count: 1,
@@ -3983,26 +3969,6 @@ fn first_checkpoint_is_a_fresh_timeline_even_for_seed_zero() {
         assert_eq!(s.frontier().reconciled(), None);
         assert_eq!(s.settled_log().running_prefix(), [3; 32]);
     }
-}
-
-#[test]
-fn replay_replacement_and_recapture_renew_snapshot_generations() {
-    let mut host = ToyBackend::new();
-    let mut ring = reelback_core::SnapshotRing::new(2);
-    let frame = BeforeFrame(0);
-    ring.capture_from_backend(&mut host, frame).unwrap();
-    let first = ring.generation(frame).unwrap();
-    ring.install_committed(&mut host, frame, Some(ToySnap { frame, state: 123 }));
-    let replay = ring.generation(frame).unwrap();
-    assert!(replay > first);
-    assert_eq!(ring.get(frame).unwrap().state, 123);
-    ring.capture_from_backend(&mut host, frame).unwrap();
-    let next = ring.generation(frame).unwrap();
-    assert!(next > replay);
-    ring.clear(&mut host);
-    assert_eq!(ring.generation(frame), None);
-    ring.capture_from_backend(&mut host, frame).unwrap();
-    assert!(ring.generation(frame).unwrap() > next);
 }
 
 #[test]

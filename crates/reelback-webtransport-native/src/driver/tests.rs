@@ -196,7 +196,8 @@ async fn disconnect_then_drop_preserves_rejection_for_the_ordered_writer()
                 _ = std::future::ready(()) => true,
             });
         }
-        let rejection = DisconnectReason::AuthRejected(409);
+        let rejection =
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer);
         core.disconnect(id, rejection);
         drop(core);
         let (reject_tx, reject_rx) = tokio::sync::oneshot::channel();
@@ -222,7 +223,11 @@ async fn disconnect_then_drop_preserves_rejection_for_the_ordered_writer()
 async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame()
 -> Result<(), Box<dyn std::error::Error>> {
     for (limit, capacity, expected) in [
-        (1, 1, DisconnectReason::TransportFault(10)),
+        (
+            1,
+            1,
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::PayloadTooLarge),
+        ),
         (32, 1, DisconnectReason::TimedOut),
         (32, 8, DisconnectReason::TimedOut),
     ] {

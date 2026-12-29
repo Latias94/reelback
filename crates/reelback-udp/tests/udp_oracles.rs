@@ -365,7 +365,7 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
     assert!(cev.iter().any(|e| matches!(
         e,
         ClientTransportEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(401),
+            reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(401)),
         }
     )));
     assert_eq!(server.active_session_count(), 1);
@@ -642,14 +642,15 @@ fn client_connected(events: &[ClientTransportEvent]) -> bool {
 
 #[test]
 fn post_connect_close_burst_preserves_auth_rejection_only_from_server() {
-    use DisconnectReason::{AuthRejected, LocalClose, RemoteClose};
+    use DisconnectReason::{LocalClose, RemoteClose};
     let now = Timestamp::ZERO;
     let addrs = (UdpPeerAddr::Virtual(1), UdpPeerAddr::Virtual(2));
     for code in [0x5343, 409] {
+        let auth = DisconnectReason::auth_rejected(code);
         for (from_server, sent, expected) in [
-            (true, AuthRejected(code), AuthRejected(code)),
+            (true, auth, auth),
             (true, LocalClose(code), RemoteClose(code)),
-            (false, AuthRejected(code), RemoteClose(code)),
+            (false, auth, RemoteClose(code)),
         ] {
             let psk = UdpPsk::new([42; 32]);
             let mut server = UdpServerCore::new(
@@ -768,7 +769,7 @@ fn socket_post_connect_auth_rejection_is_server_only() {
                 }
                 std::thread::yield_now();
             };
-            let sent = DisconnectReason::AuthRejected(code);
+            let sent = DisconnectReason::auth_rejected(code);
             if from_server {
                 server.disconnect(sid, sent);
                 let mut events = Vec::new();
@@ -1417,7 +1418,9 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
         cev.iter().any(|e| matches!(
             e,
             ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403),
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    403
+                )),
             }
         )),
         "lost AuthReject must be recovered verbatim via cached Rejected pending entry"

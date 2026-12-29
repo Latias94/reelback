@@ -14,7 +14,8 @@ const NONE: PollBudget = PollBudget {
     max_bytes: 0,
 };
 const ROUTE: CandidateSpec = CandidateSpec::new("local", 1);
-const REJECT: DisconnectReason = DisconnectReason::AuthRejected(403);
+const REJECT: DisconnectReason =
+    DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403));
 
 fn server(config: InMemoryConfig) -> InMemoryServerDriver {
     InMemoryServerDriver::new(config, SequentialAuthHook::default())
@@ -213,7 +214,9 @@ fn deadline_probe_finds_rejection_behind_late_connection_and_data() {
         let result = driver.poll_client(END, &mut out, budget);
         assert_eq!(
             driver.stop_reason(),
-            Some(FallbackStopReason::AuthRejected(403))
+            Some(FallbackStopReason::AuthRejected(
+                reelback_core::AuthRejectReason::Custom(403)
+            ))
         );
         if max_events == 0 {
             assert!(out.is_empty() && result.has_pending_work);

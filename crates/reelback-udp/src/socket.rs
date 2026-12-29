@@ -115,6 +115,21 @@ impl UdpServerDriver<DeferredAuthHook> {
         now: Timestamp,
     ) -> io::Result<Self> {
         let socket = UdpSocket::bind(bind_addr)?;
+        Self::from_socket_deferred_auth(socket, server_keypair, psk, config, now)
+    }
+
+    /// Mounts a caller-configured OS [`UdpSocket`] (for example with custom `SO_RCVBUF`,
+    /// `SO_SNDBUF`, `IP_DONTFRAG`, or `SO_REUSEADDR` options) using 2-phase deferred
+    /// authentication.
+    ///
+    /// Sets the socket to non-blocking mode before mounting.
+    pub fn from_socket_deferred_auth(
+        socket: UdpSocket,
+        server_keypair: UdpServerKeypair,
+        psk: UdpPsk,
+        config: UdpConfig,
+        now: Timestamp,
+    ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         let cookie_seed = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
@@ -135,6 +150,21 @@ impl<A: AuthHook> UdpServerDriver<A> {
         now: Timestamp,
     ) -> io::Result<Self> {
         let socket = UdpSocket::bind(bind_addr)?;
+        Self::from_socket(socket, server_keypair, psk, auth_hook, config, now)
+    }
+
+    /// Mounts a caller-configured OS [`UdpSocket`] (for example with custom buffer sizes,
+    /// `IP_DONTFRAG`, or dual-stack flags) with `server_keypair` and OS CSPRNG entropy.
+    ///
+    /// Sets the socket to non-blocking mode before mounting.
+    pub fn from_socket(
+        socket: UdpSocket,
+        server_keypair: UdpServerKeypair,
+        psk: UdpPsk,
+        auth_hook: A,
+        config: UdpConfig,
+        now: Timestamp,
+    ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         let cookie_seed = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
@@ -172,6 +202,31 @@ impl UdpClientDriver {
             SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
         };
         let socket = UdpSocket::bind(bind_addr)?;
+        Self::from_socket(
+            socket,
+            server_addr,
+            server_public_key,
+            psk,
+            auth_payload,
+            config,
+            now,
+        )
+    }
+
+    /// Mounts a caller-configured OS [`UdpSocket`] (for example with custom `IP_DONTFRAG`,
+    /// local interface binding, or socket buffer sizes) and starts an authenticated handshake
+    /// against `server_public_key` at `server_addr`.
+    ///
+    /// Sets the socket to non-blocking mode and immediately pumps the initial `ClientHello`.
+    pub fn from_socket(
+        socket: UdpSocket,
+        server_addr: SocketAddr,
+        server_public_key: UdpPublicKey,
+        psk: UdpPsk,
+        auth_payload: Vec<u8>,
+        config: UdpConfig,
+        now: Timestamp,
+    ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         let client_entropy = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
@@ -403,5 +458,82 @@ impl ClientTransport for UdpClientDriver {
     fn disconnect(&mut self, reason: DisconnectReason) {
         ClientTransport::disconnect(&mut self.core, reason);
         self.pump_socket_tx();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_socket_mounts_preconfigured_udp_sockets_end_to_end() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_sock.set_ttl(64).unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_sock.set_ttl(64).unwrap();
+
+        let kp = UdpServerKeypair::from_secret_bytes([0x41; 32]);
+        let pk = kp.public_key();
+        let psk = UdpPsk::new([0x52; 32]);
+        let mut now = Timestamp::from_millis(10);
+
+        let mut server = UdpServerDriver::from_socket(
+            server_sock,
+            kp,
+            psk.clone(),
+            |tok: &[u8]| {
+                if tok == b"sock-ok" {
+                    Ok(PeerId(77))
+                } else {
+                    Err(401)
+                }
+            },
+            UdpConfig::default(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(server.socket().ttl().unwrap(), 64);
+
+        let mut client = UdpClientDriver::from_socket(
+            client_sock,
+            server_addr,
+            pk,
+            psk,
+            b"sock-ok".to_vec(),
+            UdpConfig::default(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(client.socket().ttl().unwrap(), 64);
+
+        let (mut s_evs, mut c_evs) = (Vec::new(), Vec::new());
+        let mut connected = false;
+        for _ in 0..40 {
+            now = now.saturating_add_micros(10_000);
+            let _ = server.poll(now, &mut s_evs, PollBudget::default());
+            let _ = client.poll_client(now, &mut c_evs, PollBudget::default());
+            if s_evs.iter().any(|e| {
+                matches!(
+                    e,
+                    TransportEvent::Connected {
+                        peer_id: Some(PeerId(77)),
+                        ..
+                    }
+                )
+            }) && c_evs
+                .iter()
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            connected,
+            "preconfigured UDP sockets failed to complete handshake"
+        );
     }
 }

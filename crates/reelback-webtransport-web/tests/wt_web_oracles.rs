@@ -905,11 +905,11 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
         ReconnectPolicy,
     };
     let now = Timestamp::ZERO;
-    let auth = DisconnectReason::AuthRejected(0x5343);
+    let auth = DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::SchemaMismatch);
     for first_failure in [
         auth,
         DisconnectReason::TimedOut,
-        DisconnectReason::TransportFault(1),
+        DisconnectReason::TransportFault(reelback_core::TransportFaultKind::ConnectFailed),
     ] {
         let mut attempts = Vec::new();
         let mut fallback = FallbackTransportDriver::boxed(
@@ -951,7 +951,9 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
         }
         assert_eq!(
             fallback.stop_reason(),
-            Some(FallbackStopReason::AuthRejected(0x5343))
+            Some(FallbackStopReason::AuthRejected(
+                reelback_core::AuthRejectReason::SchemaMismatch
+            ))
         );
         assert_eq!(attempts.len(), 1 + usize::from(first_failure != auth));
         assert_eq!(events.len(), 1);
@@ -1094,7 +1096,7 @@ fn ws_one_credit_tracks_host_consumption_and_close_fences_app_data() {
         events.clear();
         let _ = core.poll_client(now, &mut events, PollBudget::default());
         assert!(
-            matches!(events.as_slice(),[ClientTransportEvent::Connected{..},ClientTransportEvent::Message { payload, .. },ClientTransportEvent::Disconnected{reason,..}] if payload.as_slice()==[42] && *reason==if overflow{DisconnectReason::TransportFault(22)}else{DisconnectReason::RemoteClose(0)})
+            matches!(events.as_slice(),[ClientTransportEvent::Connected{..},ClientTransportEvent::Message { payload, .. },ClientTransportEvent::Disconnected{reason,..}] if payload.as_slice()==[42] && *reason==if overflow{DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IngressOverflow)}else{DisconnectReason::RemoteClose(0)})
         );
     }
 }
@@ -1317,7 +1319,7 @@ fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
     out.clear();
     let _ = core.poll_client(now, &mut out, PollBudget::default());
     assert!(
-        matches!(out.as_slice(),[ClientTransportEvent::Message { payload: a, .. },ClientTransportEvent::Message { payload: b, .. },ClientTransportEvent::Disconnected{reason:DisconnectReason::TransportFault(22),..}] if a.as_slice()==[4] && b.as_slice()==[5])
+        matches!(out.as_slice(),[ClientTransportEvent::Message { payload: a, .. },ClientTransportEvent::Message { payload: b, .. },ClientTransportEvent::Disconnected{reason:DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IngressOverflow),..}] if a.as_slice()==[4] && b.as_slice()==[5])
     );
 }
 
@@ -1451,9 +1453,9 @@ fn closing_socket_refuses_sends_but_drains_before_canonical_terminal() {
     let now = Timestamp::ZERO;
     for reason in [
         DisconnectReason::RemoteClose(0),
-        DisconnectReason::AuthRejected(403),
-        DisconnectReason::AuthRejected(409),
-        DisconnectReason::AuthRejected(503),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
         DisconnectReason::ServerFull,
     ] {
         let mut core =
@@ -1544,7 +1546,9 @@ fn browser_fails_closed_on_oversized_worker_negotiation() {
         assert!(matches!(
             events.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::TransportFault(6)
+                reason: DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed
+                )
             }]
         ));
     }

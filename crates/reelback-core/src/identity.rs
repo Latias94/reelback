@@ -54,6 +54,18 @@ impl NetworkEntityId {
     }
 }
 
+impl reelback_wire::ReplicatedEntityId for NetworkEntityId {
+    #[inline]
+    fn to_wire_u64(self) -> u64 {
+        self.get()
+    }
+
+    #[inline]
+    fn from_wire_u64(raw: u64) -> Result<Self, reelback_wire::DecodeError> {
+        Self::new(raw).ok_or(reelback_wire::DecodeError::ValueOutOfRange)
+    }
+}
+
 /// Domain 1 — Global entity identity shared across all peers and shadow tables (ADR-0005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntityKey {

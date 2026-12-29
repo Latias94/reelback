@@ -625,7 +625,9 @@ impl RoomRelayServer {
             self.disconnect_peer(
                 driver,
                 peer,
-                Some(DisconnectReason::TransportFault(9)),
+                Some(DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ControlEgressOverflow,
+                )),
                 now,
                 tick,
             );
@@ -955,7 +957,12 @@ impl RoomRelayServer {
                         peer.set_limits(limits, &self.authority, &self.properties);
                     } else {
                         if !snapshots_fit(&self.authority, limit) || !self.properties.fit(limit) {
-                            driver.disconnect(session, DisconnectReason::TransportFault(9));
+                            driver.disconnect(
+                                session,
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ControlEgressOverflow,
+                                ),
+                            );
                             continue;
                         }
                         // Preserve AuthHook-authenticated PeerId when supplied; reject reserved
@@ -963,11 +970,21 @@ impl RoomRelayServer {
                         let peer = match peer_id {
                             Some(auth_peer) => {
                                 if auth_peer == PeerId::SERVER {
-                                    driver.disconnect(session, DisconnectReason::AuthRejected(403));
+                                    driver.disconnect(
+                                        session,
+                                        DisconnectReason::AuthRejected(
+                                            reelback_core::AuthRejectReason::Custom(403),
+                                        ),
+                                    );
                                     continue;
                                 }
                                 if self.peers.contains_key(&auth_peer) {
-                                    driver.disconnect(session, DisconnectReason::AuthRejected(409));
+                                    driver.disconnect(
+                                        session,
+                                        DisconnectReason::AuthRejected(
+                                            reelback_core::AuthRejectReason::DuplicatePeer,
+                                        ),
+                                    );
                                     continue;
                                 }
                                 Some(auth_peer)
@@ -987,7 +1004,12 @@ impl RoomRelayServer {
                             bound.reliable_limit = Some(limit);
                             bound.unreliable_limit = Some(limits.max_unreliable_payload);
                         } else {
-                            driver.disconnect(session, DisconnectReason::TransportFault(8));
+                            driver.disconnect(
+                                session,
+                                DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ProtocolViolation,
+                                ),
+                            );
                         }
                     }
                 }

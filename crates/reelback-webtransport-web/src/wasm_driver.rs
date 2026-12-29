@@ -139,7 +139,9 @@ impl<const WS: bool> BrowserDriver<WS> {
         let on_error = Closure::wrap(Box::new(move |_ev: JsValue| {
             core_err.borrow_mut().process_worker_event(
                 WorkerEvent::Disconnected {
-                    reason: DisconnectReason::TransportFault(20),
+                    reason: DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::ConnectFailed,
+                    ),
                 },
                 Timestamp::ZERO,
             );
@@ -150,7 +152,9 @@ impl<const WS: bool> BrowserDriver<WS> {
         let on_message_error = Closure::wrap(Box::new(move |_ev: MessageEvent| {
             core_merr.borrow_mut().process_worker_event(
                 WorkerEvent::Disconnected {
-                    reason: DisconnectReason::TransportFault(21),
+                    reason: DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::IoError,
+                    ),
                 },
                 Timestamp::ZERO,
             );
@@ -559,11 +563,11 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
                 {
                     DisconnectReason::ServerFull
                 }
-                "auth_rejected" => DisconnectReason::AuthRejected(code),
+                "auth_rejected" => DisconnectReason::auth_rejected(code),
                 "timed_out" => DisconnectReason::TimedOut,
                 "local_close" => DisconnectReason::LocalClose(code),
                 "remote_close" => DisconnectReason::RemoteClose(code),
-                _ => DisconnectReason::TransportFault(code),
+                _ => DisconnectReason::transport_fault(code),
             };
             Some(WorkerEvent::Disconnected { reason })
         }

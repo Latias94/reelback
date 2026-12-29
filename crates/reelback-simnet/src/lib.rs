@@ -678,7 +678,9 @@ impl SimWorld {
                     seq,
                     event: TransportEvent::Disconnected {
                         session,
-                        reason: DisconnectReason::TransportFault(0),
+                        reason: DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::IoError,
+                        ),
                     },
                     sender: None,
                     payload_bytes: 0,

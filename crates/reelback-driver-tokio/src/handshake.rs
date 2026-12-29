@@ -16,7 +16,7 @@ impl HandshakeStepError {
         match self {
             Self::Shutdown => None,
             Self::Deadline => Some(reelback_core::DisconnectReason::TimedOut),
-            Self::Io => Some(reelback_core::DisconnectReason::TransportFault(stage)),
+            Self::Io => Some(reelback_core::DisconnectReason::transport_fault(stage)),
         }
     }
 }
@@ -127,7 +127,7 @@ pub fn rejection_reason(code: u16, body: &str) -> DisconnectReason {
     if reelback_core::is_server_full_handshake_reject(code, body) {
         DisconnectReason::ServerFull
     } else {
-        DisconnectReason::AuthRejected(code)
+        DisconnectReason::auth_rejected(code)
     }
 }
 
@@ -158,7 +158,7 @@ pub fn server_close_reason(reason: &str, from_server: bool) -> Option<Disconnect
         return Some(DisconnectReason::ServerFull);
     }
     reelback_core::transport_framing::auth_close::decode_auth_close_reason(reason, from_server)
-        .map(DisconnectReason::AuthRejected)
+        .map(DisconnectReason::auth_rejected)
 }
 
 /// Wire rejection independent of the protocol's framing and close sequence.
@@ -174,7 +174,7 @@ impl AdmissionRejection {
     /// Disconnect reason for an authenticated server rejection.
     pub fn disconnect_reason(self) -> DisconnectReason {
         match self {
-            Self::Auth(code) => DisconnectReason::AuthRejected(code),
+            Self::Auth(code) => DisconnectReason::auth_rejected(code),
             Self::Full => DisconnectReason::ServerFull,
         }
     }

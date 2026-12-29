@@ -1163,7 +1163,9 @@ fn unbound_flood_disconnects_then_rebinds_a_fresh_generation() {
     assert!(disconnected.iter().any(|e| matches!(
         e,
         TransportEvent::Disconnected {
-            reason: DisconnectReason::TransportFault(413),
+            reason: DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::IngressOverflow
+            ),
             ..
         }
     )));
@@ -1175,7 +1177,9 @@ fn unbound_flood_disconnects_then_rebinds_a_fresh_generation() {
         let _ = client.poll_client(now, &mut vec![], PollBudget::default());
         arena.bind_peer_player(fresh, 1).unwrap();
         assert_eq!(arena.peer_ack(fresh).unwrap().last_sent_reliable, None);
-        client.disconnect(DisconnectReason::TransportFault(7));
+        client.disconnect(DisconnectReason::TransportFault(
+            reelback_core::TransportFaultKind::IngressOverflow,
+        ));
         let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
         assert!(arena.peer_ack(fresh).is_none());
     }
@@ -1441,7 +1445,12 @@ fn reliable_same_basis_restore_does_not_resend_future_frames() {
 
 #[test]
 fn reliable_conflicts_and_future_overflow_disconnect_without_extra_insertions() {
-    for (frame, count, code) in [(0, 2, 409), (100, 2, 409), (100, 33, 413)] {
+    use reelback_core::TransportFaultKind;
+    for (frame, count, expected_fault) in [
+        (0, 2, TransportFaultKind::ProtocolViolation),
+        (100, 2, TransportFaultKind::ProtocolViolation),
+        (100, 33, TransportFaultKind::IngressOverflow),
+    ] {
         let (server, mut client, id) = link();
         let mut world = World::default();
         let mut arena = room(Reliable(server), 0, &mut world);
@@ -1453,7 +1462,11 @@ fn reliable_conflicts_and_future_overflow_disconnect_without_extra_insertions() 
                 id,
                 1,
                 arena.timeline_epoch(),
-                if code == 413 { frame + n } else { frame },
+                if expected_fault == TransportFaultKind::IngressOverflow {
+                    frame + n
+                } else {
+                    frame
+                },
                 n as u32,
             );
         }
@@ -1469,7 +1482,13 @@ fn reliable_conflicts_and_future_overflow_disconnect_without_extra_insertions() 
         assert!(arena.peer_ack(id).is_none());
         let mut received = vec![];
         let _ = client.poll(now, &mut received, PollBudget::default());
-        assert!(received.iter().any(|ev|matches!(ev,TransportEvent::Disconnected{reason:DisconnectReason::TransportFault(c),..} if *c==code)));
+        assert!(received.iter().any(|ev| matches!(
+            ev,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::TransportFault(c),
+                ..
+            } if *c == expected_fault
+        )));
     }
 }
 

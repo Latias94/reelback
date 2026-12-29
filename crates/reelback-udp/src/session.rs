@@ -772,7 +772,7 @@ impl UdpSessionState {
         }
 
         if let Some(code) = outcome.auth_reject {
-            outcome.remote_disconnect = Some(DisconnectReason::AuthRejected(code));
+            outcome.remote_disconnect = Some(DisconnectReason::auth_rejected(code));
         }
         if outcome.remote_disconnect.is_some() {
             self.closed = true;
@@ -786,20 +786,15 @@ impl UdpSessionState {
         out_datagrams: &mut OutboundDatagrams,
     ) {
         let frame = match reason {
-            DisconnectReason::AuthRejected(code)
+            DisconnectReason::AuthRejected(reason)
                 if self.tx_dir == DataDirection::ServerToClient =>
             {
-                InnerFrame::AuthReject(code)
+                InnerFrame::AuthReject(reason.code())
             }
             DisconnectReason::ServerFull if self.tx_dir == DataDirection::ServerToClient => {
                 InnerFrame::ServerFull
             }
-            DisconnectReason::ServerFull => InnerFrame::Disconnect(503),
-            DisconnectReason::AuthRejected(code)
-            | DisconnectReason::LocalClose(code)
-            | DisconnectReason::RemoteClose(code)
-            | DisconnectReason::TransportFault(code) => InnerFrame::Disconnect(code),
-            DisconnectReason::TimedOut => InnerFrame::Disconnect(0),
+            other => InnerFrame::Disconnect(other.wire_code()),
         };
         // Close is unacknowledged. Give each copy its own packet sequence before retiring the session.
         for _ in 0..3 {

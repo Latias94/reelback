@@ -179,18 +179,58 @@ pub use timeline::{
     InputDelayController, RttEstimator, Timestamp, VerificationFrontier,
 };
 pub use transport::{
-    AuthHook, BoundedEventQueue, BulkCapability, ClientAsDriver, ClientTransport,
+    AuthHook, AuthRejectReason, BoundedEventQueue, BulkCapability, ClientAsDriver, ClientTransport,
     ClientTransportEvent, DEFAULT_GOODPUT_MIN_WINDOW_US, DisconnectReason, DriverKey,
     EarlyFrameBuffer, EarlyPushOutcome, FastAckMessage, GoodputEstimator, InboundMessage,
     IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage, OutboundSendDisposition,
     Payload, PayloadLimits, PendingAuthId, PendingAuthRequest, PollBudget, PollBudgetDecision,
-    PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage, ReliabilityOwner,
-    RttSmoother, SERVER_FULL_CODE, SERVER_FULL_MARKER, SendError, SequentialAuthHook,
-    ServerTransport, SessionIdAllocator, SingleSessionClient, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
+    PollBudgetTracker, PollOutcome, RejectedMessage, ReliabilityOwner, RttSmoother,
+    SERVER_FULL_CODE, SERVER_FULL_MARKER, SendError, SequentialAuthHook, ServerTransport,
+    SessionIdAllocator, SingleSessionClient, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportFaultKind, TransportMux, TransportTelemetry, UnreliableCapability,
     drain_session_fenced_events, is_server_full_close_reason, is_server_full_handshake_reject,
     validate_outbound_send,
 };
+
+/// Transport-driver authoring SPI: traits, bounded queues, handshake helpers, and wire framing
+/// intended for custom [`TransportDriver`] / [`ClientTransport`] / [`ServerTransport`] crates.
+pub mod driver_spi {
+    pub use crate::transport::{
+        AuthHook, AuthRejectReason, BoundedEventQueue, BulkCapability, ClientAsDriver,
+        ClientTransport, ClientTransportEvent, DEFAULT_GOODPUT_MIN_WINDOW_US, DisconnectReason,
+        DriverKey, EarlyFrameBuffer, EarlyPushOutcome, GoodputEstimator, InboundMessage,
+        IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage,
+        OutboundSendDisposition, Payload, PayloadLimits, PendingAuthId, PendingAuthRequest,
+        PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
+        ReliabilityOwner, RttSmoother, SERVER_FULL_CODE, SERVER_FULL_MARKER, SendError,
+        SequentialAuthHook, ServerTransport, SessionIdAllocator, SingleSessionClient,
+        TransportCapabilities, TransportDriver, TransportEvent, TransportFaultKind, TransportMux,
+        TransportTelemetry, UnreliableCapability, drain_session_fenced_events,
+        is_server_full_close_reason, is_server_full_handshake_reject, validate_outbound_send,
+    };
+    pub use crate::transport_framing as framing;
+    pub use crate::wire_tags;
+}
+
+/// Low-level replication, packing, and deterministic timeline primitives for custom room
+/// implementations and diagnostic tooling.
+pub mod low_level {
+    pub use crate::arena::pack_adaptive_input_bundle_into;
+    pub use crate::identity::SessionEntitySlot;
+    pub use crate::replication::{
+        MtuStateDatagramPacker, PeerBaseline, PeerReplicationState, PriorityAccumulator,
+        ScopedEntities, SentRecordMeta, ShadowSlot, ShadowTable, StateBatchDecodeScratch,
+        StateBatchSink, decode_compact_state_batch_datagram,
+    };
+    pub use crate::rollback::{
+        AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, InputQueue, SettledPrefixEntry,
+        SettledPrefixLog,
+    };
+    pub use crate::timeline::VerificationFrontier;
+    pub use crate::transport::FastAckMessage;
+    pub use crate::transport_framing;
+    pub use crate::wire_tags;
+}
 
 pub mod arena;
 pub mod replay;

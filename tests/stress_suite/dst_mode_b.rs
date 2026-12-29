@@ -3,9 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d,
-};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
 use reelback::core::{
     BeforeFrame, CompletedTick, ConfirmationCutPart, CutAssembler, EntityKey, FastAckMessage,
     InterestDecision, LagCompBackend, LagCompQuery, LagCompRay, Lane, NetworkEntityId,
@@ -17,7 +15,9 @@ use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
     FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64, q_abs_to_f64,
 };
-use reelback_baryx::{BaryxHost3d, BaryxSimDriver3d, LagCompRing3d, LagCompVolume3d};
+use reelback_baryx::{
+    BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, LagCompRing3d, LagCompVolume3d, StepContext,
+};
 use reelback_simnet::{LinkProfile, SimNetwork, SplitMix64};
 
 const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
@@ -465,19 +465,19 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
 
 struct NoopPhysicsDriver;
 
-impl BaryxSimDriver3d for NoopPhysicsDriver {
+impl BaryxSimDriver<Dim3d> for NoopPhysicsDriver {
     type Input = ();
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        _entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 
@@ -515,6 +515,7 @@ fn dst_mode_b_vopr_replication_aoi_view_promotion_and_100km_lag_comp() {
             let x = origin_x + (t - 10) as f64 * 0.5;
             let mut vols = vec![LagCompVolume3d {
                 entity: target_ent,
+                owner: None,
                 volume_id: 0,
                 center_f64: [x, 1.5, 10.0],
                 half_extents: [0.4, 0.9, 0.4],
@@ -523,6 +524,7 @@ fn dst_mode_b_vopr_replication_aoi_view_promotion_and_100km_lag_comp() {
             if blocked {
                 vols.push(LagCompVolume3d {
                     entity: door_ent,
+                    owner: None,
                     volume_id: 0,
                     center_f64: [x, 1.5, 5.0],
                     half_extents: [1.5, 2.0, 0.3],

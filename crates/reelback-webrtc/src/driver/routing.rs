@@ -87,7 +87,9 @@ impl WebRtcEngine {
                 self.remote_index.insert(source, session_id);
             }
             if sess.rtc.handle_input(input).is_err() {
-                disconnect_reason = Some(DisconnectReason::TransportFault(1));
+                disconnect_reason = Some(DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::IoError,
+                ));
             } else {
                 sess.needs_drain = true;
             }

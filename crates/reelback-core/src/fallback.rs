@@ -9,7 +9,7 @@
 //!
 //! ```
 //! use reelback_core::{
-//!     CandidateSpec, ClientTransport, DisconnectReason, FallbackStopReason,
+//!     AuthRejectReason, CandidateSpec, ClientTransport, DisconnectReason, FallbackStopReason,
 //!     FallbackTransportDriver, PollBudget, ReconnectPolicy, Timestamp,
 //! };
 //!
@@ -23,12 +23,15 @@
 //!     // Simulate the two dial results without opening sockets.
 //!     match index {
 //!         0 => Err(DisconnectReason::TimedOut),
-//!         _ => Err(DisconnectReason::AuthRejected(409)),
+//!         _ => Err(DisconnectReason::AuthRejected(AuthRejectReason::DuplicatePeer)),
 //!     }
 //! })?;
 //! let mut events = Vec::new();
 //! let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
-//! assert_eq!(driver.stop_reason(), Some(FallbackStopReason::AuthRejected(409)));
+//! assert_eq!(
+//!     driver.stop_reason(),
+//!     Some(FallbackStopReason::AuthRejected(AuthRejectReason::DuplicatePeer))
+//! );
 //! assert_eq!(attempts, [0, 1]);
 //! # Ok::<(), reelback_core::FallbackConfigError>(())
 //! ```
@@ -37,9 +40,9 @@ use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
 use core::fmt;
 
 use crate::{
-    ClientTransport, ClientTransportEvent, DUPLICATE_PEER_DISCONNECT_CODE, DisconnectReason,
-    OutboundMessage, PayloadLimits, PollBudget, PollOutcome, RejectedMessage, SendError, Timestamp,
-    TransportCapabilities, TransportTelemetry,
+    AuthRejectReason, ClientTransport, ClientTransportEvent, DisconnectReason, OutboundMessage,
+    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, SendError, Timestamp,
+    TransportCapabilities, TransportFaultKind, TransportTelemetry,
 };
 
 /// Default RFC 8305 Happy Eyeballs stagger delay before racing the next candidate (250 ms).
@@ -225,8 +228,10 @@ impl core::error::Error for FallbackConfigError {}
 pub enum FallbackStopReason {
     /// The host requested shutdown.
     LocalCancelled,
-    /// Authentication failed with the given code. Never retry automatically.
-    AuthRejected(u16),
+    /// Authentication failed with the given typed reason. Never retry automatically.
+    AuthRejected(AuthRejectReason),
+    /// Incompatible room or transport protocol version. Never retry automatically.
+    ProtocolMismatch,
     /// The peer closed an established connection and retries are disabled.
     RemoteClosed(u16),
     /// No further attempt is available.
@@ -477,7 +482,10 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
 
     const fn stop_reason_for_non_retryable(reason: DisconnectReason) -> FallbackStopReason {
         match reason {
-            DisconnectReason::AuthRejected(code) => FallbackStopReason::AuthRejected(code),
+            DisconnectReason::AuthRejected(auth) => FallbackStopReason::AuthRejected(auth),
+            DisconnectReason::TransportFault(TransportFaultKind::ProtocolMismatch) => {
+                FallbackStopReason::ProtocolMismatch
+            }
             DisconnectReason::LocalClose(_) => FallbackStopReason::LocalCancelled,
             DisconnectReason::RemoteClose(code) => FallbackStopReason::RemoteClosed(code),
             _ => FallbackStopReason::Exhausted,
@@ -527,15 +535,18 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         // after promotion. Recover once cleanly after a brief backoff (giving the server time to
         // process the cancelled rival's teardown) via a sequential retry without spending a cycle.
         if had_cancelled_rivals
-            && reason == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE)
+            && reason == DisconnectReason::AuthRejected(AuthRejectReason::DuplicatePeer)
             && now.saturating_sub(since) < 5_000_000
         {
             self.enter_rival_409_recovery(now);
             return;
         }
         match reason {
-            DisconnectReason::AuthRejected(code) => {
-                self.state = Stopped(FallbackStopReason::AuthRejected(code));
+            DisconnectReason::AuthRejected(auth) => {
+                self.state = Stopped(FallbackStopReason::AuthRejected(auth));
+            }
+            DisconnectReason::TransportFault(TransportFaultKind::ProtocolMismatch) => {
+                self.state = Stopped(FallbackStopReason::ProtocolMismatch);
             }
             DisconnectReason::LocalClose(_) => {
                 self.state = Stopped(FallbackStopReason::LocalCancelled);
@@ -564,7 +575,9 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         let candidate = self
             .candidates
             .get(index)
-            .ok_or(DisconnectReason::TransportFault(0))?;
+            .ok_or(DisconnectReason::TransportFault(
+                TransportFaultKind::Custom(0),
+            ))?;
         let mut driver = self.dial.dial(index)?;
         if let Some(visible) = self.last_visibility {
             driver.notify_visibility(visible, now);
@@ -802,7 +815,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                             && (reason.is_retryable()
                                 || reason
                                     == DisconnectReason::AuthRejected(
-                                        DUPLICATE_PEER_DISCONNECT_CODE,
+                                        AuthRejectReason::DuplicatePeer,
                                     )
                                 || (self.policy.retry_on_remote_close
                                     && matches!(reason, DisconnectReason::RemoteClose(_))))
@@ -819,7 +832,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                             let is_rival_dup = has_rivals
                                 && reason
                                     == DisconnectReason::AuthRejected(
-                                        DUPLICATE_PEER_DISCONNECT_CODE,
+                                        AuthRejectReason::DuplicatePeer,
                                     );
                             if !reason.is_retryable() && !is_rival_dup {
                                 terminal_reason = Some(reason);
@@ -965,7 +978,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                         self.last_failure = Some(reason);
                         let is_rival_dup = (raced_multiple || !attempts.is_empty())
                             && reason
-                                == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
+                                == DisconnectReason::AuthRejected(AuthRejectReason::DuplicatePeer);
                         if !reason.is_retryable() && !is_rival_dup {
                             self.scratch = scratch;
                             for mut a in attempts {
@@ -999,7 +1012,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 && !self.force_sequential_cycle
                 && self.last_failure
                     == Some(DisconnectReason::AuthRejected(
-                        DUPLICATE_PEER_DISCONNECT_CODE,
+                        AuthRejectReason::DuplicatePeer,
                     ))
             {
                 self.enter_rival_409_recovery(now);
@@ -1165,7 +1178,8 @@ mod tests {
     use alloc::vec;
     use core::cell::Cell;
 
-    const FAULT: DisconnectReason = DisconnectReason::TransportFault(99);
+    const FAULT: DisconnectReason =
+        DisconnectReason::TransportFault(TransportFaultKind::Custom(99));
     const UDP: CandidateSpec = CandidateSpec::new("udp", 2000);
     const WT: CandidateSpec = CandidateSpec::new("wt", 2000);
     const WS: CandidateSpec = CandidateSpec::new("ws", 3000);
@@ -1267,13 +1281,15 @@ mod tests {
             );
             assert_eq!(
                 room.driver().stop_reason(),
-                Some(FallbackStopReason::AuthRejected(401))
+                Some(FallbackStopReason::AuthRejected(AuthRejectReason::Custom(
+                    401
+                )))
             );
         }
         assert_eq!(
             events,
             vec![ClientRoomEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(401)
+                reason: DisconnectReason::AuthRejected(AuthRejectReason::Custom(401))
             }]
         );
         assert_eq!(dials.get(), 1);
@@ -1433,7 +1449,9 @@ mod tests {
             assert!(evs.is_empty());
             assert_eq!(
                 drv.stop_reason(),
-                Some(FallbackStopReason::AuthRejected(401))
+                Some(FallbackStopReason::AuthRejected(AuthRejectReason::Custom(
+                    401
+                )))
             );
             assert_eq!(dials.get(), 1);
         }
@@ -1442,12 +1460,14 @@ mod tests {
         assert_eq!(dials.get(), 1);
         assert_eq!(
             drv.stop_reason(),
-            Some(FallbackStopReason::AuthRejected(401))
+            Some(FallbackStopReason::AuthRejected(AuthRejectReason::Custom(
+                401
+            )))
         );
         assert!(matches!(
             evs.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(401),
+                reason: DisconnectReason::AuthRejected(AuthRejectReason::Custom(401)),
             }]
         ));
         Ok(())
@@ -1688,7 +1708,7 @@ mod tests {
                 {
                     self.reject_at = None;
                     events.push(ClientTransportEvent::Disconnected {
-                        reason: DisconnectReason::AuthRejected(403),
+                        reason: DisconnectReason::AuthRejected(AuthRejectReason::Custom(403)),
                     });
                 }
                 PollOutcome::default()
@@ -1739,13 +1759,15 @@ mod tests {
         let _ = drv.poll_client(Timestamp::from_millis(260), &mut evs, PollBudget::default());
         assert_eq!(
             drv.stop_reason(),
-            Some(FallbackStopReason::AuthRejected(403))
+            Some(FallbackStopReason::AuthRejected(AuthRejectReason::Custom(
+                403
+            )))
         );
         assert!(c0_disc.get());
         assert_eq!(
             evs,
             vec![ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403)
+                reason: DisconnectReason::AuthRejected(AuthRejectReason::Custom(403))
             }]
         );
         Ok(())

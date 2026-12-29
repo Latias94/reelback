@@ -20,7 +20,7 @@ pub use input_queue::{InputPredictor, InputQueue, PredictionContext, RepeatLastI
 pub use prefix_log::{
     AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog,
 };
-pub use ring::SnapshotRing;
+pub(crate) use ring::SnapshotRing;
 pub use session::{
     AdvanceOutcome, AuthoritativeSession, DeterministicSession, ReconcileOutcome, RollbackConfig,
     SettledFrame,
@@ -438,7 +438,7 @@ pub enum DigestVerifyOutcome {
 /// Hosts whose `Snapshot` relies on pooled resources SHOULD call [`DeterministicSession::close`]
 /// before dropping the session, and `Snapshot::drop` MUST remain leak-safe if dropped early.
 pub trait RollbackBackend {
-    /// Opaque local rollback checkpoint owned by `reelback-core`'s [`SnapshotRing`].
+    /// Opaque local rollback checkpoint owned by `reelback-core`'s internal snapshot ring.
     type Snapshot;
     /// Effect emitted during live and replay steps. Pure hosts use ().
     type Effect;

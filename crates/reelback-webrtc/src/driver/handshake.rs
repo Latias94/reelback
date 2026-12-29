@@ -59,7 +59,12 @@ impl WebRtcEngine {
             .min(req.max_unreliable_payload as usize)
             .min(remote_sdp_max_msg);
         if negotiated_rel == 0 || negotiated_unrel == 0 {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+            self.teardown_session(
+                session_id,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
+            );
             return false;
         }
 
@@ -98,7 +103,7 @@ impl WebRtcEngine {
                 }
                 self.try_finish_server_accept(session_id, now)
             }
-            Err(code) => self.reject(session_id, DisconnectReason::AuthRejected(code), now),
+            Err(code) => self.reject(session_id, DisconnectReason::auth_rejected(code), now),
         }
     }
 
@@ -121,8 +126,8 @@ impl WebRtcEngine {
                 reelback_core::SERVER_FULL_CODE,
                 reelback_core::SERVER_FULL_MARKER,
             ),
-            DisconnectReason::AuthRejected(code) => {
-                encode_handshake_reject(code, "authentication rejected")
+            DisconnectReason::AuthRejected(reason) => {
+                encode_handshake_reject(reason.code(), "authentication rejected")
             }
             _ => return,
         };
@@ -226,7 +231,12 @@ impl WebRtcEngine {
             }
             Ok(false) => return false,
             Err(_) => {
-                self.teardown_session(session_id, DisconnectReason::TransportFault(3));
+                self.teardown_session(
+                    session_id,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::HandshakeFailed,
+                    ),
+                );
                 return false;
             }
         }
@@ -253,7 +263,12 @@ impl WebRtcEngine {
             capabilities: caps,
             limits,
         }) {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(7));
+            self.teardown_session(
+                session_id,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::IngressOverflow,
+                ),
+            );
             return false;
         }
         true
@@ -292,7 +307,12 @@ impl WebRtcEngine {
         let max_unrel = u32::try_from(eff_unrel).unwrap_or(u32::MAX);
         let Ok(frame) = encode_handshake_request(max_rel, max_unrel, &self.client_auth_payload)
         else {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(4));
+            self.teardown_session(
+                session_id,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
+            );
             return false;
         };
         let Some(mut ch) = sess.rtc.channel(ord_id) else {
@@ -315,7 +335,12 @@ impl WebRtcEngine {
             }
             Ok(false) => false,
             Err(_) => {
-                self.teardown_session(session_id, DisconnectReason::TransportFault(4));
+                self.teardown_session(
+                    session_id,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::HandshakeFailed,
+                    ),
+                );
                 false
             }
         }
@@ -336,11 +361,21 @@ impl WebRtcEngine {
             ..
         } = &mut sess.lifecycle
         else {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+            self.teardown_session(
+                session_id,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ProtocolViolation,
+                ),
+            );
             return;
         };
         if pending_req.is_some() || pending_accept.is_some() || sess.deferred.is_some() {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+            self.teardown_session(
+                session_id,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ProtocolViolation,
+                ),
+            );
             return;
         }
         *pending_req = Some(req);
@@ -376,7 +411,12 @@ impl WebRtcEngine {
             .get(&session_id)
             .is_some_and(|s| matches!(s.lifecycle, PeerLifecycle::Connected));
         if !(sent && all_open || connected && matches!(resp, HandshakeResponse::Rejected { .. })) {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+            self.teardown_session(
+                session_id,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ProtocolViolation,
+                ),
+            );
             return;
         }
         match resp {
@@ -400,7 +440,12 @@ impl WebRtcEngine {
                     || negotiated_rel != max_reliable_message as usize
                     || negotiated_unrel != max_unreliable_payload as usize
                 {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                    self.teardown_session(
+                        session_id,
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::HandshakeFailed,
+                        ),
+                    );
                     return;
                 }
                 let (caps, limits, mut early_replay) = {
@@ -428,7 +473,12 @@ impl WebRtcEngine {
                     capabilities: caps,
                     limits,
                 }) {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(7));
+                    self.teardown_session(
+                        session_id,
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::IngressOverflow,
+                        ),
+                    );
                     return;
                 }
                 // Replay any early cross-channel frames that raced ahead of `HandshakeOk` (P1-10).
@@ -439,7 +489,12 @@ impl WebRtcEngine {
                         limits.max_reliable_message
                     };
                     if payload.len() > ceiling {
-                        self.teardown_session(session_id, DisconnectReason::TransportFault(2));
+                        self.teardown_session(
+                            session_id,
+                            DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::PayloadTooLarge,
+                            ),
+                        );
                         return;
                     }
                     if let Some(sess) = self.sessions.get_mut(&session_id) {
@@ -451,7 +506,12 @@ impl WebRtcEngine {
                         received_at: now,
                         payload: payload.into(),
                     })) {
-                        self.teardown_session(session_id, DisconnectReason::TransportFault(7));
+                        self.teardown_session(
+                            session_id,
+                            DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::IngressOverflow,
+                            ),
+                        );
                         return;
                     }
                 }
@@ -465,7 +525,7 @@ impl WebRtcEngine {
                     if reelback_core::is_server_full_handshake_reject(reason_code, &reason) {
                         DisconnectReason::ServerFull
                     } else {
-                        DisconnectReason::AuthRejected(reason_code)
+                        DisconnectReason::auth_rejected(reason_code)
                     },
                 );
             }

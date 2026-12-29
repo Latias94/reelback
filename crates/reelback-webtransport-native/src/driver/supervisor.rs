@@ -217,7 +217,9 @@ pub(super) async fn run_active_session(
                         }
                         DatagramWork::Data(msg) => {
                             let Some(wire) = encode_lane_datagram(msg.lane, &msg.payload) else {
-                                return Err(DisconnectReason::TransportFault(11));
+                                return Err(DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ProtocolViolation,
+                                ));
                             };
                             // Quinn may evict an older input to make room. Shed replaceable
                             // snapshots before submitting them when the native buffer is full.
@@ -288,8 +290,8 @@ pub(super) async fn run_active_session(
         tokio::select! {
             reason = multiplex(readers) => reason,
             reason = datagrams => reason,
-            result = conn.accept_bi() => result.map_or_else(|err|map_connection_error(err,accept_auth_reject), |_| DisconnectReason::TransportFault(14)),
-            result = conn.accept_uni() => result.map_or_else(|err|map_connection_error(err,accept_auth_reject), |_| DisconnectReason::TransportFault(15)),
+            result = conn.accept_bi() => result.map_or_else(|err| map_connection_error(err, accept_auth_reject), |_| DisconnectReason::TransportFault(reelback_core::TransportFaultKind::ProtocolViolation)),
+            result = conn.accept_uni() => result.map_or_else(|err| map_connection_error(err, accept_auth_reject), |_| DisconnectReason::TransportFault(reelback_core::TransportFaultKind::ProtocolViolation)),
         }
     };
     tokio::pin!(receive, ordered);
@@ -309,7 +311,7 @@ pub(super) async fn run_active_session(
                     retired_streams = Some(streams);
                     reason
                 }
-                _ => DisconnectReason::TransportFault(16),
+                _ => DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
             };
             if let Ok(explicit) = close_rx.try_recv() {
                 explicit
@@ -323,7 +325,7 @@ pub(super) async fn run_active_session(
     match disconnect_reason {
         DisconnectReason::AuthRejected(_) | DisconnectReason::ServerFull => {
             let rejection = match disconnect_reason {
-                DisconnectReason::AuthRejected(code) => AdmissionRejection::Auth(code),
+                DisconnectReason::AuthRejected(reason) => AdmissionRejection::Auth(reason.code()),
                 _ => AdmissionRejection::Full,
             };
             // Browser clients also need a rejection on the ordered stream.
@@ -337,10 +339,10 @@ pub(super) async fn run_active_session(
                 rejection.close_marker().as_bytes(),
             );
         }
-        DisconnectReason::LocalClose(code)
-        | DisconnectReason::RemoteClose(code)
-        | DisconnectReason::TransportFault(code) => {
-            conn_guard.close_now(u32::from(code), b"session ended");
+        DisconnectReason::LocalClose(_)
+        | DisconnectReason::RemoteClose(_)
+        | DisconnectReason::TransportFault(_) => {
+            conn_guard.close_now(u32::from(disconnect_reason.wire_code()), b"session ended");
         }
         DisconnectReason::TimedOut => conn_guard.close_now(17, b"session ended"),
     }
@@ -611,7 +613,7 @@ async fn write_reliable(
     let (reject, flushed) = control.unzip();
     let reason = write_data_frames(&mut *stream, rx, stats, max_payload, timeout, reject).await;
     let rejection = match reason {
-        DisconnectReason::AuthRejected(code) => AdmissionRejection::Auth(code),
+        DisconnectReason::AuthRejected(auth) => AdmissionRejection::Auth(auth.code()),
         DisconnectReason::ServerFull => AdmissionRejection::Full,
         _ => return reason,
     };
@@ -656,11 +658,15 @@ pub(super) async fn write_data_frames(
             continue;
         };
         let Some(tag) = stream_data_tag(msg.lane) else {
-            return DisconnectReason::TransportFault(11);
+            return DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::ProtocolViolation,
+            );
         };
         let Some(header) = crate::protocol::stream_header(tag, msg.payload.len(), max_payload)
         else {
-            return DisconnectReason::TransportFault(10);
+            return DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::PayloadTooLarge,
+            );
         };
         // Keep the per-progress deadline even on partial writes. No payload copy.
         if let Err(reason) = write_segment(&mut stream, &header, timeout).await {
@@ -681,7 +687,7 @@ async fn write_segment(
     timeout: Duration,
 ) -> Result<(), DisconnectReason> {
     use tokio::io::AsyncWriteExt;
-    let fault = DisconnectReason::TransportFault(12);
+    let fault = DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError);
     while !bytes.is_empty() {
         let n = tokio::time::timeout(timeout, stream.write(bytes))
             .await
@@ -719,7 +725,9 @@ pub(super) fn map_connection_error(
         ConnectionError::TimedOut => DisconnectReason::TimedOut,
         ConnectionError::LocalH3Error(_)
         | ConnectionError::QuicProto(_)
-        | ConnectionError::CidsExhausted => DisconnectReason::TransportFault(18),
+        | ConnectionError::CidsExhausted => {
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError)
+        }
     }
 }
 
@@ -744,7 +752,11 @@ async fn read_reliable(
             ) => {
                 return DisconnectReason::RemoteClose(0);
             }
-            Err(_) => return DisconnectReason::TransportFault(11),
+            Err(_) => {
+                return DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ProtocolViolation,
+                );
+            }
         }
         let total_body = u32::from_be_bytes(len_buf) as usize;
         let (lane, payload) = match read_frame_body(
@@ -785,7 +797,8 @@ async fn read_frame_body(
     accept_auth_reject: bool,
 ) -> Result<(Lane, Vec<u8>), DisconnectReason> {
     use tokio::io::AsyncReadExt;
-    let fault = DisconnectReason::TransportFault(11);
+    let fault =
+        DisconnectReason::TransportFault(reelback_core::TransportFaultKind::ProtocolViolation);
     let payload_len = total_body.checked_sub(1).ok_or(fault)?;
     let can_reject = role == WtStreamRole::Ordered
         && accept_auth_reject
@@ -817,9 +830,7 @@ async fn read_frame_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reelback_core::DisconnectReason::{
-        AuthRejected, LocalClose, RemoteClose, TimedOut, TransportFault,
-    };
+    use reelback_core::DisconnectReason::{LocalClose, RemoteClose, TimedOut, TransportFault};
     use std::future::{pending, ready};
 
     #[tokio::test(start_paused = true)]
@@ -912,8 +923,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sibling_fin_keeps_ordered_and_application_close_live_through_flush() {
         for expected in [
-            AuthRejected(403),
-            AuthRejected(409),
+            DisconnectReason::auth_rejected(403),
+            DisconnectReason::auth_rejected(409),
             DisconnectReason::ServerFull,
         ] {
             let late = || async {
@@ -1008,7 +1019,9 @@ mod tests {
         ] {
             assert_eq!(
                 read_frame_body([tag].as_slice(), 1, role, 64, true).await,
-                Err(TransportFault(11))
+                Err(TransportFault(
+                    reelback_core::TransportFaultKind::ProtocolViolation
+                ))
             );
         }
         Ok(())
@@ -1020,9 +1033,21 @@ mod tests {
         let frame = encode_handshake_reject(409, "auth rejected")?;
         let body = frame.get(4..).ok_or(crate::ProtocolError::MalformedFrame)?;
         for (lane, client, expected) in [
-            (WtStreamRole::Ordered, true, AuthRejected(409)),
-            (WtStreamRole::Ordered, false, TransportFault(11)),
-            (WtStreamRole::Bulk(0), true, TransportFault(11)),
+            (
+                WtStreamRole::Ordered,
+                true,
+                DisconnectReason::auth_rejected(409),
+            ),
+            (
+                WtStreamRole::Ordered,
+                false,
+                TransportFault(reelback_core::TransportFaultKind::ProtocolViolation),
+            ),
+            (
+                WtStreamRole::Bulk(0),
+                true,
+                TransportFault(reelback_core::TransportFaultKind::ProtocolViolation),
+            ),
         ] {
             assert_eq!(
                 read_frame_body(body, body.len(), lane, 512, client).await,
@@ -1033,9 +1058,9 @@ mod tests {
             let mut body = vec![FRAME_TAG_HANDSHAKE_REJECT];
             body.resize(len + 1, 0);
             let expected = if matches!(len, 2 | 258) {
-                AuthRejected(0)
+                DisconnectReason::auth_rejected(0)
             } else {
-                TransportFault(11)
+                TransportFault(reelback_core::TransportFaultKind::ProtocolViolation)
             };
             assert_eq!(
                 read_frame_body(
@@ -1054,30 +1079,35 @@ mod tests {
 
     #[tokio::test]
     async fn lane_exit_keeps_the_more_specific_reason() {
+        let proto_fault = TransportFault(reelback_core::TransportFaultKind::ProtocolViolation);
         for (lane, closed) in [
-            (AuthRejected(409), LocalClose(0)),
+            (DisconnectReason::auth_rejected(409), LocalClose(0)),
             (RemoteClose(7), LocalClose(0)),
-            (AuthRejected(409), RemoteClose(7)),
+            (DisconnectReason::auth_rejected(409), RemoteClose(7)),
             (RemoteClose(7), TimedOut),
-            (TransportFault(11), RemoteClose(0)),
+            (proto_fault, RemoteClose(0)),
             (RemoteClose(0), LocalClose(7)),
         ] {
             assert_eq!(resolve_lane_exit(lane, ready(closed)).await, lane);
             assert_eq!(resolve_lane_exit(closed, ready(lane)).await, lane);
         }
         assert_eq!(
-            resolve_lane_exit(TimedOut, ready(TransportFault(11))).await,
-            TransportFault(11)
+            resolve_lane_exit(TimedOut, ready(proto_fault)).await,
+            proto_fault
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn lane_exit_allows_a_bounded_grace_period_for_application_close() {
-        for lane in [RemoteClose(0), TransportFault(11), TransportFault(12)] {
+        for lane in [
+            RemoteClose(0),
+            TransportFault(reelback_core::TransportFaultKind::ProtocolViolation),
+            TransportFault(reelback_core::TransportFaultKind::IoError),
+        ] {
             let rejected = map_application_close(409, b"AUTH:409", true);
             assert_eq!(
                 resolve_lane_exit(lane, ready(rejected)).await,
-                AuthRejected(409)
+                DisconnectReason::auth_rejected(409)
             );
             let late = async {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1099,7 +1129,7 @@ mod tests {
             let reason = format!("AUTH:{code}");
             assert_eq!(
                 map_application_close(42, reason.as_bytes(), true),
-                AuthRejected(code)
+                DisconnectReason::auth_rejected(code)
             );
             assert_eq!(
                 map_application_close(42, reason.as_bytes(), false),
@@ -1191,7 +1221,11 @@ mod tests {
                 reelback_driver_tokio::handshake::FULL_REASON,
                 DisconnectReason::ServerFull,
             ),
-            (AdmissionRejection::Auth(503), "AUTH:503", AuthRejected(503)),
+            (
+                AdmissionRejection::Auth(503),
+                "AUTH:503",
+                DisconnectReason::auth_rejected(503),
+            ),
         ] {
             assert_eq!(rejection.close_marker(), marker);
             let (code, body) = rejection.reason();

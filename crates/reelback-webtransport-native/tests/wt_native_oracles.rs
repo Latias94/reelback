@@ -1,13 +1,10 @@
 //! Real loopback QUIC/WebTransport oracle tests for `reelback-webtransport-native` (ADR-0003).
 
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d,
-};
-use reelback_baryx::{BaryxHost3d, BaryxSimDriver3d};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
+use reelback_baryx::{BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d};
 use reelback_core::{
     AuthHook, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, ClientTransport,
     ClientTransportEvent, CompletedTick, DesyncPolicy, DeterministicSession, DisconnectReason,
@@ -138,7 +135,9 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
         matches!(
             ev,
             ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403),
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    403
+                )),
             }
         )
     });
@@ -301,19 +300,20 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
 
 struct PushDriver3d;
 
-impl BaryxSimDriver3d for PushDriver3d {
+impl BaryxSimDriver<Dim3d> for PushDriver3d {
     type Input = i8;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
+        _ctx: &mut reelback_core::StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
         let fx = f32::from(inputs.first().copied().unwrap_or(0)) * 4.0;
+        let (world, entities) = step.world_and_entities();
         for &id in entities.values() {
             if world.is_body_enabled(id).unwrap_or(false) {
                 let _ = world.apply_force(id, Vec3::new(fx, 0.0, 0.0));
@@ -620,7 +620,10 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
         })
         .is_some()
     );
-    server.disconnect(session, DisconnectReason::AuthRejected(409));
+    server.disconnect(
+        session,
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer),
+    );
     drop(server);
     assert!(matches!(
         poll_client_until(&mut rejected, Duration::from_secs(3), |ev| matches!(
@@ -628,7 +631,7 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
             ClientTransportEvent::Disconnected { .. }
         )),
         Some(ClientTransportEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(409),
+            reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer),
         })
     ));
     assert!(
@@ -863,20 +866,40 @@ fn asym_p1_native_wt_preserves_local_close_code_to_remote_peer() {
 
 #[test]
 fn post_connect_auth_rejection_survives_lane_shutdown_and_is_server_only() {
-    use DisconnectReason::{AuthRejected, LocalClose, RemoteClose};
+    use DisconnectReason::{LocalClose, RemoteClose};
     check_active_closes(
         &[
-            (true, AuthRejected(0x5343), AuthRejected(0x5343)),
-            (true, AuthRejected(403), AuthRejected(403)),
-            (true, AuthRejected(409), AuthRejected(409)),
+            (
+                true,
+                DisconnectReason::auth_rejected(0x5343),
+                DisconnectReason::auth_rejected(0x5343),
+            ),
+            (
+                true,
+                DisconnectReason::auth_rejected(403),
+                DisconnectReason::auth_rejected(403),
+            ),
+            (
+                true,
+                DisconnectReason::auth_rejected(409),
+                DisconnectReason::auth_rejected(409),
+            ),
             (
                 true,
                 DisconnectReason::ServerFull,
                 DisconnectReason::ServerFull,
             ),
             (true, LocalClose(409), RemoteClose(409)),
-            (false, AuthRejected(0x5343), RemoteClose(0x5343)),
-            (false, AuthRejected(409), RemoteClose(409)),
+            (
+                false,
+                DisconnectReason::auth_rejected(0x5343),
+                RemoteClose(0x5343),
+            ),
+            (
+                false,
+                DisconnectReason::auth_rejected(409),
+                RemoteClose(409),
+            ),
         ],
         8,
     );
@@ -1072,7 +1095,9 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         assert!(matches!(
             denied.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(503)
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    503
+                ))
             }]
         ));
         let mut overflow = connect(vec![3]);

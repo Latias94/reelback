@@ -1673,9 +1673,9 @@ mod scripted {
     fn pre_connect_disconnects_are_visible_without_retiring_another_session() {
         let mut client = RelayClient::new(Driver::default());
         for reason in [
-            DisconnectReason::AuthRejected(403),
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
             DisconnectReason::TimedOut,
-            DisconnectReason::TransportFault(9),
+            DisconnectReason::TransportFault(reelback_core::TransportFaultKind::Custom(9)),
         ] {
             client
                 .driver_mut()

@@ -8,14 +8,13 @@ use std::rc::Rc;
 use std::{format, println, vec, vec::Vec};
 
 use reelback_core::{
-    AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
-    DUPLICATE_PEER_DISCONNECT_CODE, DecodedRecordAction, DisconnectReason, EntityKey,
-    FastAckMessage, InMemoryConfig, InMemoryConnector, InMemoryServerDriver, InterpConfig,
-    InterpTransformSample, Lane, MtuStateDatagramPacker, NetDbgBitProfiler, NetDbgComponentStats,
-    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PayloadLimits, PeerId,
-    PeerReplicationState, PeerStage, PollBudget, PriorityAccumulator, PriorityCandidate,
-    RecordApplyOutcome, ReplicationError, SCHEMA_MISMATCH_DISCONNECT_CODE, ScopeLifecycleCmd,
-    ScopedEntities, ScopedEntityPhase, SendError, SequentialAuthHook, ServerRoom, ServerRoomConfig,
+    AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
+    DisconnectReason, EntityKey, FastAckMessage, InMemoryConfig, InMemoryConnector,
+    InMemoryServerDriver, InterpConfig, InterpTransformSample, Lane, MtuStateDatagramPacker,
+    NetDbgBitProfiler, NetDbgComponentStats, NetworkEntityId, NoopTelemetrySink, OutboundMessage,
+    PayloadLimits, PeerId, PeerReplicationState, PeerStage, PollBudget, PriorityAccumulator,
+    PriorityCandidate, RecordApplyOutcome, ReplicationError, ScopeLifecycleCmd, ScopedEntities,
+    ScopedEntityPhase, SendError, SequentialAuthHook, ServerRoom, ServerRoomConfig,
     ServerRoomEvent, SessionId, ShadowTable, SmoothingAction, SnapshotInterpolationBuffer,
     StateBatchDecodeScratch, StateBatchSink, Timestamp, TransportDriver, TransportEvent,
     TransportMux, compute_base_relevance, decode_compact_state_batch_datagram,

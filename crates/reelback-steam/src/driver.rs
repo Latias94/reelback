@@ -282,7 +282,7 @@ fn rejection_reason(code: u16, reason: &str) -> DisconnectReason {
     if is_server_full_handshake_reject(code, reason) {
         DisconnectReason::ServerFull
     } else {
-        DisconnectReason::AuthRejected(code)
+        DisconnectReason::auth_rejected(code)
     }
 }
 
@@ -497,7 +497,15 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             Ok(None) => self.queued_terminals += usize::from(terminal),
             Err((IngressError::FastDropped, _)) => self.record_drop(sid),
             Err((IngressError::CloseSession(id), _)) => {
-                self.teardown_session(id, DisconnectReason::TransportFault(13), true, false, true);
+                self.teardown_session(
+                    id,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::IngressOverflow,
+                    ),
+                    true,
+                    false,
+                    true,
+                );
             }
             // Every tracked session reserves both controls before admission.
             Err((IngressError::ControlFull, event)) => {
@@ -554,14 +562,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 self.cancel_unpublished(sid);
             }
             if close_backend {
-                let code = match reason {
-                    DisconnectReason::LocalClose(c)
-                    | DisconnectReason::RemoteClose(c)
-                    | DisconnectReason::AuthRejected(c)
-                    | DisconnectReason::TransportFault(c) => c,
-                    DisconnectReason::ServerFull => SERVER_FULL_CODE,
-                    DisconnectReason::TimedOut => 0,
-                };
+                let code = reason.wire_code();
                 if linger {
                     self.backend.flush_connection(sess.handle);
                 }
@@ -598,7 +599,15 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         let max_unrel = u32::try_from(self.config.max_unreliable_payload).unwrap_or(u32::MAX);
         let Ok(req) = encode_handshake_request(max_rel, max_unrel, &self.client_auth_payload)
         else {
-            self.teardown_session(sid, DisconnectReason::TransportFault(4), true, false, true);
+            self.teardown_session(
+                sid,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
+                true,
+                false,
+                true,
+            );
             return;
         };
         match self
@@ -619,7 +628,15 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 // Retry on subsequent `poll()` until sent or handshake times out.
             }
             Err(GnsSendError::NotConnected | GnsSendError::TooLarge) => {
-                self.teardown_session(sid, DisconnectReason::TransportFault(4), true, false, true);
+                self.teardown_session(
+                    sid,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::HandshakeFailed,
+                    ),
+                    true,
+                    false,
+                    true,
+                );
             }
         }
     }
@@ -665,7 +682,15 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 // Retry sending the already-authenticated `HandshakeOk` on next `poll()`.
             }
             Err(GnsSendError::NotConnected | GnsSendError::TooLarge) => {
-                self.teardown_session(sid, DisconnectReason::TransportFault(5), true, false, false);
+                self.teardown_session(
+                    sid,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::HandshakeFailed,
+                    ),
+                    true,
+                    false,
+                    false,
+                );
             }
         }
     }
@@ -693,7 +718,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 let Some(data) = frame.try_slice(GNS_DATA_FRAME_OVERHEAD..frame.len()) else {
                     self.teardown_session(
                         sid,
-                        DisconnectReason::TransportFault(12),
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::PayloadTooLarge,
+                        ),
                         true,
                         false,
                         true,
@@ -704,7 +731,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 if gns_lane != expected_gns_lane {
                     self.teardown_session(
                         sid,
-                        DisconnectReason::TransportFault(11),
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::ProtocolViolation,
+                        ),
                         true,
                         false,
                         true,
@@ -722,7 +751,15 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 }));
             }
             Err(_) => {
-                self.teardown_session(sid, DisconnectReason::TransportFault(12), true, false, true);
+                self.teardown_session(
+                    sid,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::PayloadTooLarge,
+                    ),
+                    true,
+                    false,
+                    true,
+                );
             }
         }
     }
@@ -829,7 +866,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         if !inbound && let Some(session) = self.alloc_session_id() {
                             self.queue_event(TransportEvent::Disconnected {
                                 session,
-                                reason: DisconnectReason::TransportFault(0),
+                                reason: DisconnectReason::TransportFault(
+                                    reelback_core::TransportFaultKind::ConnectFailed,
+                                ),
                             });
                         }
                         continue;
@@ -909,7 +948,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                                 reason_code,
                                 reason,
                             }) => rejection_reason(reason_code, &reason),
-                            _ => DisconnectReason::TransportFault(6),
+                            _ => DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::HandshakeFailed,
+                            ),
                         };
                         self.teardown_session(sid, reason, true, false, true);
                         continue;
@@ -957,7 +998,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                                 }
                                 Err(_) => self.teardown_session(
                                     sid,
-                                    DisconnectReason::TransportFault(11),
+                                    DisconnectReason::TransportFault(
+                                        reelback_core::TransportFaultKind::IngressOverflow,
+                                    ),
                                     true,
                                     false,
                                     true,
@@ -970,7 +1013,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     if gns_lane != 0 {
                         self.teardown_session(
                             sid,
-                            DisconnectReason::TransportFault(11),
+                            DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::ProtocolViolation,
+                            ),
                             true,
                             false,
                             is_client,
@@ -1010,11 +1055,27 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         }
                     )
             }) {
-                self.teardown_session(sid, DisconnectReason::TransportFault(3), true, false, false);
+                self.teardown_session(
+                    sid,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::ProtocolViolation,
+                    ),
+                    true,
+                    false,
+                    false,
+                );
                 return;
             }
             let Ok(req) = decode_handshake_request(payload) else {
-                self.teardown_session(sid, DisconnectReason::TransportFault(3), true, false, false);
+                self.teardown_session(
+                    sid,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::ProtocolViolation,
+                    ),
+                    true,
+                    false,
+                    false,
+                );
                 return;
             };
             let neg_rel = self
@@ -1026,7 +1087,15 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 .max_unreliable_payload
                 .min(req.max_unreliable_payload as usize);
             if neg_rel == 0 || neg_unrel == 0 {
-                self.teardown_session(sid, DisconnectReason::TransportFault(3), true, false, false);
+                self.teardown_session(
+                    sid,
+                    DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::ProtocolViolation,
+                    ),
+                    true,
+                    false,
+                    false,
+                );
                 return;
             }
 
@@ -1066,7 +1135,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     {
                         self.teardown_session(
                             sid,
-                            DisconnectReason::TransportFault(6),
+                            DisconnectReason::TransportFault(
+                                reelback_core::TransportFaultKind::HandshakeFailed,
+                            ),
                             true,
                             false,
                             true,
@@ -1110,7 +1181,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 Err(_) => {
                     self.teardown_session(
                         sid,
-                        DisconnectReason::TransportFault(6),
+                        DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::HandshakeFailed,
+                        ),
                         true,
                         false,
                         true,
@@ -1179,7 +1252,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 self.try_finish_server_accept(sid);
             }
             Err(code) => {
-                self.disconnect(sid, DisconnectReason::AuthRejected(code));
+                self.disconnect(sid, DisconnectReason::auth_rejected(code));
             }
         }
     }
@@ -1588,7 +1661,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         }
         let rejection = match reason {
             DisconnectReason::ServerFull => Some((SERVER_FULL_CODE, SERVER_FULL_MARKER)),
-            DisconnectReason::AuthRejected(code) => Some((code, "steam ticket rejected")),
+            DisconnectReason::AuthRejected(auth) => Some((auth.code(), "steam ticket rejected")),
             _ => None,
         };
         if !matches!(self.role, Role::Client)

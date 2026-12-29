@@ -22,10 +22,20 @@ pub mod fault {
     pub const CONNECT: u16 = 1;
     /// Handshake request could not be encoded.
     pub const HANDSHAKE_REQUEST: u16 = 2;
+    /// Wire framing or state-machine protocol invariant violated.
+    pub const PROTOCOL_VIOLATION: u16 = 4;
     /// Handshake response was invalid.
     pub const HANDSHAKE_RESPONSE: u16 = 5;
     /// Reliable ingress cannot accept another event.
     pub const INGRESS_OVERFLOW: u16 = 7;
+    /// Control or reliable egress queue/backpressure capacity exceeded.
+    pub const CONTROL_EGRESS_OVERFLOW: u16 = 9;
+    /// Underlying socket, stream, codec, or worker I/O failure.
+    pub const IO_ERROR: u16 = 15;
+    /// Message exceeded negotiated payload or control MTU limit.
+    pub const PAYLOAD_TOO_LARGE: u16 = 413;
+    /// Incompatible room or transport protocol version.
+    pub const PROTOCOL_MISMATCH: u16 = 426;
     /// Authentication worker unavailable.
     pub const AUTH_UNAVAILABLE: u16 = 500;
 }

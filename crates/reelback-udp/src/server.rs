@@ -871,7 +871,12 @@ impl<A: AuthHook> UdpServerCore<A> {
                 sess.record_drop();
             }
         }) {
-            self.disconnect(sid, DisconnectReason::TransportFault(13));
+            self.disconnect(
+                sid,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::IngressOverflow,
+                ),
+            );
         } else if let Some(reason) = outcome.remote_disconnect {
             self.remove_session(session, reason);
         }
@@ -1234,7 +1239,7 @@ pub(super) mod tests {
         let client_addr = UdpPeerAddr::Virtual(2);
         let cfg = UdpConfig::default();
         let (mut server, mut client) = connected_pair(cfg.clone())?;
-        let reason = DisconnectReason::AuthRejected(409);
+        let reason = DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::DuplicatePeer);
         client.disconnect(reason);
         assert_eq!(
             {
@@ -1390,7 +1395,7 @@ pub(super) mod tests {
         let _ = server.poll(now, &mut events, PollBudget::default());
         assert!(
             matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b),
-            TransportEvent::Disconnected{session, reason: DisconnectReason::TransportFault(13)}, TransportEvent::Message(c)]
+            TransportEvent::Disconnected{session, reason: DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IngressOverflow)}, TransportEvent::Message(c)]
             if a.session == sid && b.session == sid && *session == sid && c.session == other)
         );
         for d in server.drain_outbound() {
@@ -1400,11 +1405,12 @@ pub(super) mod tests {
         }
         let mut client_events = Vec::new();
         let _ = first.poll_client(now, &mut client_events, PollBudget::default());
+        let expected_code = reelback_core::TransportFaultKind::IngressOverflow.wire_code();
         assert!(matches!(
             client_events.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::RemoteClose(13),
-            }]
+                reason: DisconnectReason::RemoteClose(code),
+            }] if *code == expected_code
         ));
         Ok(())
     }
@@ -1846,7 +1852,9 @@ pub(super) mod tests {
         assert_eq!(
             bad_evs,
             alloc::vec![ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403)
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    403
+                ))
             }]
         );
         Ok(())
@@ -2132,7 +2140,10 @@ pub(super) mod tests {
             }]
         );
         assert!(DisconnectReason::ServerFull.is_retryable());
-        assert!(!DisconnectReason::AuthRejected(503).is_retryable());
+        assert!(
+            !DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503))
+                .is_retryable()
+        );
         Ok(())
     }
 
@@ -2403,7 +2414,7 @@ pub(super) mod tests {
         let mut cfg = UdpConfig {
             max_datagram_bytes: 576,
             max_reliable_message: 8_192,
-            reassembly_budget: reelback_core::ReassemblyBudget {
+            reassembly_budget: crate::ReassemblyBudget {
                 max_per_peer_reassembly_bytes: 16_704,
                 max_global_reassembly_bytes: 16_704,
                 ..Default::default()
@@ -2764,7 +2775,7 @@ pub(super) mod tests {
         assert_eq!(s_tel.packet_loss_ppm, Some(0));
 
         // 2. Server auth timeout emits DisconnectReason::TimedOut (retryable), distinct from
-        // host complete_auth(Err(408)) -> DisconnectReason::AuthRejected(408)!
+        // host complete_auth(Err(408)) -> DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(408))!
         let mut cli_to = UdpClientCore::new(
             server_addr,
             server_pk,
@@ -2812,7 +2823,9 @@ pub(super) mod tests {
         assert_eq!(
             cevs,
             alloc::vec![ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(408),
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    408
+                )),
             }]
         );
         // Let first request expire on server -> INNER_AUTH_TIMEOUT -> DisconnectReason::TimedOut!

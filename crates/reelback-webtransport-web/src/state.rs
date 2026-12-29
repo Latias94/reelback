@@ -700,7 +700,9 @@ impl<const WS: bool> BrowserCore<WS> {
             return;
         }
         self.reset_ingress();
-        self.stage_disconnect(DisconnectReason::TransportFault(23));
+        self.stage_disconnect(DisconnectReason::TransportFault(
+            reelback_core::TransportFaultKind::ControlEgressOverflow,
+        ));
     }
 
     /// Validate before taking a worker credit. Preserve ownership on every rejection.
@@ -821,7 +823,9 @@ impl<const WS: bool> BrowserCore<WS> {
                             || max_unreliable_payload > self.limits.max_unreliable_payload))
                     || (!WS && !(2..=self.negotiated_bulk_streams).contains(&bulk_streams))
                 {
-                    self.fail_closed(DisconnectReason::TransportFault(6));
+                    self.fail_closed(DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::HandshakeFailed,
+                    ));
                     return true;
                 }
                 self.lifecycle = SessionLifecycle::Connected;
@@ -951,7 +955,9 @@ impl<const WS: bool> BrowserCore<WS> {
         if self.pending_events.data_len() >= window {
             // Every WS message already consumed a reliable credit, even on Lane 0.
             if WS {
-                self.fail_closed(DisconnectReason::TransportFault(22));
+                self.fail_closed(DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::IngressOverflow,
+                ));
                 return false;
             }
             if message.lane.is_unreliable()
@@ -972,7 +978,9 @@ impl<const WS: bool> BrowserCore<WS> {
                 true
             }
             Err(_) => {
-                self.fail_closed(DisconnectReason::TransportFault(22));
+                self.fail_closed(DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::IngressOverflow,
+                ));
                 false
             }
         }
@@ -1008,16 +1016,9 @@ impl<const WS: bool> BrowserCore<WS> {
             return;
         }
         self.stage_disconnect(reason);
-        let code = match reason {
-            DisconnectReason::LocalClose(c)
-            | DisconnectReason::RemoteClose(c)
-            | DisconnectReason::AuthRejected(c)
-            | DisconnectReason::TransportFault(c) => c,
-            DisconnectReason::ServerFull => reelback_core::SERVER_FULL_CODE,
-            DisconnectReason::TimedOut => 0,
-        };
-        self.outbound_commands
-            .push_back(WorkerCommand::Disconnect { code });
+        self.outbound_commands.push_back(WorkerCommand::Disconnect {
+            code: reason.wire_code(),
+        });
     }
 }
 
@@ -1203,7 +1204,9 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [reelback_core::ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::TransportFault(23),
+                reason: DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::ControlEgressOverflow,
+                ),
             }]
         ));
         assert!(core.pop_worker_command().is_none());

@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d,
-    Sphere3d, Vec3, World3d,
+    BodyDesc3d, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d,
+    Vec3, World3d,
 };
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
@@ -24,7 +24,8 @@ use reelback::core::{
 };
 use reelback::wire::{BitReader, BitWriter, DyadicAxisConfig, dyadic_residual, q_abs_from_f64};
 use reelback_baryx::{
-    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d,
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d,
+    OriginShiftable, PortableState, RollbackState, StepContext,
 };
 
 const GOLDEN_TICKS: u64 = 180;
@@ -132,18 +133,19 @@ impl GoldenDriver {
     }
 }
 
-impl BaryxSimDriver3d<GoldenExtra> for GoldenDriver {
+impl BaryxSimDriver<Dim3d, GoldenExtra> for GoldenDriver {
     type Input = GoldenInput;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        _entities: &BTreeMap<EntityKey, BodyId>,
-        extra: &mut GoldenExtra,
+        step: &mut BaryxStep<'_, Dim3d, GoldenExtra>,
         frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
+        let (world, extra) = step.parts_mut();
         let p0 = inputs.first().copied().unwrap_or_default();
         let p1 = inputs.get(1).copied().unwrap_or_default();
 
@@ -181,40 +183,44 @@ impl BaryxSimDriver3d<GoldenExtra> for GoldenDriver {
     }
 }
 
-impl BaryxRollbackExtra3d for GoldenExtra {
+impl RollbackState for GoldenExtra {
     type Snapshot = Vec<u8>;
 
-    fn on_shift_origin(&mut self, delta: Vec3) -> Result<(), PhysicsError> {
-        self.character.shift_origin(delta)
+    fn capture(&self) -> Self::Snapshot {
+        let mut buf = Vec::new();
+        self.character.capture_state(&mut buf);
+        buf
     }
 
-    fn capture(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
-        let buf = slot.get_or_insert_with(Vec::new);
-        self.character.capture_state(buf);
-        Ok(())
+    fn restore(&mut self, snapshot: &Self::Snapshot) {
+        let _ = self.character.restore_state(snapshot);
     }
 
-    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {
-        self.character.restore_state(snapshot)
-    }
-
-    fn digest(&self) -> Option<[u8; 32]> {
+    fn digest(&self) -> [u8; 32] {
         let mut raw = Vec::new();
         self.character.capture_state(&mut raw);
         let mut h = blake3::Hasher::new();
         h.update(b"reelback.golden.char.v1");
         h.update(&raw);
-        Some(*h.finalize().as_bytes())
+        *h.finalize().as_bytes()
     }
+}
 
-    fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+impl PortableState for GoldenExtra {
+    fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
         self.character.capture_state(out);
         Ok(())
     }
 
-    fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
         self.character.restore_state(bytes)?;
         Ok(())
+    }
+}
+
+impl OriginShiftable<Vec3> for GoldenExtra {
+    fn on_shift_origin(&mut self, delta: Vec3) {
+        let _ = self.character.shift_origin(delta);
     }
 }
 

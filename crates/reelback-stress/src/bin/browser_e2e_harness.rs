@@ -58,7 +58,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if msg.lane == Lane::ReliableOrdered
                             && msg.payload == b"trigger-auth-reject"
                         {
-                            driver.disconnect(msg.session, DisconnectReason::AuthRejected(0x5343));
+                            driver.disconnect(
+                                msg.session,
+                                DisconnectReason::AuthRejected(
+                                    reelback_core::AuthRejectReason::SchemaMismatch,
+                                ),
+                            );
                             continue;
                         }
                         let reply = OutboundMessage {

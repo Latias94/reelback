@@ -920,7 +920,9 @@ fn prebinding_clocks_do_not_fill_the_early_input_queue() {
                 ArenaRoomEvent::PeerDisconnected {
                     peer_id: Some(PeerId(1)),
                     player_slot: Some(PlayerSlot(1)),
-                    reason: DisconnectReason::TransportFault(409),
+                    reason: DisconnectReason::TransportFault(
+                        reelback_core::TransportFaultKind::ProtocolViolation
+                    ),
                     ..
                 }
             ))

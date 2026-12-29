@@ -338,7 +338,9 @@ fn webrtc_auth_rejection_surfaces_auth_rejected_on_both_ends() {
         client_events.iter().any(|e| matches!(
             e,
             ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403),
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(
+                    403
+                )),
             }
         )),
         "client must observe AuthRejected(403), got: {client_events:?}"
@@ -348,7 +350,7 @@ fn webrtc_auth_rejection_surfaces_auth_rejected_on_both_ends() {
             e,
             TransportEvent::Disconnected {
                 session,
-                reason: DisconnectReason::AuthRejected(403),
+                reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
             } if *session == server_sid
         )),
         "server must emit AuthRejected(403) after reject linger, got: {server_events:?}"
@@ -1026,13 +1028,17 @@ fn trickle_signaling_and_deferred_auth_through_client_and_server_traits() {
             assert!(matches!(
                 ce.as_slice(),
                 [ClientTransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(403)
+                    reason: DisconnectReason::AuthRejected(
+                        reelback_core::AuthRejectReason::Custom(403)
+                    )
                 }]
             ));
             assert!(matches!(
                 se.as_slice(),
                 [TransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(403),
+                    reason: DisconnectReason::AuthRejected(
+                        reelback_core::AuthRejectReason::Custom(403)
+                    ),
                     ..
                 }]
             ));
@@ -1112,7 +1118,9 @@ fn deferred_decisions_use_live_poll_time() {
             assert!(matches!(
                 ce.as_slice(),
                 [ClientTransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(419)
+                    reason: DisconnectReason::AuthRejected(
+                        reelback_core::AuthRejectReason::Custom(419)
+                    )
                 }]
             ));
             assert_eq!(server.session_count(), 0);
@@ -1142,7 +1150,7 @@ fn deferred_decisions_use_live_poll_time() {
 #[test]
 fn server_rejections_survive_admission_and_post_connect_close() {
     for reason in [
-        DisconnectReason::AuthRejected(503),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(503)),
         DisconnectReason::ServerFull,
     ] {
         let (mut server, mut client, sid, _, now) = edge_pair(Default::default());
@@ -1364,7 +1372,10 @@ fn sctp_backpressure_retries_ordered_rejection_across_polls() {
     server
         .try_send(sid, OutboundMessage::reliable_ordered(vec![5; 1024]), now)
         .unwrap();
-    server.disconnect(sid, DisconnectReason::AuthRejected(403));
+    server.disconnect(
+        sid,
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
+    );
     let mut se = vec![];
     let mut ce = vec![];
     let _ = server.poll(now, &mut se, PollBudget::default());
@@ -1382,13 +1393,13 @@ fn sctp_backpressure_retries_ordered_rejection_across_polls() {
         );
     }
     assert!(
-        matches!(ce.as_slice(),[ClientTransportEvent::Message{lane:Lane::ReliableOrdered,payload,..},ClientTransportEvent::Disconnected{reason:DisconnectReason::AuthRejected(403)}] if payload.as_slice()==[5;1024]),
+        matches!(ce.as_slice(),[ClientTransportEvent::Message{lane:Lane::ReliableOrdered,payload,..},ClientTransportEvent::Disconnected{reason:DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403))}] if payload.as_slice()==[5;1024]),
         "{ce:?}"
     );
     assert!(matches!(
         se.as_slice(),
         [TransportEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(403),
+            reason: DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
             ..
         }]
     ));
@@ -1439,7 +1450,10 @@ fn close_all_sessions_retires_pending_reject_and_connected_webrtc_sessions() {
     server
         .try_send(sid, OutboundMessage::reliable_ordered(vec![5; 1024]), now)
         .unwrap();
-    server.disconnect(sid, DisconnectReason::AuthRejected(403));
+    server.disconnect(
+        sid,
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
+    );
     assert_eq!(server.session_count(), 1);
     // Unconditional close_all_sessions MUST tear down PendingReject cleanly!
     server.close_all_sessions(DisconnectReason::LocalClose(7));

@@ -774,11 +774,18 @@ fn fallback_reject_and_timeout_retire_pending_sessions() {
         let _ = f.poll_client(now, &mut events, ONE);
         assert_eq!(f.active_candidate(), None);
         if reject {
-            assert_eq!(f.stop_reason(), Some(FallbackStopReason::AuthRejected(403)));
+            assert_eq!(
+                f.stop_reason(),
+                Some(FallbackStopReason::AuthRejected(
+                    reelback_core::AuthRejectReason::Custom(403)
+                ))
+            );
             assert!(matches!(
                 events.as_slice(),
                 [ClientTransportEvent::Disconnected {
-                    reason: DisconnectReason::AuthRejected(403),
+                    reason: DisconnectReason::AuthRejected(
+                        reelback_core::AuthRejectReason::Custom(403)
+                    ),
                 }]
             ));
         } else {
@@ -902,7 +909,11 @@ mod loopback_contracts {
             .await
             .expect("loopback rejection timeout");
         });
-        terminal_client(&bad, &events, DisconnectReason::AuthRejected(403));
+        terminal_client(
+            &bad,
+            &events,
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
+        );
     }
     fn exercise<S: TransportDriver, C: ClientTransport>(
         rt: &Runtime,
@@ -1091,7 +1102,7 @@ fn udp_preconnect() {
             if timeout {
                 DisconnectReason::TimedOut
             } else {
-                DisconnectReason::AuthRejected(403)
+                DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403))
             },
         );
         assert_eq!(s.active_session_count(), 0);
@@ -1123,7 +1134,11 @@ fn gns_preconnect() {
             assert_eq!(s.session_count(), 1);
         }
     }
-    terminal_client(&c, &events, DisconnectReason::AuthRejected(403));
+    terminal_client(
+        &c,
+        &events,
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
+    );
     assert!(
         !server_events
             .iter()
@@ -1159,7 +1174,7 @@ fn webrtc_preconnect() {
         let reason = if timeout {
             DisconnectReason::TimedOut
         } else {
-            DisconnectReason::AuthRejected(403)
+            DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403))
         };
         terminal_client(&c, &events, reason);
         terminal(&s, &server_events, reason);
@@ -1179,7 +1194,7 @@ fn browser_preconnect() {
         terminal_client(&c, &events, reason);
     }
     for reason in [
-        DisconnectReason::AuthRejected(403),
+        DisconnectReason::AuthRejected(reelback_core::AuthRejectReason::Custom(403)),
         DisconnectReason::TimedOut,
     ] {
         check(

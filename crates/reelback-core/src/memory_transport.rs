@@ -307,7 +307,9 @@ impl InMemoryConnector {
         let id = h.ids.alloc();
         let config = h.config;
         let rejected = if !h.alive {
-            Some(DisconnectReason::TransportFault(2))
+            Some(DisconnectReason::TransportFault(
+                crate::TransportFaultKind::HandshakeFailed,
+            ))
         } else if h.sessions.len() >= config.max_sessions.saturating_mul(4).max(16)
             || h.sessions.values().filter(|s| s.open()).count() >= config.max_sessions
         {
@@ -487,7 +489,7 @@ impl InMemoryServerDriver {
                     s.close(
                         session,
                         Side::Client,
-                        DisconnectReason::AuthRejected(code),
+                        DisconnectReason::auth_rejected(code),
                         false,
                     );
                     continue;

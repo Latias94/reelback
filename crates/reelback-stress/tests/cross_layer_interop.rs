@@ -1,13 +1,11 @@
 //! Cross-layer interoperability contract tests spanning `reelback-core`, `reelback-baryx`,
 //! `reelback-udp`, and root `AuthoritativePreset` defaults (`REELBACK-03`, `REELBACK-05`, `BARYX-04`).
 
-use std::collections::BTreeMap;
-
-use baryx_3d::{BodyDesc3d, BodyId, Box3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
+use baryx_3d::{BodyDesc3d, Box3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
 use reelback::AuthoritativePreset;
 use reelback_baryx::{
-    BaryxHost3d, BaryxSimDriver3d, BeforeFrame, EntityKey, NetworkEntityId, PortableCheckpoint,
-    ReconcileThresholds, RollbackBackend,
+    BaryxHost3d, BaryxSimDriver, BaryxStep, BeforeFrame, Dim3d, EntityKey, NetworkEntityId,
+    PortableCheckpoint, ReconcileThresholds, RollbackBackend, StepContext,
 };
 use reelback_core::{
     ArenaRoom, ArenaRoomEvent, BulkChunkSender, BulkReassembler, BulkSenderConfig, ClientAsDriver,
@@ -20,19 +18,19 @@ use reelback_udp::{
 };
 
 struct StaticDriver;
-impl BaryxSimDriver3d for StaticDriver {
+impl BaryxSimDriver<Dim3d> for StaticDriver {
     type Input = u32;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        _entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 
@@ -306,8 +304,8 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
 
 #[test]
 fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
-    use reelback::core::ReassemblyBudget;
     use reelback_core::{OutboundMessage, TransportEvent};
+    use reelback_udp::ReassemblyBudget;
 
     // Four 2048-byte
     // reservations fill this cap exactly, including three layout changes.

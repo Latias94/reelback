@@ -4,16 +4,16 @@
 use std::cell::RefCell;
 
 use reelback_core::{
-    BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
-    DesyncPolicy, DeterministicSession, EntityKey, FastAckMessage, InputBundleLimits, InterpConfig,
-    InterpTransformSample, MtuStateDatagramPacker, NetDbgComponentStats, NetworkEntityId,
-    NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState,
-    PollBudget, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
-    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ServerRoom, ServerRoomConfig,
-    SessionId, ShadowTable, SingleSessionClient, SmoothingAction, StateBatchDecodeScratch,
-    StateBatchSink,
-    TelemetryEvent, TelemetrySink, Timestamp, TransportDriver, TransportEvent,
-    compute_base_relevance, decode_compact_state_batch_datagram, pack_adaptive_input_bundle_into,
+    BeforeFrame, ClientPresentation, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
+    DecodedRecordAction, DesyncPolicy, DeterministicSession, EntityKey, FastAckMessage,
+    InputBundleLimits, InterpConfig, InterpTransformSample, MtuStateDatagramPacker,
+    NetDbgComponentStats, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId,
+    PeerInputAckState, PeerReplicationState, PollBudget, PriorityAccumulator, PriorityCandidate,
+    RecordApplyOutcome, RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ServerRoom,
+    ServerRoomConfig, SessionId, ShadowTable, SingleSessionClient, SmoothingAction,
+    StateBatchDecodeScratch, StateBatchSink, TelemetryEvent, TelemetrySink, Timestamp,
+    TransportDriver, TransportEvent, compute_base_relevance, decode_compact_state_batch_datagram,
+    pack_adaptive_input_bundle_into,
 };
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork};
 use reelback_wire::{
@@ -177,6 +177,7 @@ struct ModeBScene {
     comp_id: ComponentId,
     server: ServerRoom,
     client: ClientRoom<SingleSessionClient<SimDriver>>,
+    presentation: ClientPresentation,
     actors: Vec<ActorSim>,
     client_actors: [ClientActor; MODE_B_ACTORS],
     profiler: ActorBitMeter,
@@ -220,17 +221,17 @@ impl ModeBScene {
             schemas,
             ClientRoomConfig {
                 decode_budget: DecodeBudget::default(),
-                interp: InterpConfig {
-                    interpolation_delay_ticks: 2,
-                    smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
-                        max_extrapolation_ticks: 2,
-                    },
-                    max_smoothing_distance_m: 3.5,
-                    ring_capacity: 24,
-                },
                 ..ClientRoomConfig::default()
             },
         );
+        let presentation = ClientPresentation::new(InterpConfig {
+            interpolation_delay_ticks: 2,
+            smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
+                max_extrapolation_ticks: 2,
+            },
+            max_smoothing_distance_m: 3.5,
+            ring_capacity: 24,
+        });
 
         let mut actors = Vec::with_capacity(MODE_B_ACTORS);
         for i in 0..MODE_B_ACTORS as u64 {
@@ -276,6 +277,7 @@ impl ModeBScene {
             comp_id,
             server,
             client,
+            presentation,
             actors,
             client_actors: [ClientActor::default(); MODE_B_ACTORS],
             profiler: ActorBitMeter::new(comp_id),
@@ -444,7 +446,7 @@ impl ModeBScene {
                     {
                         actor.previous = Some((tick.get(), px, py));
                     }
-                    self.client.interpolation_mut().push_sample(
+                    self.presentation.interpolation_mut().push_sample(
                         entity,
                         InterpTransformSample {
                             tick,
@@ -1358,7 +1360,7 @@ impl DemoState {
                     circle(a.x, a.y, r, 0x0000_0000, 0x94a3_b8aa, 1);
 
                     // Client interpolated presentation position!
-                    if let Some(out) = s.client.interpolation().sample(
+                    if let Some(out) = s.presentation.interpolation().sample(
                         a.entity,
                         reelback_core::RenderTime {
                             whole: reelback_core::CompletedTick(render_tick),

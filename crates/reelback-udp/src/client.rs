@@ -165,7 +165,9 @@ impl UdpClientCore {
             return;
         }
         let Some(psk) = self.psk.as_ref() else {
-            self.close_with_reason(DisconnectReason::TransportFault(14));
+            self.close_with_reason(DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::ProtocolViolation,
+            ));
             return;
         };
         let client_pk = client_ephemeral.public_key();
@@ -384,7 +386,7 @@ impl UdpClientCore {
                     sess.receive_confirming_packet(from, data, now, &self.config, &mut self.global);
                 if let Some(code) = outcome.auth_reject {
                     sess.release_reassembly(&mut self.global);
-                    self.close_with_reason(DisconnectReason::AuthRejected(code));
+                    self.close_with_reason(DisconnectReason::auth_rejected(code));
                 } else if outcome.auth_accept.is_some() {
                     self.scrub_handshake_secrets();
                     let _ = self.events.push(TransportEvent::Connected {
@@ -437,7 +439,12 @@ impl UdpClientCore {
             .is_err()
         {
             self.phase = ClientPhase::Connected(sess);
-            reelback_core::ClientTransport::disconnect(self, DisconnectReason::TransportFault(13));
+            reelback_core::ClientTransport::disconnect(
+                self,
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::IngressOverflow,
+                ),
+            );
         } else if let Some(reason) = outcome.remote_disconnect {
             sess.release_reassembly(&mut self.global);
             self.close_with_reason(reason);
@@ -463,12 +470,16 @@ impl UdpClientCore {
 
     fn restart_hello(&mut self, started_at: Timestamp, now: Timestamp) {
         let Some(rng) = self.entropy.as_mut() else {
-            self.close_with_reason(DisconnectReason::TransportFault(14));
+            self.close_with_reason(DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::ProtocolViolation,
+            ));
             return;
         };
         let (client_nonce, client_ephemeral) = rng.next_attempt();
         let Ok(dh_static) = client_ephemeral.diffie_hellman(&self.server_public_key) else {
-            self.close_with_reason(DisconnectReason::TransportFault(14));
+            self.close_with_reason(DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::ProtocolViolation,
+            ));
             return;
         };
         self.outbound.push_back(UdpDatagram {
@@ -742,7 +753,7 @@ mod tests {
         let mut events = Vec::new();
         let _ = client.poll_client(now, &mut events, PollBudget::default());
         assert!(
-            matches!(events.as_slice(), [ClientTransportEvent::Message { payload, .. }, ClientTransportEvent::Disconnected {reason: DisconnectReason::TransportFault(13)}] if payload.as_slice() == [1])
+            matches!(events.as_slice(), [ClientTransportEvent::Message { payload, .. }, ClientTransportEvent::Disconnected {reason: DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IngressOverflow)}] if payload.as_slice() == [1])
         );
         assert_eq!(client.drain_outbound().len(), 3);
         Ok(())

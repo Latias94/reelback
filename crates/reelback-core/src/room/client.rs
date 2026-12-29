@@ -133,8 +133,6 @@ const MAX_DESPAWN_TOMBSTONES: usize = 1024;
 const MAX_PENDING_BASELINE_MISSING: usize = 256;
 /// Hard bound on queued unacknowledged `ScopeAck` entries under sustained backpressure (`TD-09`).
 const MAX_PENDING_SCOPE_ACKS: usize = 4096;
-/// Disconnect fault code raised if `pending_scope_acks` exceeds `MAX_PENDING_SCOPE_ACKS`.
-const SCOPE_ACK_OVERFLOW_FAULT_CODE: u16 = 0x5341;
 /// Minimum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (100 ms).
 const MIN_BASELINE_RESYNC_RETRY_US: u64 = 100_000;
 /// Maximum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (1 s).
@@ -143,8 +141,6 @@ const MAX_BASELINE_RESYNC_RETRY_US: u64 = 1_000_000;
 const MAX_EARLY_APP_MESSAGES: usize = 16;
 /// Maximum cumulative bytes of early `AppMessage`s buffered during `PeerStage::Entering`.
 const MAX_EARLY_APP_BYTES: usize = 512 * 1024;
-/// Disconnect fault code raised if early `AppMessage` buffering overflows during `Entering`.
-const EARLY_APP_OVERFLOW_FAULT_CODE: u16 = 0x4150;
 /// Maximum unacknowledged client inputs retained in the sliding redundancy ring.
 const MAX_RETAINED_CLIENT_INPUTS: usize = 64;
 
@@ -649,9 +645,52 @@ impl<D: ClientTransport> ClientRoom<D> {
         };
         let view = ring.view_at(rev).ok_or(DecodeError::SchemaMismatch)?;
         let schema = self.schemas.get(id).ok_or(DecodeError::SchemaMismatch)?;
-        super::ViewFilteredWords { id, view, words }
+        reelback_wire::ComponentProjection::new(id, view, words)
             .decode(component, schema)
             .map(Some)
+    }
+
+    /// Borrows the latest materialized [`reelback_wire::ComponentProjection`] for
+    /// `(entity, component)`, if present.
+    #[must_use]
+    pub fn latest_projection(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+    ) -> Option<reelback_wire::ComponentProjection<'_>> {
+        let ring = self
+            .scope
+            .components
+            .get(&(entity, component))?
+            .baseline
+            .as_ref()?;
+        let words = ring.latest_words()?;
+        let view = ring.view_at(None)?;
+        Some(reelback_wire::ComponentProjection::new(
+            component, view, words,
+        ))
+    }
+
+    /// Borrows the materialized [`reelback_wire::ComponentProjection`] at `rev` for
+    /// `(entity, component)`, if still retained in the client baseline ring.
+    #[must_use]
+    pub fn projection_at_rev(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+        rev: u64,
+    ) -> Option<reelback_wire::ComponentProjection<'_>> {
+        let ring = self
+            .scope
+            .components
+            .get(&(entity, component))?
+            .baseline
+            .as_ref()?;
+        let words = ring.lookup_rev(rev)?;
+        let view = ring.view_at(Some(rev))?;
+        Some(reelback_wire::ComponentProjection::new(
+            component, view, words,
+        ))
     }
     /// Applies ONLY the fields visible under `view` from materialized revision `rev` onto `target`,
     /// preserving hidden fields unchanged (recommended for partial-view spectators receiving
@@ -679,7 +718,7 @@ impl<D: ClientTransport> ClientRoom<D> {
         if schema.fields_for_view(view) & !schema.fields_for_view(available) != 0 {
             return Err(DecodeError::SchemaMismatch);
         }
-        super::ViewFilteredWords { id, view, words }.apply(component, target)?;
+        reelback_wire::ComponentProjection::new(id, view, words).apply(component, target)?;
         Ok(true)
     }
 
@@ -1283,6 +1322,12 @@ impl<D: ClientTransport> ClientRoom<D> {
             .all(|c| self.schemas.get(*c).is_some())
             && self.layouts.register(layout)
     }
+    /// Exports this room's canonical [`reelback_wire::ProtocolManifest`] (schemas + spawn layouts
+    /// under [`crate::ROOM_PROTOCOL_VERSION`]) for structured mismatch diagnostics.
+    #[must_use]
+    pub fn protocol_manifest(&self) -> reelback_wire::ProtocolManifest {
+        self.layouts.protocol_manifest(&self.schemas)
+    }
     /// Low-level assembly access. Use [Self::confirm_cut_applied] for layout readiness.
     pub fn cut_assembler_mut(&mut self) -> &mut CutAssembler {
         &mut self.scope.confirmation_cuts
@@ -1533,7 +1578,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                     max_future_ticks @ 1..=255,
                 ] = body
                 else {
-                    self.fail_closed(super::PROTOCOL_MISMATCH);
+                    self.fail_closed(crate::TransportFaultKind::ProtocolMismatch);
                     return;
                 };
                 if let ClientLifecycle::Entering {
@@ -1594,7 +1639,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                                 ..
                             } => {
                                 if layout.is_some_and(|id| self.layouts.get(id).is_none()) {
-                                    self.fail_closed(super::PROTOCOL_MISMATCH);
+                                    self.fail_closed(crate::TransportFaultKind::ProtocolMismatch);
                                     break;
                                 }
                                 if self
@@ -1786,7 +1831,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                 }
                 self.scope_cmds_scratch = cmds;
                 if ack_overflow {
-                    self.fail_closed(SCOPE_ACK_OVERFLOW_FAULT_CODE);
+                    self.fail_closed(crate::TransportFaultKind::ControlEgressOverflow);
                 }
             }
             (Lane::UnreliableLatest | Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_COMPACT) => {
@@ -1851,7 +1896,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                             if early_app_messages.len() >= MAX_EARLY_APP_MESSAGES
                                 || next_bytes > MAX_EARLY_APP_BYTES
                             {
-                                self.fail_closed(EARLY_APP_OVERFLOW_FAULT_CODE);
+                                self.fail_closed(crate::TransportFaultKind::IngressOverflow);
                             } else {
                                 *early_app_bytes = next_bytes;
                                 early_app_messages.push_back((lane, body));
@@ -1981,11 +2026,11 @@ impl<D: ClientTransport> ClientRoom<D> {
         });
     }
 
-    fn fail_closed(&mut self, fault_code: u16) {
+    fn fail_closed(&mut self, fault: crate::TransportFaultKind) {
         if self.is_connected() {
             self.lifecycle = ClientLifecycle::Closing;
             self.driver
-                .disconnect(DisconnectReason::TransportFault(fault_code));
+                .disconnect(DisconnectReason::TransportFault(fault));
         }
     }
 
@@ -2005,7 +2050,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                 if rej.error == SendError::WouldBlock {
                     return true;
                 }
-                self.fail_closed(SCOPE_ACK_OVERFLOW_FAULT_CODE);
+                self.fail_closed(crate::TransportFaultKind::ControlEgressOverflow);
                 return false;
             }
             self.outbox.component_acks.remove(0);

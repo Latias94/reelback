@@ -270,7 +270,9 @@ pub(super) async fn run_client_session(
         let _ = event_tx
             .send_control(InternalEvent::Disconnected {
                 session: session_id,
-                reason: DisconnectReason::TransportFault(4),
+                reason: DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
             })
             .await;
         return;
@@ -287,11 +289,13 @@ pub(super) async fn run_client_session(
     {
         Ok(reply) => reply,
         Err(reelback_driver_tokio::HandshakeStepError::Io) => {
-            let reason =
-                supervisor::resolve_lane_exit(DisconnectReason::TransportFault(10), async {
-                    supervisor::map_connection_error(conn.closed().await, true)
-                })
-                .await;
+            let reason = supervisor::resolve_lane_exit(
+                DisconnectReason::TransportFault(
+                    reelback_core::TransportFaultKind::HandshakeFailed,
+                ),
+                async { supervisor::map_connection_error(conn.closed().await, true) },
+            )
+            .await;
             event_tx.finish_session(None, session_id, reason).await;
             return;
         }
@@ -326,7 +330,9 @@ pub(super) async fn run_client_session(
                 let _ = event_tx
                     .send_control(InternalEvent::Disconnected {
                         session: session_id,
-                        reason: DisconnectReason::TransportFault(6),
+                        reason: DisconnectReason::TransportFault(
+                            reelback_core::TransportFaultKind::HandshakeFailed,
+                        ),
                     })
                     .await;
                 return;

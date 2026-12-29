@@ -1,6 +1,6 @@
 //! Single-owner transactional `DeterministicSession` and `RollbackConfig`.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::diagnostics::{DesyncReport, TelemetryEvent, TelemetrySink};
@@ -213,6 +213,137 @@ pub struct SettledFrame<I> {
     pub state_digest: Option<[u8; 32]>,
 }
 
+/// Pre-allocated flat ring retaining committed frames without per-frame heap allocations.
+struct SettledFrameRing<I> {
+    player_count: usize,
+    capacity: usize,
+    head: usize,
+    len: usize,
+    meta: Vec<(CompletedTick, Option<[u8; 32]>)>,
+    inputs: Vec<I>,
+}
+
+impl<I: Clone + PartialEq> SettledFrameRing<I> {
+    fn new(capacity: usize, player_count: usize, default_input: &I) -> Self {
+        let mut ring = Self {
+            player_count,
+            capacity: 0,
+            head: 0,
+            len: 0,
+            meta: Vec::new(),
+            inputs: Vec::new(),
+        };
+        ring.resize(capacity, default_input);
+        ring
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn resize(&mut self, requested_capacity: usize, default_input: &I) {
+        let max_cap = usize::MAX / self.player_count.max(1);
+        let new_capacity = requested_capacity.min(max_cap);
+        if new_capacity == self.capacity {
+            return;
+        }
+        let keep = self.len.min(new_capacity);
+        let skip = self.len.saturating_sub(keep);
+        let mut new_meta = alloc::vec![(CompletedTick(0), None); new_capacity];
+        let mut new_inputs = alloc::vec![
+            default_input.clone();
+            new_capacity.saturating_mul(self.player_count)
+        ];
+        if self.capacity > 0 {
+            for dst in 0..keep {
+                let src = (self.head + skip + dst) % self.capacity;
+                if let (Some(dst_m), Some(src_m)) = (new_meta.get_mut(dst), self.meta.get(src)) {
+                    *dst_m = *src_m;
+                }
+                let src_start = src.saturating_mul(self.player_count);
+                let dst_start = dst.saturating_mul(self.player_count);
+                if let (Some(dst_slice), Some(src_slice)) = (
+                    new_inputs.get_mut(dst_start..dst_start + self.player_count),
+                    self.inputs.get(src_start..src_start + self.player_count),
+                ) {
+                    dst_slice.clone_from_slice(src_slice);
+                }
+            }
+        }
+        self.capacity = new_capacity;
+        self.head = 0;
+        self.len = keep;
+        self.meta = new_meta;
+        self.inputs = new_inputs;
+    }
+
+    fn push_from_queues(
+        &mut self,
+        tick: CompletedTick,
+        frame: BeforeFrame,
+        queues: &[InputQueue<I>],
+        default_input: &I,
+        state_digest: Option<[u8; 32]>,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
+        let slot = if self.len == self.capacity {
+            let s = self.head;
+            self.head = (self.head + 1) % self.capacity;
+            s
+        } else {
+            let s = (self.head + self.len) % self.capacity;
+            self.len += 1;
+            s
+        };
+        if let Some(m) = self.meta.get_mut(slot) {
+            *m = (tick, state_digest);
+        }
+        let start = slot.saturating_mul(self.player_count);
+        if let Some(dst_slice) = self.inputs.get_mut(start..start + self.player_count) {
+            for (dst, q) in dst_slice.iter_mut().zip(queues.iter()) {
+                if let Some(val) = q.settled_input(frame, default_input) {
+                    dst.clone_from(val);
+                }
+            }
+        }
+    }
+
+    fn pop_front_owned(&mut self) -> Option<SettledFrame<I>> {
+        if self.len == 0 || self.capacity == 0 {
+            return None;
+        }
+        let slot = self.head;
+        self.head = (self.head + 1) % self.capacity;
+        self.len -= 1;
+        let (tick, state_digest) = *self.meta.get(slot)?;
+        let start = slot.saturating_mul(self.player_count);
+        let inputs = self.inputs.get(start..start + self.player_count)?.to_vec();
+        Some(SettledFrame {
+            tick,
+            inputs,
+            state_digest,
+        })
+    }
+
+    fn drain_with(&mut self, mut f: impl FnMut(CompletedTick, &[I], Option<[u8; 32]>)) {
+        while self.len > 0 && self.capacity > 0 {
+            let slot = self.head;
+            self.head = (self.head + 1) % self.capacity;
+            self.len -= 1;
+            let Some(&(tick, state_digest)) = self.meta.get(slot) else {
+                continue;
+            };
+            let start = slot.saturating_mul(self.player_count);
+            if let Some(slice) = self.inputs.get(start..start + self.player_count) {
+                f(tick, slice, state_digest);
+            }
+        }
+    }
+}
+
 struct CoreState<S, I, E> {
     config: RollbackConfig,
     status: SessionStatus,
@@ -228,8 +359,7 @@ struct CoreState<S, I, E> {
     timeline_initialized: bool,
     basis: ChecksumBasis,
     settled_log: SettledPrefixLog,
-    settled_frames: VecDeque<SettledFrame<I>>,
-    settled_capacity: usize,
+    settled_frames: SettledFrameRing<I>,
     effects: ConfirmedEffectQueue<E>,
     total_replay_steps: u64,
 }
@@ -304,6 +434,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         config.validate()?;
         let steps = usize::from(config.max_prediction) + 1;
         let n = steps * config.player_count;
+        let settled_frames = SettledFrameRing::new(256, config.player_count, &default_input);
         Ok(Self {
             state: CoreState {
                 config,
@@ -321,8 +452,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                 frontier: VerificationFrontier::default(),
                 timeline_initialized: false,
                 basis: ChecksumBasis::default(),
-                settled_frames: VecDeque::new(),
-                settled_capacity: 256,
+                settled_frames,
                 settled_log: SettledPrefixLog::new(config.settled_log_capacity),
                 effects: ConfirmedEffectQueue::new(),
                 total_replay_steps: 0,
@@ -956,38 +1086,30 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                 .unwrap_or(self.floor_frame);
             for raw in start.get()..=target.get() {
                 let tick = CompletedTick(raw);
-                let inputs = if self.settled_capacity > 0 {
-                    let Some(inputs) = self
+                let frame = BeforeFrame(raw);
+                if self.settled_frames.capacity > 0
+                    && !self
                         .queues
                         .iter()
-                        .map(|q| {
-                            q.settled_input(BeforeFrame(raw), &self.default_input)
-                                .cloned()
-                        })
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        self.status = SessionStatus::Resynchronizing(ResyncReason::InputGap);
-                        break;
-                    };
-                    Some(inputs)
-                } else {
-                    None
-                };
+                        .all(|q| q.settled_input(frame, &self.default_input).is_some())
+                {
+                    self.status = SessionStatus::Resynchronizing(ResyncReason::InputGap);
+                    break;
+                }
                 let digest = self.speculative_digests.remove(raw);
                 if (self.should_digest_tick(tick) && digest.is_none())
                     || !self.frontier.mark_committed(tick)
                 {
                     break;
                 }
-                if let Some(inputs) = inputs {
-                    if self.settled_frames.len() == self.settled_capacity {
-                        self.settled_frames.pop_front();
-                    }
-                    self.settled_frames.push_back(SettledFrame {
+                if self.settled_frames.capacity > 0 {
+                    self.settled_frames.push_from_queues(
                         tick,
-                        inputs,
-                        state_digest: digest,
-                    });
+                        frame,
+                        &self.queues,
+                        &self.default_input,
+                        digest,
+                    );
                 }
                 if let Some(d) = digest {
                     self.settled_log.record_settled(tick, d, self.basis.token);
@@ -1414,14 +1536,19 @@ macro_rules! common_api {
             /// Consume committed frames oldest first. Stopping early preserves unread frames.
             /// Installing a checkpoint resets the stream.
             pub fn drain_settled_frames(&mut self) -> impl Iterator<Item = SettledFrame<I>> + '_ {
-                core::iter::from_fn(|| self.core.state.settled_frames.pop_front())
+                core::iter::from_fn(|| self.core.state.settled_frames.pop_front_owned())
+            }
+            /// Zero-allocation streaming drain of committed frames oldest first.
+            pub fn drain_settled_frames_with(
+                &mut self,
+                f: impl FnMut(CompletedTick, &[I], Option<[u8; 32]>),
+            ) {
+                self.core.state.settled_frames.drain_with(f);
             }
             /// Retain at most this many frames (default 256). Zero disables capture.
             pub fn set_settled_frame_capacity(&mut self, cap: usize) {
                 let state = &mut self.core.state;
-                state.settled_capacity = cap;
-                let excess = state.settled_frames.len().saturating_sub(cap);
-                state.settled_frames.drain(..excess);
+                state.settled_frames.resize(cap, &state.default_input);
             }
             /// Settled state digests and running prefixes.
             pub const fn settled_log(&self) -> &SettledPrefixLog {

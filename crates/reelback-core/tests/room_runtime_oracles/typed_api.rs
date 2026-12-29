@@ -382,8 +382,8 @@ fn td02_auth_peer_id_preserved_and_duplicate_rejected() {
     assert!(dup_e.iter().any(|e| matches!(
         e,
         ClientRoomEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(code)
-        } if *code == DUPLICATE_PEER_DISCONNECT_CODE
+            reason: DisconnectReason::AuthRejected(crate::AuthRejectReason::DuplicatePeer)
+        }
     )));
 }
 
@@ -689,7 +689,9 @@ fn td09_client_scope_ack_overflow_fails_closed() {
             matches!(
                 e,
                 ClientRoomEvent::Disconnected {
-                    reason: DisconnectReason::TransportFault(0x5341)
+                    reason: DisconnectReason::TransportFault(
+                        crate::TransportFaultKind::ControlEgressOverflow
+                    )
                 }
             )
         }) {
@@ -1034,4 +1036,145 @@ fn unacked_inputs_remain_immutable_after_eviction() {
         );
     }
     client.send_input(CompletedTick(2), &[2]).unwrap();
+}
+
+#[test]
+fn wave_d_projection_manifest_entity_id_and_typed_disconnect_contracts() {
+    use crate::{
+        AuthRejectReason, CandidateSpec, ClientTransport, FallbackStopReason,
+        FallbackTransportDriver, ReconnectPolicy, SpawnLayout, SpawnLayoutId, TransportFaultKind,
+    };
+    use reelback_wire::{ManifestMismatch, ReplicatedEntityId};
+
+    // 1. NetworkEntityId implements ReplicatedEntityId cleanly (rejecting 0).
+    let net_id = NetworkEntityId::new(42).unwrap();
+    assert_eq!(net_id.to_wire_u64(), 42);
+    assert_eq!(NetworkEntityId::from_wire_u64(42), Ok(net_id));
+    assert_eq!(
+        NetworkEntityId::from_wire_u64(0),
+        Err(DecodeError::ValueOutOfRange)
+    );
+
+    // 2. ServerRoom & ClientRoom export canonical ProtocolManifests with layout diffing.
+    let mut schemas = SchemaTable::new();
+    let actor = schemas.register_replicated::<ToyActor>().unwrap();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = mem.connector();
+    server.mount_driver(mem);
+    let mut client = ClientRoom::new(
+        conn.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    assert!(server.register_spawn_layout(SpawnLayout {
+        id: SpawnLayoutId(1),
+        required_components: vec![actor.id()],
+    }));
+    let server_manifest = server.protocol_manifest();
+    let client_manifest = client.protocol_manifest();
+    assert_ne!(server_manifest.fingerprint(), client_manifest.fingerprint());
+    let diffs = server_manifest.diff(&client_manifest);
+    assert!(
+        diffs
+            .iter()
+            .any(|d| matches!(d, ManifestMismatch::MissingLayout { id: 1, .. }))
+    );
+    assert!(client.register_spawn_layout(SpawnLayout {
+        id: SpawnLayoutId(1),
+        required_components: vec![actor.id()],
+    }));
+    assert_eq!(
+        server.protocol_manifest().fingerprint(),
+        client.protocol_manifest().fingerprint()
+    );
+    assert!(
+        server
+            .protocol_manifest()
+            .diff(&client.protocol_manifest())
+            .is_empty()
+    );
+
+    // 3. Unified ComponentProjection works identically on ClientRoomEvent and ClientRoom::latest_projection.
+    let (mut se, mut ce, mut prof) = (Vec::new(), Vec::new(), NetDbgBitProfiler::new());
+    let t0 = Timestamp::from_millis(16);
+    let _ = server.poll(t0, PollBudget::default(), &mut se);
+    let _ = client.poll(t0, PollBudget::default(), &mut ce);
+    client.signal_in_game().unwrap();
+    let _ = server.poll(t0, PollBudget::default(), &mut se);
+    let _ = client.poll(t0, PollBudget::default(), &mut ce);
+    let hero = EntityKey::new(net_id, 0);
+    let expected = ToyActor { hp: 88, ammo: 19 };
+    server
+        .upsert_replicated(hero, actor, CompletedTick(1), &expected, false)
+        .unwrap();
+    for tick in 1..=3u64 {
+        let now = Timestamp::from_millis(tick * 16 + 16);
+        let _ = server.poll(now, PollBudget::default(), &mut se);
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, cands| {
+                    vis.push((hero, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate::typed(
+                        hero,
+                        actor,
+                        ViewMask::PUBLIC,
+                        2000,
+                    ));
+                },
+                &mut prof,
+            )
+            .unwrap();
+        ce.clear();
+        let _ = client.poll(now, PollBudget::default(), &mut ce);
+        for ev in &ce {
+            if let Some(proj) = ev.projection() {
+                let mut partial = ToyActor { hp: 0, ammo: 77 };
+                proj.apply(actor, &mut partial).unwrap();
+                assert_eq!(partial, ToyActor { hp: 88, ammo: 77 });
+            }
+        }
+    }
+    let latest = client.latest_projection(hero, actor.id()).unwrap();
+    let mut partial = ToyActor { hp: 0, ammo: 99 };
+    latest.apply(actor, &mut partial).unwrap();
+    assert_eq!(partial, ToyActor { hp: 88, ammo: 99 });
+
+    // 4. Typed DisconnectReason Display, wire_code bijectivity, and non-retryable ProtocolMismatch.
+    assert!(!DisconnectReason::TransportFault(TransportFaultKind::ProtocolMismatch).is_retryable());
+    assert!(DisconnectReason::TransportFault(TransportFaultKind::IoError).is_retryable());
+    assert_eq!(
+        AuthRejectReason::from_code(AuthRejectReason::SchemaMismatch.code()),
+        AuthRejectReason::SchemaMismatch
+    );
+    assert_eq!(
+        AuthRejectReason::from_code(AuthRejectReason::DuplicatePeer.code()),
+        AuthRejectReason::DuplicatePeer
+    );
+    assert_eq!(
+        TransportFaultKind::from_wire_code(TransportFaultKind::PayloadTooLarge.wire_code()),
+        TransportFaultKind::PayloadTooLarge
+    );
+    assert!(
+        alloc::format!(
+            "{}",
+            DisconnectReason::AuthRejected(AuthRejectReason::SchemaMismatch)
+        )
+        .contains("schema")
+    );
+    let mut fb = FallbackTransportDriver::boxed(
+        vec![CandidateSpec::new("wt", 500)],
+        ReconnectPolicy::default(),
+        |_| {
+            Err(DisconnectReason::TransportFault(
+                TransportFaultKind::ProtocolMismatch,
+            ))
+        },
+    )
+    .unwrap();
+    let mut fb_evs = Vec::new();
+    let _ = fb.poll_client(Timestamp::ZERO, &mut fb_evs, PollBudget::default());
+    assert_eq!(fb.stop_reason(), Some(FallbackStopReason::ProtocolMismatch));
 }

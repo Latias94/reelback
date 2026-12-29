@@ -727,7 +727,7 @@ fn last_owner_recycles_endpoint_without_stale_delivery() {
     assert_eq!(events.len(), unseen.len());
     for (event, sid) in events.iter().zip(unseen) {
         assert!(matches!(event, TransportEvent::Disconnected {
-            session, reason: reelback_core::DisconnectReason::TransportFault(0),
+            session, reason: reelback_core::DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
         } if *session == sid));
         assert!(server.telemetry(sid, Timestamp::ZERO).is_none());
     }
@@ -756,7 +756,7 @@ fn pre_poll_drop_terminates_the_registered_mux_route_without_early_messages() {
     let mut events = Vec::new();
     let _ = mux.poll(Timestamp::ZERO, &mut events, PollBudget::default());
     assert!(matches!(events.as_slice(), [TransportEvent::Disconnected {
-        session, reason: reelback_core::DisconnectReason::TransportFault(0),
+        session, reason: reelback_core::DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
     }] if *session == route));
     events.clear();
     let _ = mux.poll(Timestamp(100_000), &mut events, PollBudget::default());

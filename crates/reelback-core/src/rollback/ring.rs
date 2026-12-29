@@ -25,7 +25,7 @@ impl<S> RingSlot<S> {
 
 /// Single-owner rollback snapshot ring indexed by `frame % capacity` with frame-tagged validation (ADR-0004).
 #[derive(Debug)]
-pub struct SnapshotRing<S> {
+pub(crate) struct SnapshotRing<S> {
     slots: Vec<RingSlot<S>>,
     last_pruned_before: BeforeFrame,
     generation: u64,
@@ -47,13 +47,6 @@ impl<S> SnapshotRing<S> {
         }
     }
 
-    /// Ring capacity in frames.
-    #[inline]
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.slots.len()
-    }
-
     /// Computes slot index in `u64` BEFORE converting to `usize` so Wasm32 never aliases across `2^32`.
     #[inline]
     fn slot_index(&self, frame: BeforeFrame) -> usize {
@@ -61,6 +54,7 @@ impl<S> SnapshotRing<S> {
     }
 
     /// Captures the backend's current state into the ring slot for `frame`.
+    #[cfg(test)]
     pub fn capture_from_backend<B>(
         &mut self,
         backend: &mut B,
@@ -91,6 +85,7 @@ impl<S> SnapshotRing<S> {
     }
 
     /// Installation tag of the retained snapshot. Replaying the same frame replaces its tag.
+    #[cfg(test)]
     #[must_use]
     pub fn generation(&self, frame: BeforeFrame) -> Option<u64> {
         let slot = self.slots.get(self.slot_index(frame))?;
@@ -193,5 +188,113 @@ impl<V> FrameRing<V> {
                 *slot = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rollback::RollbackBackend;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TestSnap {
+        frame: BeforeFrame,
+        state: i32,
+    }
+
+    struct TestBackend {
+        frame: BeforeFrame,
+        state: i32,
+        fail_capture: bool,
+    }
+
+    impl RollbackBackend for TestBackend {
+        type Snapshot = TestSnap;
+        type Input = i32;
+        type Effect = ();
+        type Error = &'static str;
+
+        fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+            Ok(self.frame)
+        }
+
+        fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+            if self.fail_capture {
+                return Err("capture failed");
+            }
+            *slot = Some(TestSnap {
+                frame: self.frame,
+                state: self.state,
+            });
+            Ok(())
+        }
+
+        fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+            self.frame = snapshot.frame;
+            self.state = snapshot.state;
+            Ok(())
+        }
+
+        fn step(
+            &mut self,
+            frame: BeforeFrame,
+            inputs: &[Self::Input],
+            _ctx: &mut crate::rollback::StepContext<'_, Self::Effect>,
+        ) -> Result<(), Self::Error> {
+            self.frame = BeforeFrame(frame.get() + 1);
+            self.state += inputs.first().copied().unwrap_or(0);
+            Ok(())
+        }
+
+        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+            Ok([0u8; 32])
+        }
+    }
+
+    #[test]
+    fn failed_capture_preserves_prior_slot_and_generation() {
+        let mut host = TestBackend {
+            frame: BeforeFrame(0),
+            state: 42,
+            fail_capture: false,
+        };
+        let mut ring = SnapshotRing::new(1);
+        ring.capture_from_backend(&mut host, BeforeFrame(0))
+            .unwrap();
+        let generation = ring.generation(BeforeFrame(0)).unwrap();
+        assert_ne!(generation, 0);
+        let snapshot = ring.get(BeforeFrame(0)).unwrap().clone();
+        host.fail_capture = true;
+        assert!(
+            ring.capture_from_backend(&mut host, BeforeFrame(1))
+                .is_err()
+        );
+        assert_eq!(ring.generation(BeforeFrame(0)), Some(generation));
+        assert_eq!(ring.get(BeforeFrame(0)), Some(&snapshot));
+        assert_eq!(ring.generation(BeforeFrame(1)), None);
+    }
+
+    #[test]
+    fn replay_replacement_and_recapture_renew_snapshot_generations() {
+        let mut host = TestBackend {
+            frame: BeforeFrame(0),
+            state: 7,
+            fail_capture: false,
+        };
+        let mut ring = SnapshotRing::new(2);
+        let frame = BeforeFrame(0);
+        ring.capture_from_backend(&mut host, frame).unwrap();
+        let first = ring.generation(frame).unwrap();
+        ring.install_committed(&mut host, frame, Some(TestSnap { frame, state: 123 }));
+        let replay = ring.generation(frame).unwrap();
+        assert!(replay > first);
+        assert_eq!(ring.get(frame).unwrap().state, 123);
+        ring.capture_from_backend(&mut host, frame).unwrap();
+        let next = ring.generation(frame).unwrap();
+        assert!(next > replay);
+        ring.clear(&mut host);
+        assert_eq!(ring.generation(frame), None);
+        ring.capture_from_backend(&mut host, frame).unwrap();
+        assert!(ring.generation(frame).unwrap() > next);
     }
 }

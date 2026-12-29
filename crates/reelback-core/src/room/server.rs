@@ -37,8 +37,7 @@ use super::wire::{
     encode_scope_lifecycle_batch, encode_server_input_ack,
 };
 use super::{
-    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy,
-    MAX_SCOPE_RECORDS_PER_MSG, PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE,
+    EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy, MAX_SCOPE_RECORDS_PER_MSG, PeerStage,
     SCOPE_BATCH_HEADER_BYTES, SERVER_INPUT_ACK_BYTES, ServerRoomConfig, ServerRoomEvent,
     WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT_BUNDLE,
     WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK,
@@ -98,9 +97,6 @@ impl ConfirmationCutPlan {
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
 const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
 type GlobalDespawns = super::BoundedTombstoneMap<EntityKey, (), MAX_GLOBAL_DESPAWN_TOMBSTONES>;
-/// Disconnect fault code raised if `WIRE_TAG_SERVER_IN_GAME_ACK` hits a fatal non-`WouldBlock`
-/// transport error so server and client can never split-brain across `Entering` / `InGame`.
-const IN_GAME_ACK_FAULT_CODE: u16 = 0x4947;
 
 const EGRESS_WINDOW: usize = 16;
 /// Outbound accounting categories, independent of physical transport streams.
@@ -1037,6 +1033,12 @@ impl ServerRoom {
                 .all(|c| self.schemas.get(*c).is_some())
             && self.layouts.register(l)
     }
+    /// Exports this room's canonical [`reelback_wire::ProtocolManifest`] (schemas + spawn layouts
+    /// under [`crate::ROOM_PROTOCOL_VERSION`]) for structured mismatch diagnostics.
+    #[must_use]
+    pub fn protocol_manifest(&self) -> reelback_wire::ProtocolManifest {
+        self.layouts.protocol_manifest(&self.schemas)
+    }
     /// Attach a registered initial component contract.
     pub fn set_spawn_layout(&mut self, e: EntityKey, id: SpawnLayoutId) -> bool {
         if self.layouts.get(id).is_none() {
@@ -1122,8 +1124,12 @@ impl ServerRoom {
                     == u32::MAX
             {
                 state.state = PeerPhase::Disconnecting;
-                self.mux
-                    .disconnect(session, DisconnectReason::TransportFault(0x4345));
+                self.mux.disconnect(
+                    session,
+                    DisconnectReason::TransportFault(
+                        crate::TransportFaultKind::ControlEgressOverflow,
+                    ),
+                );
                 continue;
             }
             // A component can migrate between scope domains within a lifetime.
@@ -1648,7 +1654,9 @@ impl ServerRoom {
                 peer_state.state = PeerPhase::Disconnecting;
                 mux.disconnect(
                     session,
-                    DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
+                    DisconnectReason::TransportFault(
+                        crate::TransportFaultKind::ControlEgressOverflow,
+                    ),
                 );
             }
         }
@@ -1698,7 +1706,9 @@ impl ServerRoom {
                     if limits.max_unreliable_payload < SERVER_INPUT_ACK_BYTES {
                         self.mux.disconnect(
                             session,
-                            DisconnectReason::TransportFault(super::CONTROL_MTU_FAULT),
+                            DisconnectReason::TransportFault(
+                                crate::TransportFaultKind::PayloadTooLarge,
+                            ),
                         );
                         continue;
                     }
@@ -1707,14 +1717,20 @@ impl ServerRoom {
                     let resolved_peer = match peer_id {
                         Some(auth_peer) => {
                             if auth_peer == PeerId::SERVER {
-                                self.mux
-                                    .disconnect(session, DisconnectReason::AuthRejected(403));
+                                self.mux.disconnect(
+                                    session,
+                                    DisconnectReason::AuthRejected(
+                                        crate::AuthRejectReason::Custom(403),
+                                    ),
+                                );
                                 continue;
                             }
                             if self.ids.contains(auth_peer) {
                                 self.mux.disconnect(
                                     session,
-                                    DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE),
+                                    DisconnectReason::AuthRejected(
+                                        crate::AuthRejectReason::DuplicatePeer,
+                                    ),
                                 );
                                 continue;
                             }
@@ -1739,8 +1755,12 @@ impl ServerRoom {
                             limits,
                         });
                     } else {
-                        self.mux
-                            .disconnect(session, DisconnectReason::TransportFault(8));
+                        self.mux.disconnect(
+                            session,
+                            DisconnectReason::TransportFault(
+                                crate::TransportFaultKind::ProtocolViolation,
+                            ),
+                        );
                     }
                 }
                 TransportEvent::PayloadLimitsChanged { session, limits } => {
@@ -1752,7 +1772,9 @@ impl ServerRoom {
                             p.state = PeerPhase::Disconnecting;
                             self.mux.disconnect(
                                 session,
-                                DisconnectReason::TransportFault(super::CONTROL_MTU_FAULT),
+                                DisconnectReason::TransportFault(
+                                    crate::TransportFaultKind::PayloadTooLarge,
+                                ),
                             );
                             continue;
                         }
@@ -2043,8 +2065,12 @@ impl ServerRoom {
                 Ok(sent) => batches_sent += usize::from(sent),
                 Err(ReplicationError::Send(_)) => {
                     state.state = PeerPhase::Disconnecting;
-                    self.mux
-                        .disconnect(session, DisconnectReason::TransportFault(0x4345));
+                    self.mux.disconnect(
+                        session,
+                        DisconnectReason::TransportFault(
+                            crate::TransportFaultKind::ControlEgressOverflow,
+                        ),
+                    );
                 }
                 Err(error) => {
                     self.discard();
@@ -2091,7 +2117,7 @@ impl ServerRoom {
                     }
                     self.mux.disconnect(
                         session,
-                        DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE),
+                        DisconnectReason::AuthRejected(crate::AuthRejectReason::SchemaMismatch),
                     );
                     return;
                 }

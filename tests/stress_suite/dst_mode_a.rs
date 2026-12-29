@@ -8,8 +8,7 @@
 use std::collections::BTreeMap;
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
-    World3d,
+    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
 };
 use reelback::ArenaRollbackPreset;
 use reelback::core::{
@@ -20,7 +19,9 @@ use reelback::core::{
     TransportDriver, TransportEvent, pack_adaptive_input_bundle_into,
 };
 use reelback::wire::{BitReader, BitWriter};
-use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+use reelback_baryx::{
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
+};
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 
 const TAG_INPUT: u8 = 1;
@@ -35,30 +36,30 @@ pub struct DstInput {
 
 pub struct DstPhysicsDriver;
 
-impl BaryxSimDriver3d for DstPhysicsDriver {
+impl BaryxSimDriver<Dim3d> for DstPhysicsDriver {
     type Input = DstInput;
+    type Effect = ();
 
     fn step_world(
         &self,
-        world: &mut World3d,
-        entities: &BTreeMap<EntityKey, BodyId>,
-        _extra: &mut (),
+        step: &mut BaryxStep<'_, Dim3d>,
         _frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
+        _ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError> {
         for (p_idx, inp) in inputs.iter().enumerate() {
             if let Some(net_id) = NetworkEntityId::new((p_idx + 1) as u64) {
                 let key = EntityKey::new(net_id, 0);
-                if let Some(&id) = entities.get(&key) {
-                    let _ = world.apply_force(
+                if let Some(id) = step.body_id(key) {
+                    let _ = step.world_mut().apply_force(
                         id,
                         Vec3::new(f32::from(inp.fx) * 0.6, 0.0, f32::from(inp.fz) * 0.6),
                     );
                 }
             }
         }
-        world.step(dt)
+        step.world_mut().step(dt)
     }
 }
 

@@ -88,7 +88,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     assert!(matches!(
         bad_evs.as_slice(),
         [reelback_core::ClientTransportEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(403),
+            reason: DisconnectReason::AuthRejected(crate::AuthRejectReason::Custom(403)),
         }]
     ));
 
@@ -352,8 +352,8 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     assert!(bad_evs.iter().any(|e| matches!(
         e,
         ClientRoomEvent::Disconnected {
-            reason: DisconnectReason::AuthRejected(code)
-        } if *code == SCHEMA_MISMATCH_DISCONNECT_CODE
+            reason: DisconnectReason::AuthRejected(crate::AuthRejectReason::SchemaMismatch)
+        }
     )));
 
     // Tick 2: Spawn sent on Lane 2 -> client receives EntitySpawned & sends ScopeAck.
@@ -2347,7 +2347,10 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
     // Reserved PeerId::SERVER rejected with AuthRejected(403).
     assert_eq!(
         shared_disc.borrow().as_slice(),
-        &[(s_bad, DisconnectReason::AuthRejected(403))]
+        &[(
+            s_bad,
+            DisconnectReason::AuthRejected(crate::AuthRejectReason::Custom(403))
+        )]
     );
     // Peer 7 promoted to InGame AND both ACK + PONG were flushed directly by `ServerRoom::poll()`!
     assert_eq!(server.in_game_peer_count(), 1);
@@ -2416,7 +2419,10 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
     );
     assert_eq!(
         fatal_disc.borrow().as_slice(),
-        &[(s1, DisconnectReason::TransportFault(0x4947))]
+        &[(
+            s1,
+            DisconnectReason::TransportFault(crate::TransportFaultKind::ControlEgressOverflow)
+        )]
     );
 }
 
@@ -2689,7 +2695,10 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
     );
     assert_eq!(
         client.driver().disconnected.as_slice(),
-        &[(sid, DisconnectReason::TransportFault(0x5341))]
+        &[(
+            sid,
+            DisconnectReason::TransportFault(crate::TransportFaultKind::ControlEgressOverflow)
+        )]
     );
 }
 

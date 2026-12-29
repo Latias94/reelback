@@ -102,6 +102,26 @@ impl SpawnLayoutRegistry {
         }
         *h.finalize().as_bytes()
     }
+
+    /// Exports a canonical [`reelback_wire::ProtocolManifest`] combining the registered component
+    /// schemas and spawn layouts under [`crate::ROOM_PROTOCOL_VERSION`] for peer compatibility
+    /// diagnostics (`ProtocolManifest::diff`).
+    #[must_use]
+    pub fn protocol_manifest(
+        &self,
+        schemas: &reelback_wire::SchemaTable,
+    ) -> reelback_wire::ProtocolManifest {
+        let mut manifest =
+            reelback_wire::ProtocolManifest::from_schemas(crate::ROOM_PROTOCOL_VERSION, schemas);
+        for (id, layout) in &self.0 {
+            let _ = manifest.add_layout(reelback_wire::ManifestLayout {
+                id: id.0,
+                name: alloc::format!("layout_{}", id.0),
+                required_components: layout.required_components.clone(),
+            });
+        }
+        manifest
+    }
 }
 /// Reliable structural edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

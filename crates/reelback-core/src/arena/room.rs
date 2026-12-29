@@ -253,6 +253,13 @@ where
     pub fn drain_settled_frames(&mut self) -> impl Iterator<Item = crate::SettledFrame<I>> + '_ {
         self.session.drain_settled_frames()
     }
+    /// Zero-allocation streaming drain of committed arena frames oldest first.
+    pub fn drain_settled_frames_with(
+        &mut self,
+        f: impl FnMut(CompletedTick, &[I], Option<[u8; 32]>),
+    ) {
+        self.session.drain_settled_frames_with(f);
+    }
 
     /// Set the maximum number of unread committed frames. Zero disables capture.
     pub fn set_settled_frame_capacity(&mut self, capacity: usize) {
@@ -761,8 +768,13 @@ where
             self.closing_sessions.push(id);
         }
     }
-    fn protocol_fault(&mut self, id: SessionId, code: u16, out: &mut Vec<ArenaRoomEvent>) {
-        let reason = DisconnectReason::TransportFault(code);
+    fn protocol_fault(
+        &mut self,
+        id: SessionId,
+        fault: crate::TransportFaultKind,
+        out: &mut Vec<ArenaRoomEvent>,
+    ) {
+        let reason = DisconnectReason::TransportFault(fault);
         self.record_closing(id);
         self.driver.disconnect(id, reason);
         self.disconnected(id, reason, true, out);
@@ -862,7 +874,11 @@ where
                         if packets.len() < limit {
                             packets.push(Ingress::Packet(m.payload, m.received_at.min(now)));
                         } else {
-                            self.protocol_fault(m.session, 413, out);
+                            self.protocol_fault(
+                                m.session,
+                                crate::TransportFaultKind::IngressOverflow,
+                                out,
+                            );
                         }
                     } else {
                         self.receive(m.session, &m.payload, m.received_at.min(now), out)
@@ -967,7 +983,11 @@ where
         if !faults.is_empty() {
             let mut events = core::mem::take(&mut self.deferred);
             for id in faults {
-                self.protocol_fault(id, 409, &mut events);
+                self.protocol_fault(
+                    id,
+                    crate::TransportFaultKind::ProtocolViolation,
+                    &mut events,
+                );
             }
             self.deferred = events;
         }
@@ -997,7 +1017,7 @@ where
                 peer.ingress
                     .push(Ingress::Packet(packet.clone(), received_at));
             } else {
-                self.protocol_fault(id, 413, out);
+                self.protocol_fault(id, crate::TransportFaultKind::IngressOverflow, out);
             }
             return;
         }
@@ -1042,7 +1062,7 @@ where
                         if prior == &input {
                             continue;
                         }
-                        409
+                        crate::TransportFaultKind::ProtocolViolation
                     } else {
                         // Only stream inputs may need a second delivery attempt.
                         let retry = (reliable && frame >= self.session.current_frame())
@@ -1064,17 +1084,19 @@ where
                                     peer.ingress.push(Ingress::Future(frame, input));
                                     continue;
                                 }
-                                413
+                                crate::TransportFaultKind::IngressOverflow
                             }
-                            Err(RemoteInputError::ConflictingDuplicate) => 409,
+                            Err(RemoteInputError::ConflictingDuplicate) => {
+                                crate::TransportFaultKind::ProtocolViolation
+                            }
                             _ => continue,
                         }
                     };
                     error = Some(fault);
                     break;
                 }
-                if let Some(code) = error {
-                    self.protocol_fault(id, code, out);
+                if let Some(fault) = error {
+                    self.protocol_fault(id, fault, out);
                     return;
                 }
                 Self::send_ack(
