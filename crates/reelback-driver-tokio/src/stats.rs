@@ -34,7 +34,7 @@ pub struct SharedSessionStats {
     rx_bytes: AtomicU64,
     application_drops: AtomicU64,
     total_queued_bytes: AtomicUsize,
-    lanes: [AtomicLaneCounters; 3],
+    lanes: [AtomicLaneCounters; Lane::COUNT],
     clock: Arc<AtomicU64>,
     max_outbound_bytes: usize,
 }
@@ -52,11 +52,7 @@ impl SharedSessionStats {
             total_queued_bytes: AtomicUsize::new(0),
             clock,
             max_outbound_bytes,
-            lanes: [
-                AtomicLaneCounters::default(),
-                AtomicLaneCounters::default(),
-                AtomicLaneCounters::default(),
-            ],
+            lanes: Default::default(),
         }
     }
 
@@ -107,7 +103,7 @@ impl SharedSessionStats {
 
     /// Discard stale fast data on dequeue.
     pub fn drop_expired(&self, message: &OutboundMessage) -> bool {
-        if message.lane == Lane::UnreliableFast
+        if message.lane.is_unreliable()
             && message.is_expired(Timestamp::from_micros(self.clock.load(Ordering::Acquire)))
         {
             self.application_drops.fetch_add(1, Ordering::Relaxed);
@@ -118,13 +114,13 @@ impl SharedSessionStats {
 
     /// Snapshot relaxed counters at the caller-supplied instant.
     pub fn snapshot_telemetry(&self, sampled_at: Timestamp) -> TransportTelemetry {
-        let mut lanes = [LaneTelemetry::default(); 3];
-        for i in 0..3 {
+        let mut lanes = [LaneTelemetry::default(); Lane::COUNT];
+        for i in 0..Lane::COUNT {
             if let (Some(dst), Some(src)) = (lanes.get_mut(i), self.lanes.get(i)) {
                 dst.queued_messages = src.queued_messages.load(Ordering::Relaxed);
                 dst.queued_bytes = src.queued_bytes.load(Ordering::Relaxed);
                 dst.unacked_bytes = None;
-                // Native transports own reliability on lanes 1 and 2.
+                // Native transports own reliability on reliable lanes.
                 dst.software_retransmits = 0;
             }
         }

@@ -193,11 +193,7 @@ impl WebSocketConfig {
         TransportCapabilities {
             unreliable: UnreliableCapability::ReliableFallback,
             bulk: BulkCapability::ReliableOrdered,
-            reliability_owner: [
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::Native),
             encrypted,
             native_telemetry: true,
         }
@@ -255,14 +251,14 @@ impl AsyncSessionHandle for SessionHandle {
 
     fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
         Some(match message.lane {
-            Lane::UnreliableFast => &self.lane0_tx,
-            Lane::ReliableBulk => &self.lane1_tx,
-            Lane::ReliableOrdered => &self.lane2_tx,
+            Lane::UnreliableFast | Lane::UnreliableLatest => &self.lane0_tx,
+            Lane::ReliableBulk | Lane::ReliableUnordered => &self.lane1_tx,
+            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => &self.lane2_tx,
         })
     }
 
     fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
-        if message.lane == Lane::UnreliableFast && message.is_replaceable_snapshot {
+        if message.is_replaceable() {
             self.snapshot_slot
                 .replace_latest(&self.stats, self.backpressure_bytes, message)
         } else {
@@ -1003,8 +999,8 @@ async fn run_active_ws_session<S>(
                     // After all senders drop, keep the sink alive for the coordinator's Close.
                     Some(queued) = next_data(&mut lanes, &snapshots, &mut cursor) => {
                         let Some(msg) = queued.dequeue() else { continue };
-                        let max = if msg.lane == Lane::UnreliableFast { max_unreliable_payload } else { max_reliable_message };
-                        let Ok(bytes) = encode_data_frame(msg.lane, msg.is_replaceable_snapshot, &msg.payload, max) else {
+                        let max = if msg.lane.is_unreliable() { max_unreliable_payload } else { max_reliable_message };
+                        let Ok(bytes) = encode_data_frame(msg.lane, &msg.payload, max) else {
                             return (DisconnectReason::TransportFault(11), false);
                         };
                         (Message::Binary(bytes.into()), msg.payload.len())
@@ -1043,7 +1039,7 @@ async fn run_active_ws_session<S>(
                                         session: session_id,
                                         lane: frame.lane,
                                         received_at: Timestamp::ZERO,
-                                        payload: frame.payload.to_vec(),
+                                        payload: raw.slice_ref(frame.payload).into(),
                                     };
                                     if ev_tx
                                         .send(InternalEvent::Inbound(inbound_msg))

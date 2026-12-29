@@ -1,9 +1,10 @@
 //! Active QUIC session lifecycle and lane tasks.
 use super::*;
 use crate::{
-    DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA,
-    FRAME_TAG_HANDSHAKE_REJECT, HandshakeResponse, decode_datagram, decode_handshake_response,
-    encode_datagram_data, encode_handshake_reject, encode_keepalive_datagram, encode_stream_frame,
+    DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_HANDSHAKE_REJECT,
+    HandshakeResponse, decode_datagram, decode_handshake_response, encode_handshake_reject,
+    encode_keepalive_datagram, encode_lane_datagram, encode_stream_frame, stream_data_lane,
+    stream_data_tag,
 };
 use tokio::sync::oneshot;
 use wtransport::error::{ConnectionError, StreamReadError, StreamReadExactError};
@@ -118,7 +119,7 @@ pub(super) async fn run_active_session(
 
     let accept_auth_reject = !reject_extra_peer_streams;
 
-    // 1. Lane 0 Datagram sender task.
+    // 1. Unreliable datagram sender task.
     {
         let c = Arc::clone(&conn);
         let st = Arc::clone(&stats);
@@ -131,7 +132,9 @@ pub(super) async fn run_active_session(
                         continue;
                     };
                     let len = msg.payload.len();
-                    let wire = encode_datagram_data(&msg.payload);
+                    let Some(wire) = encode_lane_datagram(msg.lane, &msg.payload) else {
+                        return DisconnectReason::TransportFault(11);
+                    };
                     let send_res = c.send_datagram(wire);
                     if send_res.is_ok() {
                         st.record_sent(len);
@@ -148,7 +151,7 @@ pub(super) async fn run_active_session(
         );
     }
 
-    // 2. Lane 0 Datagram receiver + dynamic MTU / RTT telemetry observer.
+    // 2. Unreliable datagram receiver + dynamic MTU / RTT telemetry observer.
     {
         let c = Arc::clone(&conn);
         let ev_tx = event_tx.clone();
@@ -166,7 +169,7 @@ pub(super) async fn run_active_session(
                         return DisconnectReason::LocalClose(0);
                     }
                     match decode_datagram(dgram.payload().as_ref()) {
-                        Ok(DecodedDatagram::Data(bytes)) => {
+                        Ok(DecodedDatagram::Data(lane, bytes)) => {
                             if bytes.len() > config.max_inbound_bytes {
                                 st.record_drop();
                                 continue;
@@ -174,8 +177,8 @@ pub(super) async fn run_active_session(
                             if ev_tx
                                 .send(InternalEvent::Inbound(InboundMessage {
                                     session: session_id,
-                                    lane: Lane::UnreliableFast,
-                                    payload: bytes.to_vec(),
+                                    lane,
+                                    payload: dgram.payload().slice_ref(bytes).into(),
                                     received_at: Timestamp::ZERO,
                                 }))
                                 .await
@@ -439,7 +442,10 @@ pub(super) async fn write_data_frames(
         let Some(msg) = queued.dequeue() else {
             continue;
         };
-        let Ok(frame) = encode_stream_frame(FRAME_TAG_DATA, &msg.payload, max_payload) else {
+        let Some(tag) = stream_data_tag(msg.lane) else {
+            return DisconnectReason::TransportFault(11);
+        };
+        let Ok(frame) = encode_stream_frame(tag, &msg.payload, max_payload) else {
             return DisconnectReason::TransportFault(10);
         };
         // Reset the progress timer only after the stream accepts bytes. A partial
@@ -510,7 +516,7 @@ async fn read_reliable(
             Err(_) => return DisconnectReason::TransportFault(11),
         }
         let total_body = u32::from_be_bytes(len_buf) as usize;
-        let payload = match read_frame_body(
+        let (lane, payload) = match read_frame_body(
             &mut stream,
             total_body,
             lane,
@@ -525,7 +531,7 @@ async fn read_reliable(
         let msg = InboundMessage {
             session,
             lane,
-            payload,
+            payload: payload.into(),
             received_at: Timestamp::ZERO,
         };
         if tx.send(InternalEvent::Inbound(msg)).await.is_err() {
@@ -540,7 +546,7 @@ async fn read_frame_body(
     lane: Lane,
     max_payload: usize,
     accept_auth_reject: bool,
-) -> Result<Vec<u8>, DisconnectReason> {
+) -> Result<(Lane, Vec<u8>), DisconnectReason> {
     use tokio::io::AsyncReadExt;
     let fault = DisconnectReason::TransportFault(11);
     let payload_len = total_body.checked_sub(1).ok_or(fault)?;
@@ -551,10 +557,11 @@ async fn read_frame_body(
         return Err(fault);
     }
     let tag = stream.read_u8().await.map_err(|_| fault)?;
-    match tag {
-        FRAME_TAG_DATA if payload_len <= max_payload => {}
-        FRAME_TAG_HANDSHAKE_REJECT if can_reject => {}
-        _ => return Err(fault),
+    let semantic = stream_data_lane(lane, tag);
+    if !(tag == FRAME_TAG_HANDSHAKE_REJECT && can_reject)
+        && (semantic.is_none() || payload_len > max_payload)
+    {
+        return Err(fault);
     }
     let mut payload = vec![0u8; payload_len];
     stream.read_exact(&mut payload).await.map_err(|_| fault)?;
@@ -566,7 +573,7 @@ async fn read_frame_body(
             _ => fault,
         });
     }
-    Ok(payload)
+    Ok((semantic.ok_or(fault)?, payload))
 }
 
 #[cfg(test)]
@@ -576,6 +583,45 @@ mod tests {
         AuthRejected, LocalClose, RemoteClose, TimedOut, TransportFault,
     };
     use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn six_lanes_share_existing_stream_roles_and_datagrams()
+    -> Result<(), crate::ProtocolError> {
+        let malformed = crate::ProtocolError::MalformedFrame;
+        for lane in Lane::ALL {
+            for bytes in [b"".as_slice(), b"payload"] {
+                if lane.is_unreliable() {
+                    let wire = encode_lane_datagram(lane, bytes).ok_or(malformed)?;
+                    assert_eq!(decode_datagram(&wire)?, DecodedDatagram::Data(lane, bytes));
+                    assert_eq!(stream_data_tag(lane), None);
+                } else {
+                    let role = if lane.is_ordered() {
+                        Lane::ReliableOrdered
+                    } else {
+                        Lane::ReliableBulk
+                    };
+                    let tag = stream_data_tag(lane).ok_or(malformed)?;
+                    let frame = encode_stream_frame(tag, bytes, 64)?;
+                    let body = frame.get(4..).ok_or(malformed)?;
+                    assert_eq!(
+                        read_frame_body(body, body.len(), role, 64, false).await,
+                        Ok((lane, bytes.to_vec()))
+                    );
+                    assert!(encode_lane_datagram(lane, bytes).is_none());
+                }
+            }
+        }
+        for (role, tag) in [
+            (Lane::ReliableBulk, crate::FRAME_TAG_GAMEPLAY),
+            (Lane::ReliableOrdered, crate::FRAME_TAG_UNORDERED),
+        ] {
+            assert_eq!(
+                read_frame_body([tag].as_slice(), 1, role, 64, true).await,
+                Err(TransportFault(11))
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rejection_is_a_bounded_server_to_client_ordered_control_frame()

@@ -308,7 +308,6 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         core.pop_worker_command(),
         Some(WorkerCommand::Send {
             lane: Lane::UnreliableFast,
-            is_replaceable_snapshot: false,
             ..
         })
     ));
@@ -502,9 +501,9 @@ fn node_worker_matches_native_and_web_vectors() {
         ws::encode_handshake_request(65536, 1200, payload).unwrap(),
         ws::encode_handshake_ok(131072, 1024),
         ws::encode_handshake_reject(0x5343, &"a".repeat(256)),
-        ws::encode_data_frame(Lane::UnreliableFast, true, payload, 1200).unwrap(),
-        ws::encode_data_frame(Lane::ReliableBulk, false, payload, 65536).unwrap(),
-        ws::encode_data_frame(Lane::ReliableOrdered, false, payload, 65536).unwrap(),
+        ws::encode_data_frame(Lane::UnreliableLatest, payload, 1200).unwrap(),
+        ws::encode_data_frame(Lane::ReliableBulk, payload, 65536).unwrap(),
+        ws::encode_data_frame(Lane::ReliableOrdered, payload, 65536).unwrap(),
     ] {
         add_frame(bytes);
     }
@@ -798,7 +797,10 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
         assert_eq!(caps.unreliable, UnreliableCapability::ReliableFallback);
         assert_eq!(caps.bulk, BulkCapability::ReliableOrdered);
         assert_eq!(core.negotiated_bulk_streams(), 1);
-        assert_eq!(caps.reliability_owner, [ReliabilityOwner::Native; 3]);
+        assert_eq!(
+            caps.reliability_owner,
+            [ReliabilityOwner::Native; Lane::COUNT]
+        );
         assert!(caps.obeys_zero_double_arq() && !caps.native_telemetry);
         assert_eq!(caps.encrypted, encrypted);
         assert_eq!(limits.max_reliable_message, 65536);

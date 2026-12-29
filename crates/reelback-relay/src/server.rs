@@ -837,7 +837,7 @@ impl RoomRelayServer {
                             continue;
                         }
                     };
-                    // Enforce semantic lane purity (structural control on Lane 2, states/pulls on Lane 0).
+                    // Enforce semantic lane purity (structural control on Lane 4, states/pulls on Lane 0).
                     if msg.lane != wire_msg.required_lane() {
                         self.record_reject(peer, RelayError::UnauthorizedPeer);
                         continue;
@@ -931,7 +931,7 @@ impl RoomRelayServer {
         driver: &mut D,
         peer: PeerId,
         msg: RelayWireMessage,
-        frame: Vec<u8>,
+        frame: reelback_core::Payload,
         now: Timestamp,
         sim_tick: BeforeFrame,
     ) {
@@ -1068,7 +1068,7 @@ impl RoomRelayServer {
                     self.record_reject(peer, error);
                     return;
                 }
-                // Transfer the validated original allocation to the last live recipient.
+                // Share the validated frame across recipients.
                 if self.fanout(
                     driver,
                     Some(peer),

@@ -18,7 +18,7 @@
 //! - [`rollback`]: Transactional [`DeterministicSession`] with off-ring rescue capture, `InputAck`,
 //!   `SettledPrefixLog`, and capability-tiered physics traits (`RollbackBackend`,
 //!   `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics`).
-//! - [`transport`] & [`memory_transport`]: Semantic 3-lane [`TransportDriver`], [`TransportMux`],
+//! - [`transport`] & [`memory_transport`]: Semantic six-lane [`TransportDriver`], [`TransportMux`],
 //!   and `#![no_std]` Listen-Server [`InMemoryServerDriver`] / [`InMemoryClientDriver`].
 //! - [`timeline`] & [`diagnostics`]: RFC 6298 [`RttEstimator`], [`ClockDilationController`],
 //!   [`InputDelayController`], and zero-cost [`TelemetrySink`] / [`NetDbgBitProfiler`].
@@ -201,12 +201,14 @@ pub use timeline::{
     InputDelayController, RttEstimator, Timestamp, VerificationFrontier,
 };
 pub use transport::{
-    AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, DriverKey, EarlyFrameBuffer,
-    FastAckMessage, InboundMessage, IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES,
-    OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollBudgetDecision,
-    PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage, ReliabilityOwner,
-    RttSmoother, SendError, SequentialAuthHook, SessionIdAllocator, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
+    AuthHook, BoundedEventQueue, BulkCapability, ClientAsDriver, ClientTransport,
+    ClientTransportEvent, DisconnectReason, DriverKey, EarlyFrameBuffer, FastAckMessage,
+    InboundMessage, IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage,
+    OutboundSendDisposition, Payload, PayloadLimits, PendingAuthId, PendingAuthRequest, PollBudget,
+    PollBudgetDecision, PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage,
+    ReliabilityOwner, RttSmoother, SendError, SequentialAuthHook, ServerTransport,
+    SessionIdAllocator, SingleSessionClient, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
     drain_session_fenced_events, validate_outbound_send,
 };
 

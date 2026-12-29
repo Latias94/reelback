@@ -73,8 +73,8 @@ pub enum PeerStage {
     /// Zero `ScopeLifecycle`, `StateBatch`, input, or app packets are sent while in `Loading`.
     Loading,
     /// Client transmitted `WIRE_TAG_CLIENT_IN_GAME` on `Lane::ReliableOrdered` and is awaiting
-    /// server `WIRE_TAG_SERVER_IN_GAME_ACK` so Lane 0/1 gameplay traffic can never race ahead of
-    /// Lane 2 readiness promotion (`TD-09`).
+    /// server `WIRE_TAG_SERVER_IN_GAME_ACK` so cross-lane gameplay traffic can never race ahead of
+    /// Lane 4 readiness promotion (`TD-09`).
     Entering,
     /// Client schema fingerprint verified by server and acknowledged; eligible for full replication
     /// and bidirectional gameplay traffic.
@@ -283,7 +283,7 @@ pub enum ServerRoomEvent {
         /// Semantic delivery lane on which the message arrived.
         lane: Lane,
         /// Opaque host payload bytes (with internal wire tag stripped).
-        payload: Vec<u8>,
+        payload: crate::Payload,
     },
 }
 
@@ -481,9 +481,9 @@ pub enum ClientEvent<W, B> {
 }
 
 /// Buffered event retaining the exact delivered snapshot.
-pub type ClientRoomEvent = ClientEvent<Vec<u32>, Vec<u8>>;
+pub type ClientRoomEvent = ClientEvent<Vec<u32>, crate::Payload>;
 /// Borrowed event delivered synchronously during a poll.
-pub type ClientEventRef<'a> = ClientEvent<&'a [u32], &'a [u8]>;
+pub type ClientEventRef<'a> = ClientEvent<&'a [u32], &'a crate::Payload>;
 
 impl ClientEventRef<'_> {
     fn into_owned(self) -> ClientRoomEvent {
@@ -534,7 +534,7 @@ impl ClientEventRef<'_> {
             },
             Self::AppMessageReceived { lane, payload } => Owned::AppMessageReceived {
                 lane,
-                payload: payload.to_vec(),
+                payload: payload.clone(),
             },
         }
     }

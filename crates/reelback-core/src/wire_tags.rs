@@ -20,7 +20,7 @@ pub const WIRE_TAG_CLIENT_INPUT_BUNDLE: u8 = 0x4A; // 'J'
 /// Wire tag on `Lane::UnreliableFast` carrying server Mode B `InputAck` (`contiguous_through`,
 /// 64-bit selective bitmap, arrival-lead `clock_error_milli`, simulation tick and feedback sequence (u64 each)).
 pub const WIRE_TAG_SERVER_INPUT_ACK: u8 = 0x4E; // 'N'
-/// Lane 0 Mode B input ACK followed by one complete state batch.
+/// Replaceable state batch with piggybacked Mode B input feedback.
 pub const WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK: u8 = 0x55;
 /// Wire tag on `Lane::UnreliableFast` carrying client clock ping timestamp (`u64` microseconds).
 pub const WIRE_TAG_CLOCK_PING: u8 = 0x50; // 'P'

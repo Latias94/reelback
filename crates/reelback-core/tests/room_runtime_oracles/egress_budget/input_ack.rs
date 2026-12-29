@@ -17,7 +17,7 @@ fn tags(room: &Room) -> Vec<u8> {
     room.capture()
         .packets
         .iter()
-        .filter(|(_, m)| m.lane == Lane::UnreliableFast)
+        .filter(|(_, m)| m.lane.is_unreliable())
         .map(|(_, m)| m.payload[0])
         .collect()
 }
@@ -147,13 +147,13 @@ fn reliable_fallback_sheds_only_snapshots_and_acks_the_last_input() {
             let packets = &room.capture().packets;
             assert_eq!(packets.len(), 1 + usize::from(ack_due));
             let snapshot = &packets[0].1;
-            assert_eq!(snapshot.lane, Lane::UnreliableFast);
-            assert!(snapshot.is_replaceable_snapshot);
+            assert_eq!(snapshot.lane, Lane::UnreliableLatest);
+            assert!(snapshot.is_replaceable());
             assert!(matches!(snapshot.payload[0], WIRE_TAG_STATE_BATCH_COMPACT));
             if ack_due {
                 let ack = &packets[1].1;
                 assert_eq!(ack.lane, Lane::UnreliableFast);
-                assert!(!ack.is_replaceable_snapshot);
+                assert!(!ack.is_replaceable());
                 assert_eq!(ack.payload[0], WIRE_TAG_SERVER_INPUT_ACK);
             }
             assert_eq!(

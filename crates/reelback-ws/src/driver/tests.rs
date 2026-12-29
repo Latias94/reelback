@@ -119,7 +119,7 @@ impl OutboundHarness {
     }
 }
 
-fn check_queue(stats: &SharedSessionStats, expected: [(usize, usize); 3], drops: u64) {
+fn check_queue(stats: &SharedSessionStats, expected: [(usize, usize); Lane::COUNT], drops: u64) {
     let telemetry = stats.snapshot_telemetry(Timestamp::ZERO);
     assert_eq!(
         telemetry.lanes.map(|l| (l.queued_messages, l.queued_bytes)),
@@ -136,7 +136,7 @@ fn inbound(session: SessionId, size: usize) -> InternalEvent {
     InternalEvent::Inbound(InboundMessage {
         session,
         lane: Lane::ReliableOrdered,
-        payload: vec![0; size],
+        payload: vec![0; size].into(),
         received_at: Timestamp::ZERO,
     })
 }
@@ -815,13 +815,17 @@ async fn sixty_snapshots_leave_only_the_latest_credit_and_payload()
                 Timestamp::ZERO,
             )
             .map_err(|err| err.error)?;
-        check_queue(&h.stats, [(1, 1), (0, 0), (0, 0)], u64::from(seq));
+        check_queue(
+            &h.stats,
+            [(0, 0), (1, 1), (0, 0), (0, 0), (0, 0), (0, 0)],
+            u64::from(seq),
+        );
     }
     let next = next_data(&mut h.lanes, &h.snapshots, &mut 0)
         .await
         .and_then(QueuedMessage::dequeue);
-    assert!(next.is_some_and(|m| m.is_replaceable_snapshot && m.payload == [59]));
-    check_queue(&h.stats, [(0, 0); 3], 59);
+    assert!(next.is_some_and(|m| m.is_replaceable() && m.payload == [59]));
+    check_queue(&h.stats, [(0, 0); Lane::COUNT], 59);
     Ok(())
 }
 
@@ -843,13 +847,21 @@ fn replacement_reuses_the_last_sixteen_bytes_of_credit() -> Result<(), Box<dyn s
                 Timestamp::ZERO,
             )
             .map_err(|err| err.error)?;
-        check_queue(&h.stats, [(1, 16), (0, 0), (1, 16)], u64::from(seq - 1));
+        check_queue(
+            &h.stats,
+            [(0, 0), (1, 16), (0, 0), (0, 0), (1, 16), (0, 0)],
+            u64::from(seq - 1),
+        );
     }
     let latest = h.snapshots.try_take().and_then(QueuedMessage::dequeue);
     assert!(latest.is_some_and(|m| m.payload == [2; 16]));
-    check_queue(&h.stats, [(0, 0), (0, 0), (1, 16)], 1);
+    check_queue(
+        &h.stats,
+        [(0, 0), (0, 0), (0, 0), (0, 0), (1, 16), (0, 0)],
+        1,
+    );
     drop(h.lanes);
-    check_queue(&h.stats, [(0, 0); 3], 1);
+    check_queue(&h.stats, [(0, 0); Lane::COUNT], 1);
     Ok(())
 }
 
@@ -880,7 +892,11 @@ fn pressure_or_insufficient_credit_sheds_both_snapshots() -> Result<(), Box<dyn 
             )
             .map_err(|err| err.error)?;
         assert!(h.snapshots.try_take().is_none());
-        check_queue(&h.stats, [(0, 0), (1, 16), (0, 0)], 2);
+        check_queue(
+            &h.stats,
+            [(0, 0), (0, 0), (0, 0), (1, 16), (0, 0), (0, 0)],
+            2,
+        );
     }
     Ok(())
 }
@@ -899,7 +915,7 @@ fn teardown_returns_snapshot_credit_without_writer_progress()
             .map_err(|err| err.error)?;
         if disconnect {
             h.core.disconnect(h.id, DisconnectReason::LocalClose(0));
-            check_queue(&h.stats, [(0, 0); 3], 0);
+            check_queue(&h.stats, [(0, 0); Lane::COUNT], 0);
         }
         drop(h.core);
         assert!(h.snapshots.is_closed());
@@ -907,7 +923,7 @@ fn teardown_returns_snapshot_credit_without_writer_progress()
             matches!(h.snapshots.replace_latest(&h.stats, 128, OutboundMessage::fast_snapshot(vec![2], None)),
             Err(RejectedMessage { error: SendError::NotConnected, message }) if message.payload == [2])
         );
-        check_queue(&h.stats, [(0, 0); 3], 0);
+        check_queue(&h.stats, [(0, 0); Lane::COUNT], 0);
     }
     Ok(())
 }
@@ -938,7 +954,11 @@ async fn continuously_busy_sources_each_win_once_in_four_frames()
                 .map_err(|err| err.error)?;
         }
     }
-    check_queue(&h.stats, [(2, 2), (1, 1), (1, 1)], 0);
+    check_queue(
+        &h.stats,
+        [(1, 1), (1, 1), (0, 0), (1, 1), (1, 1), (0, 0)],
+        0,
+    );
     Ok(())
 }
 
@@ -969,13 +989,13 @@ async fn snapshot_waiter_wakes_for_data_and_close_after_fifos_close()
                     )
                     .is_ok()
             );
-            assert_eq!(observed.recv().await, Some(Some(vec![seq])));
+            assert_eq!(observed.recv().await, Some(Some(vec![seq].into())));
         }
         h.snapshots.close();
         reader.await
     })
     .await??;
-    check_queue(&h.stats, [(0, 0); 3], 0);
+    check_queue(&h.stats, [(0, 0); Lane::COUNT], 0);
     Ok(())
 }
 
@@ -1005,7 +1025,11 @@ async fn full_input_fifo_does_not_block_snapshot_replacement_or_lose_inputs()
         matches!(h.core.try_send(h.id, OutboundMessage::fast_input(vec![10], None), Timestamp::ZERO),
         Err(RejectedMessage { error: SendError::WouldBlock, message }) if message.payload == [10])
     );
-    check_queue(&h.stats, [(9, 9), (0, 0), (0, 0)], 1);
+    check_queue(
+        &h.stats,
+        [(8, 8), (1, 1), (0, 0), (0, 0), (0, 0), (0, 0)],
+        1,
+    );
     // Closing only the slot must leave every queued input readable in order.
     h.snapshots.close();
     let mut cursor = 2;
@@ -1013,9 +1037,9 @@ async fn full_input_fifo_does_not_block_snapshot_replacement_or_lose_inputs()
         let msg = next_data(&mut h.lanes, &h.snapshots, &mut cursor)
             .await
             .and_then(QueuedMessage::dequeue);
-        assert!(msg.is_some_and(|m| !m.is_replaceable_snapshot && m.payload == [seq]));
+        assert!(msg.is_some_and(|m| !m.is_replaceable() && m.payload == [seq]));
     }
-    check_queue(&h.stats, [(0, 0); 3], 1);
+    check_queue(&h.stats, [(0, 0); Lane::COUNT], 1);
     Ok(())
 }
 
@@ -1042,14 +1066,18 @@ fn expired_and_oversized_snapshots_preserve_the_pending_credit()
         matches!(h.core.try_send(h.id, OutboundMessage::fast_snapshot(vec![3; 33], None), Timestamp::ZERO),
         Err(RejectedMessage { error: SendError::TooLarge {actual: 33, maximum: 32}, message }) if message.payload == [3; 33])
     );
-    check_queue(&h.stats, [(1, 16), (0, 0), (0, 0)], 1);
+    check_queue(
+        &h.stats,
+        [(0, 0), (1, 16), (0, 0), (0, 0), (0, 0), (0, 0)],
+        1,
+    );
     h.core.flush(Timestamp(11));
     assert!(
         h.snapshots
             .try_take()
             .is_some_and(|q| q.dequeue().is_none())
     );
-    check_queue(&h.stats, [(0, 0); 3], 2);
+    check_queue(&h.stats, [(0, 0); Lane::COUNT], 2);
     Ok(())
 }
 

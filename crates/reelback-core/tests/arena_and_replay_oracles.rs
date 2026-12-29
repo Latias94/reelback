@@ -1,7 +1,16 @@
 //! Mode A and replay format interoperability oracles.
 use reelback_core::wire::{DecodeError, EncodeError};
 use reelback_core::wire_tags::*;
-use reelback_core::*;
+use reelback_core::{
+    AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomError, ArenaRoomEvent,
+    BeforeFrame, CompletedTick, DisconnectReason, EntityKey, FastAckMessage, InMemoryClientDriver,
+    InMemoryConfig, InMemoryServerDriver, InboundMessage, InputCodec, Lane, NetDbgBitProfiler,
+    NetworkEntityId, NoopTelemetrySink, OutboundMessage, Payload, PayloadLimits, PeerId,
+    PeerInputAckState, PlayerSlot, PollBudget, PollOutcome, RejectedMessage, ReplayPlayer,
+    ReplayRecordKind, ReplayRecordRef, ReplayRecorder, SendError, SequentialAuthHook, SessionId,
+    StageDigestEntry, TelemetryEvent, TelemetrySink, Timestamp, TransportCapabilities,
+    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability, rollback::*,
+};
 
 #[derive(Default, Clone)]
 struct World {
@@ -1574,11 +1583,7 @@ fn arena_app_lanes_work_before_and_after_binding() {
             left.bind_peer_player(id, 1).unwrap();
             right.bind_peer_player(id, 0).unwrap();
         }
-        for lane in [
-            Lane::UnreliableFast,
-            Lane::ReliableOrdered,
-            Lane::ReliableBulk,
-        ] {
+        for lane in Lane::ALL {
             left.send_app_message(id, lane, b"raw").unwrap();
         }
         left.send_typed_app_message(id, &Ping::<0>).unwrap();
@@ -1610,8 +1615,11 @@ fn arena_app_lanes_work_before_and_after_binding() {
                 _ => None,
             })
             .collect();
-        assert_eq!(messages.len(), 7);
-        assert!(messages.contains(&(Lane::ReliableBulk, vec![])));
+        assert_eq!(messages.len(), 10);
+        for lane in Lane::ALL {
+            assert!(messages.contains(&(lane, Payload::from_static(b"raw"))));
+        }
+        assert!(messages.contains(&(Lane::ReliableBulk, Payload::new())));
         for (n, lane) in [
             Lane::UnreliableFast,
             Lane::ReliableOrdered,
@@ -1620,8 +1628,7 @@ fn arena_app_lanes_work_before_and_after_binding() {
         .into_iter()
         .enumerate()
         {
-            assert!(messages.contains(&(lane, b"raw".to_vec())));
-            assert!(messages.contains(&(lane, vec![0x34, 0x12, n as u8])));
+            assert!(messages.contains(&(lane, vec![0x34, 0x12, n as u8].into())));
         }
     }
 }

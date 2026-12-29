@@ -17,8 +17,8 @@ use str0m::net::Protocol;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::protocol::{
-    LABEL_BULK, LABEL_FAST, LABEL_ORDERED, MAX_AUTH_PAYLOAD_BYTES, MAX_SDP_BYTES, OrderedFrame,
-    decode_ordered_frame, encode_ordered_data, lane_from_label,
+    MAX_AUTH_PAYLOAD_BYTES, MAX_SDP_BYTES, OrderedFrame, decode_ordered_frame, encode_ordered_data,
+    lane_from_label, lane_label,
 };
 
 use super::{
@@ -106,11 +106,7 @@ impl WebRtcEngine {
         TransportCapabilities {
             unreliable: UnreliableCapability::PartialReliability,
             bulk: BulkCapability::ReliableUnordered,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             encrypted: true,
             native_telemetry: self.config.stats_interval_ms > 0,
         }
@@ -225,27 +221,19 @@ impl WebRtcEngine {
             .ok_or(WebRtcError::SessionLimitReached)?;
         let (mut rtc, init_timeout) = self.build_rtc(session_id, now)?;
         let mut change = rtc.sdp_api();
-        let _fast = change.add_channel_with_config(ChannelConfig {
-            label: LABEL_FAST.to_owned(),
-            ordered: false,
-            reliability: Reliability::MaxRetransmits { retransmits: 0 },
-            negotiated: None,
-            protocol: String::new(),
-        });
-        let _bulk = change.add_channel_with_config(ChannelConfig {
-            label: LABEL_BULK.to_owned(),
-            ordered: false,
-            reliability: Reliability::Reliable,
-            negotiated: None,
-            protocol: String::new(),
-        });
-        let _ordered = change.add_channel_with_config(ChannelConfig {
-            label: LABEL_ORDERED.to_owned(),
-            ordered: true,
-            reliability: Reliability::Reliable,
-            negotiated: None,
-            protocol: String::new(),
-        });
+        for lane in Lane::ALL {
+            change.add_channel_with_config(ChannelConfig {
+                label: lane_label(lane).to_owned(),
+                ordered: lane.is_ordered(),
+                reliability: if lane.is_unreliable() {
+                    Reliability::MaxRetransmits { retransmits: 0 }
+                } else {
+                    Reliability::Reliable
+                },
+                negotiated: None,
+                protocol: String::new(),
+            });
+        }
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| WebRtcError::InvalidSdp("SDP offer produced no changes".to_owned()))?;
@@ -376,7 +364,7 @@ impl WebRtcEngine {
                     usize::from(matches!(event, TransportEvent::Connected { .. }));
             } else if evict_fast
                 && !evicted
-                && matches!(&event, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast)
+                && matches!(&event, TransportEvent::Message(m) if m.lane.is_unreliable())
             {
                 self.evict_fast(event.session_id());
                 self.normal_pending_events -= 1;
@@ -601,7 +589,11 @@ impl WebRtcEngine {
                 }
 
                 match lane {
-                    Lane::UnreliableFast | Lane::ReliableBulk => {
+                    Lane::UnreliableFast
+                    | Lane::UnreliableLatest
+                    | Lane::ReliableBulk
+                    | Lane::ReliableUnordered
+                    | Lane::ReliableOrderedGameplay => {
                         if !is_connected {
                             // On client awaiting `HandshakeOk`, buffer cross-channel early frames
                             // so ReliableBulk sent right after `HandshakeOk` is never lost (P1-10).
@@ -611,7 +603,7 @@ impl WebRtcEngine {
                                     &mut sess.lifecycle
                                 && early_frames.push(lane, data.data).is_err()
                             {
-                                if lane == Lane::UnreliableFast {
+                                if lane.is_unreliable() {
                                     self.record_drop(session_id);
                                 } else {
                                     self.teardown_session(
@@ -622,7 +614,7 @@ impl WebRtcEngine {
                             }
                             return;
                         }
-                        let ceiling = if lane == Lane::UnreliableFast {
+                        let ceiling = if lane.is_unreliable() {
                             limits.max_unreliable_payload
                         } else {
                             limits.max_reliable_message
@@ -639,7 +631,7 @@ impl WebRtcEngine {
                             session: session_id,
                             lane,
                             received_at: now,
-                            payload: data.data,
+                            payload: data.data.into(),
                         })) {
                             self.teardown_session(session_id, DisconnectReason::TransportFault(7));
                         }
@@ -679,8 +671,12 @@ impl WebRtcEngine {
                                     );
                                     return;
                                 }
-                                let payload_vec = payload.to_vec();
-                                let len = payload_vec.len() as u64;
+                                let len = payload.len() as u64;
+                                let Some((_, payload_vec)) =
+                                    reelback_core::Payload::from(data.data).strip_prefix_byte()
+                                else {
+                                    return;
+                                };
                                 if let Some(sess) = self.sessions.get_mut(&session_id) {
                                     sess.rx_bytes = sess.rx_bytes.saturating_add(len);
                                 }
@@ -1064,7 +1060,7 @@ impl WebRtcEngine {
         }
         let actual = message.payload.len();
         let max_payload = match message.lane {
-            Lane::UnreliableFast => sess.limits.max_unreliable_payload,
+            Lane::UnreliableFast | Lane::UnreliableLatest => sess.limits.max_unreliable_payload,
             _ => sess.limits.max_reliable_message,
         };
         let Some(chan_id) = sess.channel_id(message.lane) else {
@@ -1082,7 +1078,11 @@ impl WebRtcEngine {
         let sctp_ceiling = sess.remote_sdp_max_message_size;
 
         let write_result = match message.lane {
-            Lane::UnreliableFast | Lane::ReliableBulk => {
+            Lane::UnreliableFast
+            | Lane::UnreliableLatest
+            | Lane::ReliableBulk
+            | Lane::ReliableUnordered
+            | Lane::ReliableOrderedGameplay => {
                 let Some(mut ch) = sess.rtc.channel(chan_id) else {
                     return Err(RejectedMessage {
                         message,
@@ -1207,7 +1207,7 @@ mod tests {
                     session,
                     lane: Lane::ReliableOrdered,
                     received_at: now,
-                    payload: vec![1; bytes],
+                    payload: vec![1; bytes].into(),
                 })
             };
             for _ in 0..retained {
@@ -1356,7 +1356,7 @@ mod tests {
                     session,
                     lane: Lane::ReliableOrdered,
                     received_at: now,
-                    payload: vec![n]
+                    payload: vec![n].into()
                 })));
             }
             let mut events = vec![];
@@ -1411,7 +1411,7 @@ mod tests {
             session,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::ZERO,
-            payload: vec![1]
+            payload: vec![1].into()
         })));
         engine.teardown_session(session, DisconnectReason::RemoteClose(9));
         let mut events = vec![];
@@ -1502,7 +1502,7 @@ mod tests {
         engine.push_event(TransportEvent::Message(InboundMessage {
             session: a,
             lane: Lane::ReliableOrdered,
-            payload: vec![1; 10],
+            payload: vec![1; 10].into(),
             received_at: now,
         }));
         engine.push_event(TransportEvent::Connected {
@@ -1521,7 +1521,7 @@ mod tests {
                 session: sid,
                 lane: Lane::ReliableOrdered,
                 received_at: now,
-                payload: vec![0; len],
+                payload: vec![0; len].into(),
             }));
         }
         // `Message` carries 10 data bytes so under `max_bytes: 0` it fences session `a`
@@ -1583,7 +1583,7 @@ mod tests {
             TransportEvent::Message(InboundMessage {
                 session: sid,
                 lane,
-                payload: vec![n],
+                payload: vec![n].into(),
                 received_at: now,
             })
         };

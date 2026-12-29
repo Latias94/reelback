@@ -452,7 +452,7 @@ fn packets(client: &mut ClientRoom<InMemoryClientDriver>) -> Vec<Vec<u8>> {
     events
         .into_iter()
         .filter_map(|event| match event {
-            TransportEvent::Message(m) => Some(m.payload),
+            TransportEvent::Message(m) => Some(m.payload.into_vec()),
             _ => None,
         })
         .collect()

@@ -29,7 +29,7 @@ fn replay_credit_requires_both_local_and_global_room() {
         TransportEvent::Message(InboundMessage {
             session,
             lane: Lane::ReliableOrdered,
-            payload: vec![1],
+            payload: vec![1].into(),
             received_at: NOW,
         })
     };
@@ -296,7 +296,7 @@ impl TransportDriver for BusyChild {
                         session: SessionId::new(1, 1),
                         lane: reelback_core::Lane::ReliableBulk,
                         received_at: now,
-                        payload: vec![1],
+                        payload: vec![1].into(),
                     }));
                 }
             }

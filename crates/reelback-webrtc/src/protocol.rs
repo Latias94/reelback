@@ -22,12 +22,21 @@ pub const LABEL_BULK: &str = "rb-bulk";
 /// SCTP DataChannel label mapped to `Lane::ReliableOrdered` (`ordered=true, reliable`).
 pub const LABEL_ORDERED: &str = "rb-ordered";
 
+/// Channel for UnreliableLatest messages.
+pub const LABEL_LATEST: &str = "rb-latest";
+/// Channel for ReliableUnordered messages.
+pub const LABEL_UNORDERED: &str = "rb-unordered";
+/// Channel for ReliableOrderedGameplay messages.
+pub const LABEL_GAMEPLAY: &str = "rb-gameplay";
 const TAG_ORDERED_DATA: u8 = 0x10;
 
 /// Maps a Reelback semantic [`Lane`] to its canonical SCTP DataChannel label.
 #[must_use]
 pub const fn lane_label(lane: Lane) -> &'static str {
     match lane {
+        Lane::UnreliableLatest => LABEL_LATEST,
+        Lane::ReliableUnordered => LABEL_UNORDERED,
+        Lane::ReliableOrderedGameplay => LABEL_GAMEPLAY,
         Lane::UnreliableFast => LABEL_FAST,
         Lane::ReliableBulk => LABEL_BULK,
         Lane::ReliableOrdered => LABEL_ORDERED,
@@ -38,6 +47,9 @@ pub const fn lane_label(lane: Lane) -> &'static str {
 #[must_use]
 pub fn lane_from_label(label: &str) -> Option<Lane> {
     match label {
+        LABEL_LATEST => Some(Lane::UnreliableLatest),
+        LABEL_UNORDERED => Some(Lane::ReliableUnordered),
+        LABEL_GAMEPLAY => Some(Lane::ReliableOrderedGameplay),
         LABEL_FAST => Some(Lane::UnreliableFast),
         LABEL_BULK => Some(Lane::ReliableBulk),
         LABEL_ORDERED => Some(Lane::ReliableOrdered),

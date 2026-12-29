@@ -697,11 +697,7 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
     let datagram_caps = TransportCapabilities {
         unreliable: UnreliableCapability::Datagram,
         bulk: reelback_core::BulkCapability::MultiplexedLongStreams,
-        reliability_owner: [
-            ReliabilityOwner::None,
-            ReliabilityOwner::Native,
-            ReliabilityOwner::Native,
-        ],
+        reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
         encrypted: true,
         native_telemetry: true,
     };
@@ -1224,11 +1220,7 @@ impl TransportDriver for BusyStubDriver {
                 capabilities: TransportCapabilities {
                     unreliable: UnreliableCapability::Datagram,
                     bulk: reelback_core::BulkCapability::MultiplexedLongStreams,
-                    reliability_owner: [
-                        ReliabilityOwner::None,
-                        ReliabilityOwner::Native,
-                        ReliabilityOwner::Native,
-                    ],
+                    reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
                     encrypted: true,
                     native_telemetry: false,
                 },
@@ -3743,7 +3735,13 @@ fn transport_framing_matches_frozen_network_bytes() {
         Ok(wt::DecodedWtDatagram::Ping(42))
     );
     let raw = dual::encode_handshake_request(256, 100, b"a").unwrap();
-    assert_eq!(raw, [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 100, 97]);
+    assert_eq!(raw, [1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 100, 97]);
+    let mut legacy = raw.clone();
+    legacy[2] = 1;
+    assert_eq!(
+        dual::decode_handshake_request(&legacy),
+        Err(dual::ProtocolError::UnsupportedVersion(1))
+    );
     assert_eq!(
         dual::decode_handshake_request(&raw)
             .unwrap()

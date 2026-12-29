@@ -1,4 +1,4 @@
-//! Isolated Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) 3-lane [`reelback_core::TransportDriver`] for Reelback
+//! Isolated Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) six-lane [`reelback_core::TransportDriver`] for Reelback
 //! built on `str0m` (`rust-crypto` feature; zero `tokio`, zero `openssl-sys`, zero `web-sys`)
 //! (ADR-0001, ADR-0003).
 //!
@@ -7,12 +7,14 @@
 //! | Reelback [`Lane`](reelback_core::Lane) | SCTP DataChannel | Delivery Semantics |
 //! | --- | --- | --- |
 //! | `Lane::UnreliableFast` | `"rb-fast"` (`ordered=false, maxRetransmits=0`) | `UnreliableCapability::PartialReliability`, zero software ARQ |
+//! | UnreliableLatest | rb-latest | Replaceable, unordered, zero retransmits |
+//! | ReliableUnordered | rb-unordered | Unordered, native SCTP ARQ |
+//! | ReliableOrderedGameplay | rb-gameplay | Ordered gameplay data |
 //! | `Lane::ReliableBulk` | `"rb-bulk"` (`ordered=false, reliable`) | `BulkCapability::ReliableUnordered`, native SCTP ARQ |
 //! | `Lane::ReliableOrdered` | `"rb-ordered"` (`ordered=true, reliable`) | Ordered control + symmetric `AuthHook` handshake |
 //!
-//! Fast and Bulk carry nonempty payloads as binary messages. A single text NUL
-//! represents the empty payload on these two channels. Other text is invalid.
-//! Ordered data already carries a binary frame tag even for empty messages.
+//! Only the structural channel uses a binary frame tag. Other channels use binary
+//! data for nonempty payloads and a single text NUL to represent empty payloads.
 //!
 //! # Authentication failures
 //! The server runs the hook synchronously while polling. A handshake rejection
@@ -73,7 +75,7 @@ pub use driver::{
     WebRtcClientDriver, WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcServerDriver,
 };
 pub use protocol::{
-    HandshakeRequest, HandshakeResponse, LABEL_BULK, LABEL_FAST, LABEL_ORDERED,
-    MAX_AUTH_PAYLOAD_BYTES, MAX_SDP_BYTES, ProtocolError, WEBRTC_PROTOCOL_VERSION, lane_from_label,
-    lane_label,
+    HandshakeRequest, HandshakeResponse, LABEL_BULK, LABEL_FAST, LABEL_GAMEPLAY, LABEL_LATEST,
+    LABEL_ORDERED, LABEL_UNORDERED, MAX_AUTH_PAYLOAD_BYTES, MAX_SDP_BYTES, ProtocolError,
+    WEBRTC_PROTOCOL_VERSION, lane_from_label, lane_label,
 };

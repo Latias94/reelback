@@ -199,7 +199,7 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                     TransportEvent::Message(m) => match m.lane {
                         Lane::UnreliableFast => delivered_fast += 1,
                         Lane::ReliableOrdered => delivered_ordered += 1,
-                        Lane::ReliableBulk => {}
+                        _ => {}
                     },
                     _ => {}
                 }
@@ -274,7 +274,7 @@ fn webrtc_str0m_stateful_chaos_fuzz_with_impairment() {
                         match m.lane {
                             Lane::ReliableOrdered => ordered_rx += 1,
                             Lane::UnreliableFast => fast_rx += 1,
-                            Lane::ReliableBulk => {}
+                            _ => {}
                         }
                     }
                 }

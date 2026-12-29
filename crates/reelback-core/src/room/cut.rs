@@ -237,7 +237,7 @@ impl ScopeEpochTracker {
         next
     }
 
-    /// Advances `scope` monotonically when a Lane 2 structural update is applied on the client.
+    /// Advances `scope` monotonically when a Lane 4 structural update is applied on the client.
     pub fn advance_to(&mut self, scope: ScopeId, epoch: u32) {
         let cur = self.epoch(scope);
         if epoch > cur {
@@ -253,7 +253,7 @@ pub struct ConfirmationCutPart {
     pub tick: CompletedTick,
     /// Prediction or AOI scope owning this cut.
     pub scope: ScopeId,
-    /// Minimum Lane 2 structural epoch required for `scope` before materialization.
+    /// Minimum Lane 4 structural epoch required for `scope` before materialization.
     pub required_structural_epoch: u32,
     /// Zero-based part index (`0..expected_parts`).
     pub part_index: u8,
@@ -295,7 +295,7 @@ impl PendingCut {
 const MAX_PENDING_CUTS_PER_SCOPE: usize = 32;
 
 /// Tracks multi-part Mode B state batches per `(ScopeId, CompletedTick)` without blocking `StateAck`
-/// or unrelated scopes on Lane 2 HOL delays, automatically pruning superseded older ticks (ADR-0004).
+/// or unrelated scopes on Lane 4 HOL delays, automatically pruning superseded older ticks (ADR-0004).
 #[derive(Debug, Default, Clone)]
 pub struct ConfirmationCutTracker {
     pending: BTreeMap<CutKey, PendingCut>,

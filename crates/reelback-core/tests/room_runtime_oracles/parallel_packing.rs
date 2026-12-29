@@ -343,7 +343,7 @@ fn sixty_four_peers_match_serial_packets_ring_scope_and_telemetry_under_backpres
             "tick {tick}"
         );
         for (_, msg, blocked) in &serial.capture().packets {
-            if msg.lane == Lane::UnreliableFast {
+            if msg.lane.is_unreliable() {
                 assert!(msg.payload.len() <= MTU);
                 blocked_fast += usize::from(*blocked);
             } else {

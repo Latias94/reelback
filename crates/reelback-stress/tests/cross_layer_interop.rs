@@ -413,7 +413,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     assert!(take(&mut client, now).is_empty());
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[Lane::ReliableBulk.index()].unacked_bytes,
         Some(4 * 1147 + SIZE)
     );
     for [head, _] in admitted {
@@ -425,7 +425,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     );
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[Lane::ReliableBulk.index()].unacked_bytes,
         Some(SIZE)
     );
     // Reclaimed capacity accepts both parts on the first retransmission.
@@ -437,7 +437,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     assert_eq!(take(&mut client, now), [vec![5; SIZE]]);
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[Lane::ReliableBulk.index()].unacked_bytes,
         Some(0)
     );
 
@@ -450,7 +450,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     }
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[Lane::ReliableBulk.index()].unacked_bytes,
         Some(4 * 1147)
     );
     let mut received = vec![];
@@ -490,7 +490,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     received.sort();
     assert_eq!(received, (6..=9).map(|n| vec![n; SIZE]).collect::<Vec<_>>());
     assert_eq!(
-        server.telemetry(s_sid, now).unwrap().lanes[1].queued_messages,
+        server.telemetry(s_sid, now).unwrap().lanes[Lane::ReliableBulk.index()].queued_messages,
         0
     );
 }

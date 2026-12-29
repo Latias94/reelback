@@ -51,7 +51,7 @@ impl EncodedInputRing {
     }
 }
 pub(super) enum Ingress<I> {
-    Packet(Vec<u8>, Timestamp),
+    Packet(crate::Payload, Timestamp),
     Future(BeforeFrame, I),
 }
 pub(super) enum PeerState<I> {

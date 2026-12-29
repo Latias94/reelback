@@ -111,11 +111,7 @@ impl WebTransportWebConfig {
                 UnreliableCapability::Unsupported
             },
             bulk: BulkCapability::MultiplexedLongStreams,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             encrypted: true,
             native_telemetry: true,
         }
@@ -207,13 +203,13 @@ impl WebSocketWebConfig {
         (self.max_pending_events / 2).clamp(1, 256)
     }
 
-    /// One ordered TCP stream carries all three lanes, including fast traffic.
+    /// One ordered TCP stream carries all six lanes, including fast traffic.
     #[must_use]
     pub const fn capabilities(&self, encrypted: bool) -> TransportCapabilities {
         TransportCapabilities {
             unreliable: UnreliableCapability::ReliableFallback,
             bulk: BulkCapability::ReliableOrdered,
-            reliability_owner: [ReliabilityOwner::Native; 3],
+            reliability_owner: [ReliabilityOwner::Native; Lane::COUNT],
             encrypted,
             native_telemetry: false,
         }
@@ -368,10 +364,8 @@ pub enum WorkerCommand {
         lane: Lane,
         /// Remaining Fast deadline budget at dispatch, in microseconds.
         remaining_us: Option<u64>,
-        /// Whether this packet may be dropped while background-tabbed.
-        is_replaceable_snapshot: bool,
         /// Raw payload bytes.
-        payload: Vec<u8>,
+        payload: reelback_core::Payload,
     },
     /// Replenish reliable RX flow-control credits after `poll()` drains reliable frames.
     GrantRxCredit {
@@ -474,7 +468,7 @@ pub struct BrowserCore<const WS: bool> {
     rx_bytes: u64,
     application_drops: u64,
     in_flight_sends: usize,
-    lanes: [LaneTelemetry; 3],
+    lanes: [LaneTelemetry; Lane::COUNT],
 }
 
 impl WebTransportWebCore {
@@ -609,7 +603,7 @@ impl<const WS: bool> BrowserCore<WS> {
             rx_bytes: 0,
             application_drops: 0,
             in_flight_sends: 0,
-            lanes: [LaneTelemetry::default(); 3],
+            lanes: [LaneTelemetry::default(); Lane::COUNT],
         }
     }
 
@@ -688,9 +682,7 @@ impl<const WS: bool> BrowserCore<WS> {
         }
         match validate_outbound_send(self.limits, message, now)? {
             OutboundSendDisposition::Send(message)
-                if !(message.lane == Lane::UnreliableFast
-                    && self.visibility.is_hidden()
-                    && message.is_replaceable_snapshot) =>
+                if !(self.visibility.is_hidden() && message.is_replaceable()) =>
             {
                 if self.in_flight_sends >= self.max_outbound_commands {
                     return Err(RejectedMessage {
@@ -776,7 +768,7 @@ impl<const WS: bool> BrowserCore<WS> {
                     session: self.session_id,
                     lane,
                     received_at: now,
-                    payload,
+                    payload: payload.into(),
                 };
                 if self.admit_message(message) {
                     self.rx_bytes = self.rx_bytes.saturating_add(bytes as u64);
@@ -855,7 +847,7 @@ impl<const WS: bool> BrowserCore<WS> {
                 self.fail_closed(DisconnectReason::TransportFault(22));
                 return false;
             }
-            if message.lane == Lane::UnreliableFast {
+            if message.lane.is_unreliable() {
                 self.application_drops = self.application_drops.saturating_add(1);
                 return false;
             }
@@ -875,7 +867,7 @@ impl<const WS: bool> BrowserCore<WS> {
     }
 
     pub(crate) fn remaining_us(&self, message: &OutboundMessage, now: Timestamp) -> Option<u64> {
-        if message.lane != Lane::UnreliableFast {
+        if message.lane.is_reliable() {
             return None;
         }
         message
@@ -892,7 +884,7 @@ impl<const WS: bool> BrowserCore<WS> {
         }
         self.lifecycle = SessionLifecycle::Closed;
         self.in_flight_sends = 0;
-        self.lanes = [LaneTelemetry::default(); 3];
+        self.lanes = [LaneTelemetry::default(); Lane::COUNT];
         let _ = self.pending_events.push(TransportEvent::Disconnected {
             session: self.session_id,
             reason,
@@ -931,7 +923,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
                 if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
                     m.received_at = now;
                 }
-                if WS || matches!(m.lane, Lane::ReliableOrdered | Lane::ReliableBulk) {
+                if WS || m.lane.is_reliable() {
                     drained_reliable = drained_reliable.saturating_add(1);
                 }
             }
@@ -957,7 +949,6 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
             self.outbound_commands.push_back(WorkerCommand::Send {
                 remaining_us: self.remaining_us(&message, now),
                 lane: message.lane,
-                is_replaceable_snapshot: message.is_replaceable_snapshot,
                 payload: message.payload,
             });
         }

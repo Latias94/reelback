@@ -140,7 +140,7 @@ pub struct LinkProfile {
     /// snapshot dropping above `ws_backpressure_bytes`).
     pub reliable_fallback_mode: bool,
     /// `bufferedAmount` threshold in bytes above which `ReliableFallback` drops ONLY
-    /// `is_replaceable_snapshot` payloads while preserving player inputs and Lane 2 updates.
+    /// `UnreliableLatest` payloads while preserving player inputs and Lane 4 updates.
     pub ws_backpressure_bytes: usize,
 }
 
@@ -232,11 +232,7 @@ impl LinkProfile {
                     UnreliableCapability::ReliableFallback
                 },
                 bulk: BulkCapability::ReliableOrdered,
-                reliability_owner: [
-                    ReliabilityOwner::Native,
-                    ReliabilityOwner::Native,
-                    ReliabilityOwner::Native,
-                ],
+                reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::Native),
                 encrypted: true,
                 native_telemetry: true,
             }
@@ -248,11 +244,7 @@ impl LinkProfile {
                     UnreliableCapability::Datagram
                 },
                 bulk: BulkCapability::MultiplexedLongStreams,
-                reliability_owner: [
-                    ReliabilityOwner::None,
-                    ReliabilityOwner::Native,
-                    ReliabilityOwner::Native,
-                ],
+                reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
                 encrypted: true,
                 native_telemetry: true,
             }
@@ -358,10 +350,10 @@ struct LinkState {
     tx_bytes: u64,
     rx_bytes: u64,
     application_drops: u64,
-    in_flight_messages: [usize; 3],
-    in_flight_bytes: [usize; 3],
-    pending_messages: [usize; 3],
-    pending_bytes: [usize; 3],
+    in_flight_messages: [usize; Lane::COUNT],
+    in_flight_bytes: [usize; Lane::COUNT],
+    pending_messages: [usize; Lane::COUNT],
+    pending_bytes: [usize; Lane::COUNT],
     pending_outbound: Vec<OutboundMessage>,
 }
 
@@ -384,10 +376,10 @@ impl LinkState {
             tx_bytes: 0,
             rx_bytes: 0,
             application_drops: 0,
-            in_flight_messages: [0; 3],
-            in_flight_bytes: [0; 3],
-            pending_messages: [0; 3],
-            pending_bytes: [0; 3],
+            in_flight_messages: [0; Lane::COUNT],
+            in_flight_bytes: [0; Lane::COUNT],
+            pending_messages: [0; Lane::COUNT],
+            pending_bytes: [0; Lane::COUNT],
             pending_outbound: Vec::new(),
         }
     }
@@ -402,12 +394,12 @@ impl LinkState {
     fn close(&mut self) {
         self.phase = Phase::Closed;
         self.pending_outbound.clear();
-        self.pending_messages = [0; 3];
-        self.pending_bytes = [0; 3];
+        self.pending_messages = [0; Lane::COUNT];
+        self.pending_bytes = [0; Lane::COUNT];
     }
     fn drained(&self) -> bool {
         self.phase == Phase::TerminalDelivered
-            && self.in_flight_messages == [0; 3]
+            && self.in_flight_messages == [0; Lane::COUNT]
             && self.duplicate_messages == 0
     }
 
@@ -985,15 +977,14 @@ impl TransportDriver for SimDriver {
             return Err(RejectedMessage { error, message });
         }
         let actual = message.payload.len();
-        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
+        if message.lane.is_unreliable() && message.is_expired(now) {
             link.application_drops = link.application_drops.saturating_add(1);
             return Ok(());
         }
         let queued = link.total_queued_bytes();
-        // WebSocket / TCP ReliableFallback backpressure: drop ONLY Lane 0 replaceable snapshots!
+        // WebSocket / TCP ReliableFallback backpressure: drop ONLY replaceable snapshots!
         if link.profile.reliable_fallback_mode
-            && message.lane == Lane::UnreliableFast
-            && message.is_replaceable_snapshot
+            && message.is_replaceable()
             && queued >= link.profile.ws_backpressure_bytes
         {
             link.application_drops = link.application_drops.saturating_add(1);
@@ -1051,7 +1042,7 @@ impl TransportDriver for SimDriver {
         if !link.phase.connected() {
             return None;
         }
-        let mut lanes = [LaneTelemetry::default(); 3];
+        let mut lanes = [LaneTelemetry::default(); Lane::COUNT];
         for (idx, lane_t) in lanes.iter_mut().enumerate() {
             let inflight_m = link.in_flight_messages.get(idx).copied().unwrap_or(0);
             let inflight_b = link.in_flight_bytes.get(idx).copied().unwrap_or(0);
@@ -1093,11 +1084,11 @@ impl TransportDriver for SimDriver {
                 continue;
             }
             let mut outbound = core::mem::take(&mut link.pending_outbound);
-            link.pending_messages = [0; 3];
-            link.pending_bytes = [0; 3];
+            link.pending_messages = [0; Lane::COUNT];
+            link.pending_bytes = [0; Lane::COUNT];
             for msg in outbound.drain(..) {
                 // Expire past-deadline UnreliableFast datagrams before sending.
-                if msg.lane == Lane::UnreliableFast && msg.is_expired(now) {
+                if msg.lane.is_unreliable() && msg.is_expired(now) {
                     link.application_drops = link.application_drops.saturating_add(1);
                     continue;
                 }
@@ -1109,8 +1100,7 @@ impl TransportDriver for SimDriver {
                 let lost = link.sample_loss(&mut rng);
                 link.loss.record(lost);
                 let mut delay = link.compute_base_delay_us(&mut rng);
-                let datagram =
-                    !link.profile.reliable_fallback_mode && msg.lane == Lane::UnreliableFast;
+                let datagram = !link.profile.reliable_fallback_mode && msg.lane.is_unreliable();
                 if datagram {
                     link.lost_tracker.observe(!lost);
                     if lost {
@@ -1128,7 +1118,7 @@ impl TransportDriver for SimDriver {
                     );
                 }
                 let mut at = depart.saturating_add_micros(delay);
-                if link.profile.reliable_fallback_mode || msg.lane == Lane::ReliableOrdered {
+                if link.profile.reliable_fallback_mode || msg.lane.is_ordered() {
                     at = at.max(link.ordered_tail_at);
                     link.ordered_tail_at = at;
                 }

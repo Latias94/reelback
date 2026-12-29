@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use reelback::core::{
-    BeforeFrame, DisconnectReason, EntityKey, Lane, NetworkEntityId, OutboundMessage, PeerId,
-    PollBudget, SessionId, Timestamp, TransportDriver, TransportEvent,
+    BeforeFrame, DisconnectReason, EntityKey, NetworkEntityId, OutboundMessage, PeerId, PollBudget,
+    SessionId, Timestamp, TransportDriver, TransportEvent,
 };
 use reelback_relay::{
     RelayClient, RelayConfig, RelayError, RelayWireMessage, RoomRelayServer, decode_relay_message,
@@ -19,10 +19,10 @@ use reelback_simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 
 fn send_relay(drv: &mut SimDriver, sid: SessionId, msg: &RelayWireMessage) {
     let bytes = encode_relay_message(msg).unwrap();
-    let out = match msg.required_lane() {
-        Lane::UnreliableFast => OutboundMessage::fast_input(bytes, None),
-        Lane::ReliableBulk => OutboundMessage::reliable_bulk(bytes),
-        Lane::ReliableOrdered => OutboundMessage::reliable_ordered(bytes),
+    let out = OutboundMessage {
+        lane: msg.required_lane(),
+        payload: bytes.into(),
+        deadline: None,
     };
     let _ = drv.try_send(sid, out, Timestamp::ZERO);
 }

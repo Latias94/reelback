@@ -45,14 +45,14 @@ impl TransportDriver for Capture {
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         self.first.get_or_insert(session);
-        if self.reject_state && message.lane == Lane::UnreliableFast {
+        if self.reject_state && message.lane.is_unreliable() {
             return Err(RejectedMessage {
                 message,
                 error: SendError::WouldBlock,
             });
         }
         // Model an accepted snapshot later shed by the fallback writer.
-        if !(self.reliable_fallback && message.is_replaceable_snapshot) {
+        if !(self.reliable_fallback && message.is_replaceable()) {
             self.inner.try_send(session, message.clone(), now)?;
         }
         self.packets.push((session, message));

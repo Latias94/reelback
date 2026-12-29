@@ -1,4 +1,4 @@
-//! Wire framing, canonical peer address representation, and inner 3-lane packet codecs.
+//! Wire framing, canonical peer address representation, and inner six-lane packet codecs.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -10,7 +10,8 @@ use reelback_core::Lane;
 /// Version 2 mandates Noise-NKpsk-style hybrid ephemeral X25519 + PSK key agreement with
 /// zero extra round trips, per-session forward secrecy, full 256-bit transcript binding, and
 /// stateless cookie binding to the client's ephemeral public key.
-pub const UDP_PROTOCOL_VERSION: u8 = 2;
+/// Version 3 assigns four reliable lane codes, incompatible with the previous two.
+pub const UDP_PROTOCOL_VERSION: u8 = 3;
 
 /// Packet tag: padded client hello (`>= 128 B`, triggers stateless cookie challenge).
 pub const TAG_CLIENT_HELLO: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x01;
@@ -18,7 +19,7 @@ pub const TAG_CLIENT_HELLO: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x01;
 pub const TAG_COOKIE_CHALLENGE: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x02;
 /// Packet tag: client connect echoing cookie + AEAD-encrypted `auth_payload`.
 pub const TAG_CLIENT_CONNECT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x03;
-/// Packet tag: AEAD-encrypted multiplexed 3-lane session data packet.
+/// Packet tag: AEAD-encrypted multiplexed six-lane session data packet.
 pub const TAG_DATA: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x04;
 /// Packet tag: AEAD-encrypted server accept carrying fresh `server_session_salt` and limits.
 pub const TAG_SERVER_ACCEPT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x05;
@@ -68,9 +69,9 @@ pub const INNER_RELIABLE_SKIP_BYTES: usize = 6;
 
 /// Inner frame kind tags inside an encrypted `Data` packet payload.
 pub const INNER_FAST_DATAGRAM: u8 = 0x01;
-/// Inner frame kind: reliable chunk (Lane 1 bulk or Lane 2 ordered).
+/// Inner frame kind: reliable chunk (unordered or ordered).
 pub const INNER_RELIABLE_CHUNK: u8 = 0x02;
-/// Inner frame kind: KCP-style UNA + 64-bit selective ACK for Lane 1 or Lane 2.
+/// Inner frame kind: KCP-style UNA + 64-bit selective ACK for a reliable window.
 pub const INNER_RELIABLE_ACK: u8 = 0x03;
 /// Inner frame kind: keepalive + RTT probe.
 pub const INNER_PING: u8 = 0x04;
@@ -87,6 +88,8 @@ pub const INNER_AUTH_REJECT: u8 = 0x09;
 /// Inner frame kind: idempotent tombstone retiring an obsolete in-flight reliable `chunk_seq`
 /// after blackhole MTU re-fragmentation without recycling sequence numbers.
 pub const INNER_RELIABLE_SKIP: u8 = 0x0A;
+/// Replaceable datagram with the same header length as a fast input.
+pub const INNER_LATEST_DATAGRAM: u8 = 0x0B;
 
 /// Wire decoding or encoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,9 +195,11 @@ impl TryFrom<UdpPeerAddr> for std::net::SocketAddr {
 pub enum InnerFrame<'a> {
     /// `Lane::UnreliableFast` payload (never retransmitted).
     FastDatagram(&'a [u8]),
-    /// Chunk for `Lane::ReliableBulk` (`lane == ReliableBulk`) or `Lane::ReliableOrdered`.
+    /// Replaceable state snapshot.
+    LatestDatagram(&'a [u8]),
+    /// Fragment of a message on any reliable lane.
     ReliableChunk {
-        /// Semantic lane (`ReliableBulk` or `ReliableOrdered`).
+        /// Original reliable lane.
         lane: Lane,
         /// Per-lane monotonic chunk sequence number (`>= 1`).
         chunk_seq: u32,
@@ -336,7 +341,7 @@ pub fn decode_cookie_challenge(data: &[u8]) -> Result<CookieChallenge, WireError
     })
 }
 
-/// Authenticated data-plane limits negotiated across the v2 handshake packets.
+/// Authenticated data-plane limits negotiated across the handshake packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpTransportParams {
     /// UDP payload including header and authentication tag.
@@ -456,9 +461,13 @@ pub fn decode_client_connect(data: &[u8]) -> Result<ClientConnectView<'_>, WireE
 /// Appends one [`InnerFrame`] into `out`.
 pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
     match *frame {
-        InnerFrame::FastDatagram(payload) => {
+        InnerFrame::FastDatagram(payload) | InnerFrame::LatestDatagram(payload) => {
             let len = u16::try_from(payload.len()).map_err(|_| WireError::OutOfBounds)?;
-            out.push(INNER_FAST_DATAGRAM);
+            out.push(if matches!(frame, InnerFrame::LatestDatagram(_)) {
+                INNER_LATEST_DATAGRAM
+            } else {
+                INNER_FAST_DATAGRAM
+            });
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(payload);
         }
@@ -471,11 +480,7 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
             declared_total_bytes,
             data,
         } => {
-            let lane_byte = match lane {
-                Lane::ReliableBulk => 1u8,
-                Lane::ReliableOrdered => 2u8,
-                Lane::UnreliableFast => return Err(WireError::OutOfBounds),
-            };
+            let lane_byte = reliable_lane_byte(lane)?;
             let len = u16::try_from(data.len()).map_err(|_| WireError::OutOfBounds)?;
             out.push(INNER_RELIABLE_CHUNK);
             out.push(lane_byte);
@@ -493,11 +498,7 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
             sack_bits,
             echo_seq,
         } => {
-            let lane_byte = match lane {
-                Lane::ReliableBulk => 1u8,
-                Lane::ReliableOrdered => 2u8,
-                Lane::UnreliableFast => return Err(WireError::OutOfBounds),
-            };
+            let lane_byte = reliable_lane_byte(lane)?;
             out.push(INNER_RELIABLE_ACK);
             out.push(lane_byte);
             out.extend_from_slice(&una.to_le_bytes());
@@ -529,11 +530,7 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
             out.extend_from_slice(&code.to_le_bytes());
         }
         InnerFrame::ReliableSkip { lane, chunk_seq } => {
-            let lane_byte = match lane {
-                Lane::ReliableBulk => 1u8,
-                Lane::ReliableOrdered => 2u8,
-                Lane::UnreliableFast => return Err(WireError::OutOfBounds),
-            };
+            let lane_byte = reliable_lane_byte(lane)?;
             out.push(INNER_RELIABLE_SKIP);
             out.push(lane_byte);
             out.extend_from_slice(&chunk_seq.to_le_bytes());
@@ -558,13 +555,17 @@ pub fn decode_inner_frames_bounded<'a>(
         let kind = *plaintext.get(pos).ok_or(WireError::Truncated)?;
         pos += 1;
         match kind {
-            INNER_FAST_DATAGRAM => {
+            INNER_FAST_DATAGRAM | INNER_LATEST_DATAGRAM => {
                 let len = usize::from(read_u16_le(plaintext, pos)?);
                 pos += 2;
                 let end = pos.checked_add(len).ok_or(WireError::OutOfBounds)?;
                 let payload = plaintext.get(pos..end).ok_or(WireError::Truncated)?;
                 pos = end;
-                out.push(InnerFrame::FastDatagram(payload));
+                out.push(if kind == INNER_FAST_DATAGRAM {
+                    InnerFrame::FastDatagram(payload)
+                } else {
+                    InnerFrame::LatestDatagram(payload)
+                });
             }
             INNER_RELIABLE_CHUNK => {
                 let lane = parse_reliable_lane(*plaintext.get(pos).ok_or(WireError::Truncated)?)?;
@@ -654,10 +655,21 @@ pub fn decode_inner_frames_bounded<'a>(
     Ok(())
 }
 
+fn reliable_lane_byte(lane: Lane) -> Result<u8, WireError> {
+    match lane {
+        Lane::ReliableUnordered => Ok(1),
+        Lane::ReliableBulk => Ok(2),
+        Lane::ReliableOrdered => Ok(3),
+        Lane::ReliableOrderedGameplay => Ok(4),
+        _ => Err(WireError::OutOfBounds),
+    }
+}
 fn parse_reliable_lane(byte: u8) -> Result<Lane, WireError> {
     match byte {
-        1 => Ok(Lane::ReliableBulk),
-        2 => Ok(Lane::ReliableOrdered),
+        1 => Ok(Lane::ReliableUnordered),
+        2 => Ok(Lane::ReliableBulk),
+        3 => Ok(Lane::ReliableOrdered),
+        4 => Ok(Lane::ReliableOrderedGameplay),
         _ => Err(WireError::OutOfBounds),
     }
 }

@@ -19,12 +19,12 @@ fn driver() -> ScriptedRoomDriver {
     });
     d
 }
-fn message(lane: Lane, payload: Vec<u8>) -> TransportEvent {
+fn message(lane: Lane, payload: impl Into<reelback_core::Payload>) -> TransportEvent {
     TransportEvent::Message(InboundMessage {
         session: SID,
         lane,
         received_at: Timestamp::ZERO,
-        payload,
+        payload: payload.into(),
     })
 }
 fn server(mtu: usize) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId) {
@@ -176,14 +176,16 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
     );
     for i in [1, 6, 5, 5, 4] {
         let m = &frames[i];
-        assert!(m.payload.len() <= 72 && !m.is_replaceable_snapshot);
+        assert!(m.payload.len() <= 72 && !m.is_replaceable());
         assert_eq!(m.payload[0], WIRE_TAG_CONFIRMATION_CUT);
         assert_eq!(m.lane, Lane::UnreliableFast);
         assert!(deliver(&mut c, m).is_empty());
     }
     assert_eq!(c.confirmation_cut_tracker().pending_len(), 2);
     let mut bad_epoch = epoch.clone();
-    bad_epoch.payload.push(0);
+    let mut bytes = bad_epoch.payload.into_vec();
+    bytes.push(0);
+    bad_epoch.payload = bytes.into();
     assert!(deliver(&mut c, &bad_epoch).is_empty());
     assert_eq!(c.scope_epochs().epoch(SCOPE), 0);
     let cuts = deliver(&mut c, epoch);
@@ -332,11 +334,15 @@ fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
         (49, 128),
     ] {
         let mut bad = frame.clone();
-        bad.payload[index] = value;
+        let mut bytes = bad.payload.into_vec();
+        bytes[index] = value;
+        bad.payload = bytes.into();
         assert!(deliver(&mut c, &bad).is_empty());
     }
     let mut bad = frame.clone();
-    bad.payload.push(0);
+    let mut bytes = bad.payload.into_vec();
+    bytes.push(0);
+    bad.payload = bytes.into();
     assert!(deliver(&mut c, &bad).is_empty());
     assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
     assert_eq!(deliver(&mut c, &frame)[0].entries.len(), 2);
@@ -360,24 +366,36 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
     let mut c = client(DecodeBudget::default());
     // More than 2 MiB of cumulative traffic, with at most 32 incomplete ticks per scope.
     for n in 0..2000u64 {
-        frame.payload[5..13].copy_from_slice(&n.to_le_bytes());
+        let mut bytes = frame.payload.into_vec();
+        bytes[5..13].copy_from_slice(&n.to_le_bytes());
+        frame.payload = bytes.into();
         assert!(deliver(&mut c, &frame).is_empty());
     }
     assert_eq!(c.confirmation_cut_tracker().pending_len(), 32);
-    frame.payload[21] = 1;
+    let mut bytes = frame.payload.into_vec();
+    bytes[21] = 1;
+    frame.payload = bytes.into();
     assert_eq!(deliver(&mut c, &frame)[0].tick, CompletedTick(1999));
     assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
-    frame.payload[21] = 0;
+    let mut bytes = frame.payload.into_vec();
+    bytes[21] = 0;
+    frame.payload = bytes.into();
     for scope in 100..700u32 {
-        frame.payload[1..5].copy_from_slice(&scope.to_le_bytes());
+        let mut bytes = frame.payload.into_vec();
+        bytes[1..5].copy_from_slice(&scope.to_le_bytes());
+        frame.payload = bytes.into();
         assert!(deliver(&mut c, &frame).is_empty());
     }
     let pending = c.confirmation_cut_tracker().pending_len();
     assert!(pending > 0 && pending < 600);
     // The newest scope must still be admitted after exhausting the global budget.
-    frame.payload[21] = 1;
+    let mut bytes = frame.payload.into_vec();
+    bytes[21] = 1;
+    frame.payload = bytes.into();
     assert_eq!(deliver(&mut c, &frame)[0].scope, ScopeId(699));
-    frame.payload[21] = 0;
+    let mut bytes = frame.payload.into_vec();
+    bytes[21] = 0;
+    frame.payload = bytes.into();
     c.rewind_confirmation_cuts(BeforeFrame(1999));
     assert!(deliver(&mut c, &frame).is_empty());
     assert_eq!(c.confirmation_cut_tracker().pending_len(), 1);
@@ -797,7 +815,7 @@ fn relaxed_spawn_fence_still_waits_for_accepted_spawn() {
             )
             .unwrap();
         let sent = &server.mux_mut().driver_mut(key).unwrap().flushed_outbound;
-        let state = sent.iter().any(|(_, m)| m.lane == Lane::UnreliableFast);
+        let state = sent.iter().any(|(_, m)| m.lane == Lane::UnreliableLatest);
         if tick == 1 {
             assert!(!state)
         } else if tick == 3 {
@@ -1039,7 +1057,7 @@ fn rtt_spike_obeys_both_ceilings_and_uses_receipt_time() {
                 session: SID,
                 lane: Lane::UnreliableFast,
                 received_at: Timestamp(1_000_000),
-                payload: pong,
+                payload: pong.into(),
             }));
         let now = Timestamp(1_005_000);
         let _ = c.poll(now, PollBudget::default(), &mut vec![]);

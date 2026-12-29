@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-udp"
 readme = "README.md"
-description = "Pure-Rust #![no_std] authenticated UDP TransportDriver for Reelback with stateless BLAKE3 anti-amplification cookies, ChaCha20-Poly1305 AEAD, 64-bit anti-replay, and 3-lane KCP-style selective ARQ."
+description = "Pure-Rust #![no_std] authenticated UDP TransportDriver for Reelback with stateless BLAKE3 anti-amplification cookies, ChaCha20-Poly1305 AEAD, 64-bit anti-replay, and six semantic lanes over shared KCP-style selective ARQ."
 
 [package.metadata.docs.rs]
 all-features = true

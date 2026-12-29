@@ -9,7 +9,7 @@ fn msg(session: SessionId, lane: Lane, len: usize) -> TransportEvent {
     TransportEvent::Message(InboundMessage {
         session,
         lane,
-        payload: vec![0; len],
+        payload: vec![0; len].into(),
         received_at: Timestamp::ZERO,
     })
 }
@@ -56,6 +56,22 @@ fn pressure_reserves_control_and_sibling_quota_and_preserves_fifo() {
     assert_eq!(out, [msg(A, Lane::ReliableBulk, 7), terminal(A)]);
     assert!(queue.is_empty());
 }
+#[test]
+fn stale_snapshots_are_evicted_before_inputs() {
+    let mut q = BoundedEventQueue::new(2, 2, 1);
+    let input = msg(A, Lane::UnreliableFast, 1);
+    let latest = msg(A, Lane::UnreliableLatest, 2);
+    q.push(input.clone()).unwrap();
+    q.push(latest.clone()).unwrap();
+    for next in [latest.clone(), input] {
+        assert_eq!(q.push(next).unwrap().unwrap().lane, Lane::UnreliableLatest);
+    }
+    assert_eq!(
+        q.push(latest.clone()),
+        Err((IngressError::FastDropped, latest))
+    );
+}
+
 fn limits(session: SessionId, revision: u32, mtu: usize) -> TransportEvent {
     TransportEvent::PayloadLimitsChanged {
         session,
@@ -75,11 +91,7 @@ fn limits_coalesce_in_place_even_when_all_three_budgets_are_full() {
         capabilities: TransportCapabilities {
             unreliable: UnreliableCapability::Datagram,
             bulk: BulkCapability::ReliableOrdered,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             native_telemetry: false,
             encrypted: true,
         },
@@ -123,7 +135,7 @@ fn push_message_rejects_without_eviction_when_shrunk_window_is_already_exceeded(
             InboundMessage {
                 session: A,
                 lane: Lane::UnreliableFast,
-                payload: vec![1],
+                payload: vec![1].into(),
                 received_at: Timestamp::ZERO,
             },
             4,
@@ -134,7 +146,7 @@ fn push_message_rejects_without_eviction_when_shrunk_window_is_already_exceeded(
         InboundMessage {
             session: A,
             lane: Lane::ReliableOrdered,
-            payload: vec![2],
+            payload: vec![2].into(),
             received_at: Timestamp::ZERO,
         },
         1,
@@ -205,24 +217,26 @@ fn ewma_handles_extremes() {
 #[test]
 fn zero_double_arq_checks_each_owner() {
     use ReliabilityOwner::*;
-    for a in [None, Native, Software] {
-        for b in [None, Native, Software] {
-            for c in [None, Native, Software] {
-                let mut caps = TransportCapabilities {
-                    unreliable: UnreliableCapability::ReliableFallback,
-                    bulk: BulkCapability::ReliableOrdered,
-                    reliability_owner: [a, b, c],
-                    native_telemetry: false,
-                    encrypted: false,
-                };
-                assert_eq!(
-                    caps.obeys_zero_double_arq(),
-                    a != Software && b == Native && c == Native
-                );
-                caps.unreliable = UnreliableCapability::Datagram;
-                assert_eq!(caps.obeys_zero_double_arq(), a != Software);
-            }
-        }
+    for mut code in 0..3usize.pow(Lane::COUNT as u32) {
+        let owners = std::array::from_fn(|_| {
+            let owner = [None, Native, Software][code % 3];
+            code /= 3;
+            owner
+        });
+        let mut caps = TransportCapabilities {
+            unreliable: UnreliableCapability::ReliableFallback,
+            bulk: BulkCapability::ReliableOrdered,
+            reliability_owner: owners,
+            native_telemetry: false,
+            encrypted: false,
+        };
+        let unreliable_ok = !owners[..2].contains(&Software);
+        assert_eq!(
+            caps.obeys_zero_double_arq(),
+            unreliable_ok && owners[2..].iter().all(|o| *o == Native)
+        );
+        caps.unreliable = UnreliableCapability::Datagram;
+        assert_eq!(caps.obeys_zero_double_arq(), unreliable_ok);
     }
 }
 #[test]
@@ -294,11 +308,11 @@ fn wire_handshake_golden_vectors() {
     );
     assert_eq!(
         dual_limit::encode_handshake_request(0x01020304, 1200, &[9]).unwrap(),
-        [1, 0, 1, 1, 2, 3, 4, 0, 0, 4, 176, 9]
+        [1, 0, 2, 1, 2, 3, 4, 0, 0, 4, 176, 9]
     );
     assert_eq!(
         dual_limit::encode_handshake_ok(0x01020304, 1200),
-        [2, 0, 1, 1, 2, 3, 4, 0, 0, 4, 176]
+        [2, 0, 2, 1, 2, 3, 4, 0, 0, 4, 176]
     );
     assert_eq!(
         dual_limit::encode_handshake_reject(401, "a"),
@@ -324,7 +338,7 @@ fn cancellation_before_admission_does_not_invoke_the_hook_or_consume_a_slot() {
     let mut cancelled = server.connect_local_client(vec![]);
     let id = cancelled.session_id();
     let reason = DisconnectReason::LocalClose(12);
-    cancelled.disconnect(id, reason);
+    TransportDriver::disconnect(&mut cancelled, id, reason);
     let next = server.connect_local_client(vec![]);
     let mut out = Vec::new();
     let budget = PollBudget {
@@ -559,4 +573,183 @@ fn clean_remote_close_and_post_connect_auth_are_terminal() {
         ));
         assert_eq!(d.stop_reason(), Some(stop));
     }
+}
+
+#[test]
+fn payload_clones_and_checked_subranges_share_storage() {
+    let bytes = vec![7, 1, 2, 3];
+    let start = bytes.as_ptr();
+    let payload = Payload::from(bytes);
+    let clone = payload.clone();
+    let (tag, body) = clone.strip_prefix_byte().unwrap();
+    assert_eq!(tag, 7);
+    assert_eq!(clone.as_ptr(), start);
+    assert_eq!(body.as_ptr(), start.wrapping_add(1));
+    assert_eq!(
+        body.try_slice(1..3).unwrap().as_ptr(),
+        start.wrapping_add(2)
+    );
+    assert!(body.try_slice(3..3).unwrap().is_empty());
+    assert_eq!(body.try_slice(0..usize::MAX), None);
+    assert_eq!(body.try_slice(body.len()..0), None);
+    assert_eq!(Payload::new().strip_prefix_byte(), None);
+    assert_eq!(
+        Payload::from_static(b"x").strip_prefix_byte(),
+        Some((b'x', Payload::new()))
+    );
+    drop(payload);
+    drop(clone);
+    assert_eq!(body, [1, 2, 3]);
+    assert_eq!(body.into_vec(), [1, 2, 3]);
+}
+
+#[test]
+fn constructors_limits_and_deadlines_cover_every_discriminant() {
+    let limits = PayloadLimits {
+        max_unreliable_payload: 1,
+        max_reliable_message: 2,
+        ..Default::default()
+    };
+    let messages = [
+        OutboundMessage::fast_input(b"x", None),
+        OutboundMessage::fast_snapshot(b"x", None),
+        OutboundMessage::reliable_unordered(b"x"),
+        OutboundMessage::reliable_bulk(b"x"),
+        OutboundMessage::reliable_ordered(b"x"),
+        OutboundMessage::reliable_gameplay(b"x"),
+    ];
+    for (i, mut message) in messages.into_iter().enumerate() {
+        let lane = message.lane;
+        assert_eq!(lane, Lane::ALL[i]);
+        assert_eq!(lane.index(), i);
+        assert_eq!(Lane::from_u8(i as u8), Some(lane));
+        assert_eq!(lane.is_ordered(), i >= 4);
+        assert_eq!(lane.is_reliable(), i >= 2);
+        assert_eq!(message.is_replaceable(), i == 1);
+        message.deadline = Some(Timestamp::ZERO);
+        assert_eq!(
+            validate_outbound_send(limits, message.clone(), Timestamp(1)).unwrap()
+                == OutboundSendDisposition::ExpiredDrop,
+            i < 2
+        );
+        message.payload = Payload::from_static(b"xx");
+        assert_eq!(limits.check_outbound(&message).is_ok(), i >= 2);
+        message.payload = Payload::from_static(b"xxx");
+        assert!(limits.check_outbound(&message).is_err());
+    }
+    for byte in Lane::COUNT as u8..=u8::MAX {
+        assert_eq!(Lane::from_u8(byte), None);
+    }
+}
+
+#[test]
+fn client_and_server_share_payloads_and_report_only_active_sessions() {
+    let mut server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let now = Timestamp(2);
+    let budget = PollBudget::default();
+    let mut events = vec![];
+    let mut received = vec![];
+    assert_eq!(server.active_session_count(), 0);
+    let _ = server.poll(now, &mut events, budget);
+    assert_eq!(ServerTransport::peer_id(&server, id), Some(PeerId(1)));
+    assert_eq!(server.active_session_count(), 1);
+    let _ = client.poll_client(now, &mut received, budget);
+    assert!(matches!(
+        received.as_slice(),
+        [ClientTransportEvent::Connected { .. }]
+    ));
+    let body = Payload::from(vec![1, 2, 3]);
+    for lane in Lane::ALL {
+        ClientTransport::try_send(
+            &mut client,
+            OutboundMessage {
+                lane,
+                payload: body.clone(),
+                deadline: None,
+            },
+            now,
+        )
+        .unwrap();
+        events.clear();
+        let _ = server.poll(now, &mut events, budget);
+        let [TransportEvent::Message(m)] = events.as_slice() else {
+            panic!("missing server message")
+        };
+        assert_eq!(m.lane, lane);
+        assert_eq!(m.payload.as_ptr(), body.as_ptr());
+        server
+            .try_send(
+                id,
+                OutboundMessage {
+                    lane,
+                    payload: m.payload.clone(),
+                    deadline: None,
+                },
+                now,
+            )
+            .unwrap();
+        received.clear();
+        let _ = client.poll_client(now, &mut received, budget);
+        assert!(
+            matches!(received.as_slice(),[ClientTransportEvent::Message{lane:actual,payload,..}] if *actual==lane && payload.as_ptr()==body.as_ptr())
+        );
+    }
+    client.notify_visibility(false);
+    assert!(!client.take_resync_needed());
+    ClientTransport::disconnect(&mut client, DisconnectReason::LocalClose(7));
+    assert_eq!(server.active_session_count(), 0);
+    assert_eq!(ServerTransport::peer_id(&server, id), None);
+}
+
+#[test]
+fn adapters_preserve_budget_handles_and_mux_events() {
+    let mut server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let _other = server.connect_local_client(vec![]);
+    let client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let now = Timestamp(1);
+    let budget = PollBudget::default();
+    let mut events = vec![];
+    let _ = server.poll(now, &mut events, budget);
+    let mut wrapped = ClientAsDriver::new(SingleSessionClient::new(client, id));
+    let local = wrapped.session_id();
+    assert_eq!(local, SessionId::new(1, 1));
+    assert_ne!(id, local);
+    assert!(wrapped.capabilities(id).is_none());
+    let message = OutboundMessage::reliable_gameplay(b"rpc");
+    assert_eq!(
+        wrapped
+            .try_send(id, message.clone(), now)
+            .unwrap_err()
+            .message,
+        message
+    );
+    wrapped.disconnect(id, DisconnectReason::LocalClose(0));
+    let mut mux = TransportMux::new();
+    let key = mux.mount(wrapped);
+    let route = mux.register_outbound_session_for(key, local).unwrap();
+    events.clear();
+    assert!(mux.poll(now, &mut events, ZERO).has_pending_work);
+    assert!(events.is_empty());
+    let _ = mux.poll(now, &mut events, budget);
+    assert!(
+        matches!(events.as_slice(),[TransportEvent::Connected{session,peer_id:None,..}] if *session==route)
+    );
+    assert!(server.set_payload_limits(id, PayloadLimits::default()));
+    server.try_send(id, message.clone(), now).unwrap();
+    events.clear();
+    let _ = mux.poll(now, &mut events, budget);
+    assert!(
+        matches!(events.as_slice(),[TransportEvent::PayloadLimitsChanged{session,..},TransportEvent::Message(m)] if *session==route && m.session==route && m.payload==b"rpc" && m.lane==message.lane)
+    );
+    mux.try_send(route, message, now).unwrap();
+    mux.disconnect(route, DisconnectReason::LocalClose(7));
+    events.clear();
+    let _ = mux.poll(now, &mut events, budget);
+    assert!(
+        matches!(events.as_slice(),[TransportEvent::Disconnected{session,..}] if *session==route)
+    );
+    assert!(mux.payload_limits(route).is_none());
 }

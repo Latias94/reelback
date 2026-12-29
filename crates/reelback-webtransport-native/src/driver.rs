@@ -1,13 +1,12 @@
 //! Native QUIC/WebTransport server and client implementations of `reelback_core::TransportDriver`.
 //!
 //! Enforces ADR-0003:
-//! - Semantic 3-lane isolation (`UnreliableFast` QUIC datagrams, `ReliableBulk` fixed 2..=4
-//!   long-lived multiplexed streams with direct per-slot routing, `ReliableOrdered` single
-//!   long-lived control stream).
+//! - Six semantic lanes share QUIC datagrams, a fixed pool of 2..=4 long-lived streams
+//!   for bulk and unordered messages, and one ordered stream for control and gameplay.
 //! - Zero Double-ARQ (`software_retransmits == 0`).
 //! - Ownership-preserving non-blocking `try_send -> Result<(), RejectedMessage>`.
 //! - Dynamic `PayloadLimits` updates synchronized with QUIC `max_datagram_size()`.
-//! - `AuthHook` handshake gating on Lane 2 with single-deadline timeout and separate handshake vs
+//! - `AuthHook` handshake gating on Lane 4 with single-deadline timeout and separate handshake vs
 //!   authenticated session semaphores.
 //! - Leak-free cancellation on `Drop` via `watch` shutdown signal, `JoinSet`, and RAII conn close.
 
@@ -153,11 +152,7 @@ impl WebTransportConfig {
         TransportCapabilities {
             unreliable: UnreliableCapability::Datagram,
             bulk: BulkCapability::MultiplexedLongStreams,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             encrypted: true,
             native_telemetry: true,
         }
@@ -209,9 +204,9 @@ impl AsyncSessionHandle for SessionHandle {
 
     fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
         match message.lane {
-            Lane::UnreliableFast => Some(&self.lane0_tx),
-            Lane::ReliableOrdered => Some(&self.lane2_tx),
-            Lane::ReliableBulk => {
+            Lane::UnreliableFast | Lane::UnreliableLatest => Some(&self.lane0_tx),
+            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => Some(&self.lane2_tx),
+            Lane::ReliableBulk | Lane::ReliableUnordered => {
                 let count = self.bulk_slot_txs.len();
                 let slot = if count <= 1 || message.payload.len() <= self.preferred_bulk_chunk {
                     0
@@ -325,7 +320,7 @@ pub struct WebTransportClientDriver {
 
 impl WebTransportClientDriver {
     /// Initiates an asynchronous WebTransport connection to `url` (e.g. `"https://127.0.0.1:4433"`),
-    /// presenting `auth_payload` on Lane 2 during handshake and emitting `TransportEvent::Connected`
+    /// presenting `auth_payload` on Lane 4 during handshake and emitting `TransportEvent::Connected`
     /// once the server accepts and the fixed `2..=4` bulk stream pool is established.
     pub fn connect(
         url: String,

@@ -138,6 +138,21 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
             .try_send(self.client_ids[i], m, self.now)
             .unwrap();
     }
+    fn lane_fidelity(&mut self) {
+        for lane in Lane::ALL {
+            self.send(
+                0,
+                OutboundMessage {
+                    lane,
+                    payload: vec![lane as u8].into(),
+                    deadline: None,
+                },
+            );
+            self.until(|h| !messages(&h.incoming).is_empty());
+            assert_eq!(messages(&self.incoming), [(lane, lane as u8)]);
+            self.incoming.clear();
+        }
+    }
     fn deadlines(&mut self) {
         let id = self.client_ids[0];
         let before = self.clients[0]
@@ -376,7 +391,7 @@ fn messages(events: &[TransportEvent]) -> Vec<(Lane, u8)> {
 }
 
 // Inclusive deadline contract: `now == deadline` is still valid; `now > deadline`
-// expires strictly on `Lane::UnreliableFast` and never drops reliable lanes.
+// expires only on the two unreliable lanes.
 #[test]
 fn fast_deadline_is_inclusive_and_expires_strictly_after() {
     let deadline = Timestamp::from_millis(1);
@@ -397,6 +412,7 @@ fn memory() {
     );
     let client = server.connect_local_client(vec![1]);
     let mut h = pair(server, vec![client], |_, _, _| {});
+    h.lane_fidelity();
     h.deadlines();
     h.fast_burst(Pressure::Sender);
     h.mtu(CAP, |s, id, n, _| {
@@ -422,6 +438,7 @@ fn simnet() {
     net.try_connect_pair(&s, &c, LinkProfile::lan(), link)
         .unwrap();
     let mut h = pair(s, vec![c], |_, _, _| {});
+    h.lane_fidelity();
     h.deadlines();
     h.fast_burst(Pressure::Sender);
     h.mtu(CAP, |s, id, n, _| {
@@ -447,6 +464,7 @@ fn gns() {
         })
         .collect();
     let mut h = pair(server, clients, |_, _, _| {});
+    h.lane_fidelity();
     h.deadlines();
     h.fast_burst(Pressure::Shedding(CAP / 2));
     h.mtu(CAP / 2, |_, _, n, _| {
@@ -513,6 +531,7 @@ fn udp_sans_io() {
             clients[usize::from(d.peer == peer(1))].receive_datagram(addr, &d.payload, now);
         }
     });
+    h.lane_fidelity();
     h.deadlines();
     h.fast_burst(Pressure::Shedding(CAP / 2));
     // Force actual PMTU discovery with a full peer quota. Short reverse
@@ -584,6 +603,7 @@ fn webrtc_virtual() {
         })
         .collect();
     let mut h = pair(server, clients, rtc_pump);
+    h.lane_fidelity();
     h.deadlines();
     h.fast_burst(Pressure::Shedding(CAP));
     h.isolate();
@@ -638,7 +658,13 @@ fn browser<const WS: bool>(mut server: BrowserCore<WS>, mut client: BrowserCore<
                     credits -= 1;
                 }
                 let bytes = payload.len();
-                s.push_worker_event(WorkerEvent::Message { lane, payload }, now);
+                s.push_worker_event(
+                    WorkerEvent::Message {
+                        lane,
+                        payload: payload.into_vec(),
+                    },
+                    now,
+                );
                 c.push_worker_event(
                     WorkerEvent::TxAck {
                         lane,
@@ -650,6 +676,7 @@ fn browser<const WS: bool>(mut server: BrowserCore<WS>, mut client: BrowserCore<
             }
         }
     });
+    h.lane_fidelity();
     h.deadlines();
     h.fast_burst(if WS {
         Pressure::Credits
@@ -860,6 +887,7 @@ mod loopback_contracts {
             );
             rt.block_on(interval.tick());
         });
+        h.lane_fidelity();
         h.deadlines();
         h.fast_burst(pressure);
         if matches!(pressure, Pressure::Shedding(_)) {

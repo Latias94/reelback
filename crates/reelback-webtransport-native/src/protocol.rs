@@ -1,4 +1,4 @@
-//! Shared WebTransport three-lane stream-role & length-prefixed framing protocol (ADR-0003).
+//! Shared WebTransport six-lane stream-role & length-prefixed framing protocol (ADR-0003).
 //!
 //! Pure wire codecs live in [`reelback_core::transport_framing::wt`] and are shared
 //! byte-for-byte with `reelback-webtransport-web`. This module adds the async `wtransport`

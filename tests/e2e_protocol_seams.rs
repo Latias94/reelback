@@ -711,7 +711,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 ),
                 Ok(false)
             );
-            cli_deferred_lane0.push(msg.payload);
+            cli_deferred_lane0.push(msg.payload.into_vec());
         }
     }
     assert_eq!(cli_sess.frontier().committed(), None);

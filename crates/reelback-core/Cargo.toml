@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-core"
 readme = "README.md"
-description = "Sans-IO multiplayer timeline, semantic three-lane transport, transactional rollback, and Iris-style shadow replication kernel."
+description = "Sans-IO multiplayer timeline, semantic six-lane transport, transactional rollback, and Iris-style shadow replication kernel."
 
 [package.metadata.docs.rs]
 all-features = true
@@ -21,6 +21,7 @@ parallel = ["std"]
 verim = ["reelback-wire/verim"]
 
 [dependencies]
+bytes = { workspace = true }
 blake3 = { workspace = true }
 reelback-wire = { workspace = true, features = ["alloc"] }
 

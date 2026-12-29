@@ -25,7 +25,7 @@ pub(super) async fn run_server_session(
     let conn = Arc::new(conn);
     let mut conn_guard = CloseConnOnDrop::new(Arc::clone(&conn));
 
-    // Accept Lane 2 Ordered control stream first.
+    // Accept Lane 4 Ordered control stream first.
     let Ok((mut ord_send, mut ord_recv)) =
         handshake_io(deadline, &mut shutdown_rx, conn.accept_bi()).await
     else {

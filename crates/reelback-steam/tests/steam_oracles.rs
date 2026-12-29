@@ -182,6 +182,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
                     assert_eq!(m.payload, b"SPAWN:1");
                     got_ord = true;
                 }
+                lane => panic!("unexpected lane {lane:?}"),
             }
         }
     }

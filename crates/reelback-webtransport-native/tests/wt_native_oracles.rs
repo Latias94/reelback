@@ -218,7 +218,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
             if let TransportEvent::Message(m) = ev
                 && m.lane == Lane::ReliableOrdered
             {
-                received_ord.push(u32::from_le_bytes(m.payload.try_into().unwrap()));
+                received_ord.push(u32::from_le_bytes(m.payload.as_slice().try_into().unwrap()));
             }
         }
         std::thread::yield_now();
@@ -261,7 +261,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
             if let TransportEvent::Message(m) = ev
                 && m.lane == Lane::ReliableBulk
             {
-                received_bulk.push(m.payload);
+                received_bulk.push(m.payload.into_vec());
             }
         }
         std::thread::yield_now();

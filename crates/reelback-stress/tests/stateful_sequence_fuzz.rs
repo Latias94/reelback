@@ -115,6 +115,7 @@ mod udp {
         assert_eq!(limits.max_reliable_message, size);
         assert_eq!(limits.max_unreliable_payload + OVERHEAD, 1200);
         let (mut expected, mut received) = ([vec![], vec![]], [vec![], vec![]]);
+        let arq_windows = [Lane::ReliableOrdered, Lane::ReliableBulk];
         let steps = rng.steps();
         let target = if rng.pick(2) == 0 { 1024 } else { 576 };
         let mut mtu = 1200;
@@ -132,13 +133,15 @@ mod udp {
                 let first = rng.pick(2);
                 for i in [first, 1 - first] {
                     let body = vec![(tick * 2 + i) as u8; len];
-                    let msg = if i == 0 {
-                        OutboundMessage::reliable_ordered(body.clone())
-                    } else {
-                        OutboundMessage::reliable_bulk(body.clone())
+                    // Alternate semantic lanes within each physical ARQ window.
+                    let msg = match (i, tick % 2) {
+                        (0, 0) => OutboundMessage::reliable_ordered(body.clone()),
+                        (0, _) => OutboundMessage::reliable_gameplay(body.clone()),
+                        (_, 0) => OutboundMessage::reliable_bulk(body.clone()),
+                        _ => OutboundMessage::reliable_unordered(body.clone()),
                     };
+                    expected[i].push((msg.lane as u8, body));
                     tx.try_send(sid, msg, now).unwrap();
-                    expected[i].push(body);
                 }
                 tx.try_send(
                     sid,
@@ -196,18 +199,18 @@ mod udp {
             let _ = rx.poll(now, &mut events, budget);
             for e in events {
                 match e {
-                    TransportEvent::Message(m) if m.lane != Lane::UnreliableFast => {
-                        received[usize::from(m.lane == Lane::ReliableBulk)].push(m.payload)
-                    }
+                    TransportEvent::Message(m) if m.lane.is_reliable() => received
+                        [usize::from(!m.lane.is_ordered())]
+                    .push((m.lane as u8, m.payload.into_vec())),
                     TransportEvent::Disconnected { .. } => panic!("{e:?}"),
                     _ => {}
                 }
             }
             healed |= tick >= steps && mtu <= target;
             if healed
-                && tx.telemetry(sid, now).unwrap().lanes[1..]
-                    .iter()
-                    .all(|l| l.queued_messages == 0)
+                && arq_windows.iter().all(|lane| {
+                    tx.telemetry(sid, now).unwrap().lanes[lane.index()].queued_messages == 0
+                })
             {
                 quiet += 1;
                 if quiet == 3 {
@@ -217,7 +220,9 @@ mod udp {
         }
         assert!(healed && mtu <= target, "path did not adapt to {target}");
         assert_eq!(quiet, 3, "failed to drain after healing");
-        for l in &tx.telemetry(sid, now).unwrap().lanes[1..] {
+        let telemetry = tx.telemetry(sid, now).unwrap();
+        for lane in arq_windows {
+            let l = telemetry.lanes[lane.index()];
             assert_eq!(
                 (l.queued_messages, l.queued_bytes, l.unacked_bytes),
                 (0, 0, Some(0))
@@ -399,9 +404,7 @@ mod relay {
         room.verify(&keys);
         let mut owner = room.clients.remove(0);
         let id = owner.session_id().unwrap();
-        owner
-            .driver_mut()
-            .disconnect(id, DisconnectReason::LocalClose(0));
+        TransportDriver::disconnect(owner.driver_mut(), id, DisconnectReason::LocalClose(0));
         room.pump(2, 1 + rng.pick(4));
         room.pump(12, 32);
         assert_ne!(room.server.authority().session_owner(), PeerId(1));

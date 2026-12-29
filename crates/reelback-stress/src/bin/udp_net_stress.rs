@@ -62,8 +62,8 @@ fn ws_config() -> WebSocketConfig {
     }
 }
 
-/// Echoes Lane 0 fast pings and Lane 2 ordered RPCs back to sender; responds to a 4-byte
-/// `BULK` request on Lane 2 with a `requested_bytes` `Lane::ReliableBulk` transfer.
+/// Echoes Lane 0 fast pings and Lane 4 ordered RPCs back to sender; responds to a 4-byte
+/// `BULK` request on Lane 4 with a `requested_bytes` `Lane::ReliableBulk` transfer.
 fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
     let start = Instant::now();
     let now = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
@@ -105,7 +105,8 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
         for ev in &evs {
             if let TransportEvent::Message(msg) = ev {
                 match msg.lane {
-                    Lane::UnreliableFast => {
+                    Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => continue,
+                    Lane::UnreliableFast | Lane::UnreliableLatest => {
                         let _ = udp_srv.try_send(
                             msg.session,
                             OutboundMessage::fast_snapshot(msg.payload.clone(), None),
@@ -131,7 +132,7 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
                         }
                     }
                     Lane::ReliableBulk => {
-                        // Echo checksum marker on Lane 2 when client pushes bulk up to server.
+                        // Echo checksum marker on Lane 4 when client pushes bulk up to server.
                         let sum: u32 = msg
                             .payload
                             .iter()
@@ -358,7 +359,7 @@ fn run_fairness(
             for ev in &evs {
                 if let TransportEvent::Message(m) = ev {
                     match m.lane {
-                        Lane::UnreliableFast if m.payload.len() == 16 => {
+                        Lane::UnreliableLatest if m.payload.len() == 16 => {
                             let sent_us = u64::from_le_bytes(m.payload[8..16].try_into().unwrap());
                             let rtt_ms =
                                 (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
@@ -596,7 +597,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
         for ev in &evs {
             if let TransportEvent::Message(m) = ev {
                 match m.lane {
-                    Lane::UnreliableFast if m.payload.len() == 16 => {
+                    Lane::UnreliableLatest if m.payload.len() == 16 => {
                         let sent_us = u64::from_le_bytes(m.payload[8..16].try_into().unwrap());
                         let rtt_ms = (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
                         fast_rtts_ms.push(rtt_ms);
@@ -605,7 +606,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
                         got_bulk = true;
                     }
                     Lane::ReliableOrdered => {
-                        if let Ok(s) = String::from_utf8(m.payload.clone()) {
+                        if let Ok(s) = String::from_utf8(m.payload.to_vec()) {
                             ordered_rx.push(s);
                         }
                     }
@@ -625,7 +626,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
     let tel = cli.telemetry(sid, now()).expect("telemetry");
     println!("\n=== Gilbert-Elliott Burst Loss + Reorder Stress ===");
     println!(
-        "Bulk 128KiB: {} | Ordered FIFO: {}/64 | Fast Rx: {}/{} | P50={:.2}ms P95={:.2}ms P99={:.2}ms | Retransmits L1={} L2={}",
+        "Bulk 128KiB: {} | Ordered FIFO: {}/64 | Fast Rx: {}/{} | P50={:.2}ms P95={:.2}ms P99={:.2}ms | Retransmits bulk={} ordered={}",
         got_bulk,
         ordered_rx.len(),
         fast_rtts_ms.len(),
@@ -633,8 +634,8 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
         percentile(&fast_rtts_ms, 0.50),
         percentile(&fast_rtts_ms, 0.95),
         percentile(&fast_rtts_ms, 0.99),
-        tel.lanes[1].software_retransmits,
-        tel.lanes[2].software_retransmits
+        tel.lanes[Lane::ReliableBulk.index()].software_retransmits,
+        tel.lanes[Lane::ReliableOrdered.index()].software_retransmits
     );
 
     assert!(
@@ -825,7 +826,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         for ev in &evs {
             if let TransportEvent::Message(m) = ev {
                 match m.lane {
-                    Lane::UnreliableFast if migrated => post_fast_rx += 1,
+                    Lane::UnreliableLatest if migrated => post_fast_rx += 1,
                     Lane::ReliableOrdered => {
                         if m.payload.len() == 12 && &m.payload[..4] == b"BDON" {
                             let len =
@@ -834,7 +835,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
                             assert_eq!(len, NAT_BULK_BYTES);
                             assert_eq!(sum, expected_sum);
                             bulk_acked = true;
-                        } else if let Ok(s) = String::from_utf8(m.payload.clone()) {
+                        } else if let Ok(s) = String::from_utf8(m.payload.to_vec()) {
                             ordered_rx.push(s);
                         }
                     }
@@ -931,6 +932,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                     }
                 }
                 TransportEvent::Message(msg) => match msg.lane {
+                    Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => continue,
                     Lane::ReliableBulk => {
                         let elapsed = requested.expect("unsolicited bulk").elapsed();
                         assert_eq!(msg.payload.len(), BULK, "wrong bulk length");
@@ -952,7 +954,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                         );
                         ordered += 1;
                     }
-                    Lane::UnreliableFast => {
+                    Lane::UnreliableFast | Lane::UnreliableLatest => {
                         let seq = u32::from_le_bytes(
                             msg.payload.as_slice().try_into().expect("invalid probe"),
                         );
@@ -1050,8 +1052,9 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
         metric(tel.queue_delay_us)
     );
     println!(
-        "Client retries | software_retransmits L1={} L2={}",
-        tel.lanes[1].software_retransmits, tel.lanes[2].software_retransmits
+        "Client retries | software_retransmits bulk={} ordered={}",
+        tel.lanes[Lane::ReliableBulk.index()].software_retransmits,
+        tel.lanes[Lane::ReliableOrdered.index()].software_retransmits
     );
     assert!(bulk_time.is_some(), "bulk deadline exceeded");
     assert_eq!(ordered, RPCS, "missing ordered RPCs");

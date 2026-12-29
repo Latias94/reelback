@@ -75,6 +75,7 @@ pub const MAX_AUTH_PAYLOAD_BYTES: usize = 16 * 1024;
 /// WebTransport stream roles, stream frames and unreliable datagrams.
 pub mod wt {
     pub use super::dual_limit::MAX_REASON_BYTES;
+    use crate::Lane;
     use alloc::string::String;
     use alloc::vec::Vec;
     use core::fmt;
@@ -100,6 +101,31 @@ pub mod wt {
     pub const FRAME_TAG_HANDSHAKE_REJECT: u8 = 0x03;
     /// Stream frame tag: application payload frame.
     pub const FRAME_TAG_DATA: u8 = 0x10;
+    /// Unordered application data on a pooled stream.
+    pub const FRAME_TAG_UNORDERED: u8 = 0x11;
+    /// Gameplay data on the long-lived ordered stream.
+    pub const FRAME_TAG_GAMEPLAY: u8 = 0x12;
+    /// Replaceable datagram, with no additional MTU overhead.
+    pub const DATAGRAM_TAG_LATEST: u8 = 0x23;
+
+    /// Select a data tag without opening additional streams.
+    pub const fn stream_data_tag(lane: Lane) -> Option<u8> {
+        match lane {
+            Lane::ReliableBulk | Lane::ReliableOrdered => Some(FRAME_TAG_DATA),
+            Lane::ReliableUnordered => Some(FRAME_TAG_UNORDERED),
+            Lane::ReliableOrderedGameplay => Some(FRAME_TAG_GAMEPLAY),
+            _ => None,
+        }
+    }
+    /// Validate the data tag against the negotiated stream role.
+    pub const fn stream_data_lane(role: Lane, tag: u8) -> Option<Lane> {
+        match (role, tag) {
+            (Lane::ReliableBulk | Lane::ReliableOrdered, FRAME_TAG_DATA) => Some(role),
+            (Lane::ReliableBulk, FRAME_TAG_UNORDERED) => Some(Lane::ReliableUnordered),
+            (Lane::ReliableOrdered, FRAME_TAG_GAMEPLAY) => Some(Lane::ReliableOrderedGameplay),
+            _ => None,
+        }
+    }
 
     /// Datagram tag: application `Lane::UnreliableFast` payload.
     pub const DATAGRAM_TAG_DATA: u8 = 0x20;
@@ -172,7 +198,7 @@ pub mod wt {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DecodedWtDatagram<'a> {
         /// Application `Lane::UnreliableFast` bytes.
-        Data(&'a [u8]),
+        Data(Lane, &'a [u8]),
         /// Keepalive ping sequence number.
         Ping(u64),
         /// Keepalive pong sequence number.
@@ -367,8 +393,20 @@ pub mod wt {
     /// Encodes a `Lane::UnreliableFast` datagram frame.
     #[must_use]
     pub fn encode_datagram_data(payload: &[u8]) -> Vec<u8> {
+        datagram(DATAGRAM_TAG_DATA, payload)
+    }
+    /// Encode an unreliable message preserving its semantic lane.
+    pub fn encode_lane_datagram(lane: Lane, payload: &[u8]) -> Option<Vec<u8>> {
+        let tag = match lane {
+            Lane::UnreliableFast => DATAGRAM_TAG_DATA,
+            Lane::UnreliableLatest => DATAGRAM_TAG_LATEST,
+            _ => return None,
+        };
+        Some(datagram(tag, payload))
+    }
+    fn datagram(tag: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + payload.len());
-        out.push(DATAGRAM_TAG_DATA);
+        out.push(tag);
         out.extend_from_slice(payload);
         out
     }
@@ -384,7 +422,8 @@ pub mod wt {
     pub fn decode_datagram(raw: &[u8]) -> Result<DecodedWtDatagram<'_>, WtProtocolError> {
         let (&tag, rest) = raw.split_first().ok_or(WtProtocolError::MalformedFrame)?;
         match tag {
-            DATAGRAM_TAG_DATA => Ok(DecodedWtDatagram::Data(rest)),
+            DATAGRAM_TAG_DATA => Ok(DecodedWtDatagram::Data(Lane::UnreliableFast, rest)),
+            DATAGRAM_TAG_LATEST => Ok(DecodedWtDatagram::Data(Lane::UnreliableLatest, rest)),
             DATAGRAM_TAG_PING | DATAGRAM_TAG_PONG => {
                 let seq = u64::from_le_bytes(
                     rest.try_into()
@@ -416,8 +455,8 @@ pub mod dual_limit {
             .get(..reason.floor_char_boundary(MAX_REASON_BYTES))
             .unwrap_or_default()
     }
-    /// Current Reelback handshake framing protocol version.
-    pub const PROTOCOL_VERSION: u16 = 1;
+    /// Version 2 prevents legacy lane bytes from being interpreted as different lanes.
+    pub const PROTOCOL_VERSION: u16 = 2;
 
     /// Frame tag: client -> server handshake.
     pub const TAG_HANDSHAKE_REQ: u8 = 0x01;

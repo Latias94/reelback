@@ -20,10 +20,10 @@ pub(crate) fn build_app_outbound_message(lane: Lane, payload: &[u8]) -> Outbound
     let mut framed = Vec::with_capacity(1 + payload.len());
     framed.push(WIRE_TAG_APP_MESSAGE);
     framed.extend_from_slice(payload);
-    match lane {
-        Lane::UnreliableFast => OutboundMessage::fast_input(framed, None),
-        Lane::ReliableBulk => OutboundMessage::reliable_bulk(framed),
-        Lane::ReliableOrdered => OutboundMessage::reliable_ordered(framed),
+    OutboundMessage {
+        lane,
+        payload: framed.into(),
+        deadline: None,
     }
 }
 

@@ -379,11 +379,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         TransportCapabilities {
             unreliable: UnreliableCapability::Datagram,
             bulk: BulkCapability::ReliableOrdered,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             encrypted: true,
             native_telemetry: true,
         }
@@ -574,7 +570,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         &mut self,
         sid: SessionId,
         gns_lane: u16,
-        payload: &[u8],
+        payload: Vec<u8>,
         now: Timestamp,
     ) {
         // Validate inbound frames against the symmetric *negotiated* ceiling (never against a
@@ -587,11 +583,25 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         }) else {
             return;
         };
-        match decode_data_frame(payload, max_unrel, max_rel) {
-            Ok((lane, data)) => {
+        let frame = reelback_core::Payload::from(payload);
+        match decode_data_frame(&frame, max_unrel, max_rel) {
+            Ok((lane, _)) => {
+                let Some(data) = frame.try_slice(GNS_DATA_FRAME_OVERHEAD..frame.len()) else {
+                    self.teardown_session(
+                        sid,
+                        DisconnectReason::TransportFault(12),
+                        true,
+                        false,
+                        true,
+                    );
+                    return;
+                };
                 let expected_gns_lane = match lane {
-                    Lane::UnreliableFast | Lane::ReliableOrdered => 0u16,
-                    Lane::ReliableBulk => 1u16,
+                    Lane::UnreliableFast
+                    | Lane::UnreliableLatest
+                    | Lane::ReliableOrdered
+                    | Lane::ReliableOrderedGameplay => 0u16,
+                    Lane::ReliableBulk | Lane::ReliableUnordered => 1u16,
                 };
                 if gns_lane != expected_gns_lane {
                     self.teardown_session(
@@ -610,7 +620,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     session: sid,
                     lane,
                     received_at: now,
-                    payload: data.to_vec(),
+                    payload: data,
                 }));
             }
             Err(_) => {
@@ -654,7 +664,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     return true;
                 } else if let Some((lane, payload)) = frames.pop_front() {
                     let sid = *sid;
-                    self.deliver_connected_data_frame(sid, lane, &payload, now);
+                    self.deliver_connected_data_frame(sid, lane, payload, now);
                     continue;
                 }
             }
@@ -775,7 +785,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         .get(&sid)
                         .is_some_and(|s| matches!(s.lifecycle, PeerLifecycle::Connected));
                     if is_connected {
-                        self.deliver_connected_data_frame(sid, gns_lane, &payload, now);
+                        self.deliver_connected_data_frame(sid, gns_lane, payload, now);
                         continue;
                     }
 
@@ -1149,8 +1159,11 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             });
         }
         let max_len = match message.lane {
-            Lane::UnreliableFast => sess.limits.max_unreliable_payload,
-            Lane::ReliableBulk | Lane::ReliableOrdered => sess.limits.max_reliable_message,
+            Lane::UnreliableFast | Lane::UnreliableLatest => sess.limits.max_unreliable_payload,
+            Lane::ReliableBulk
+            | Lane::ReliableUnordered
+            | Lane::ReliableOrdered
+            | Lane::ReliableOrderedGameplay => sess.limits.max_reliable_message,
         };
         let OutboundSendDisposition::Send(message) =
             validate_outbound_send(sess.limits, message, now)?
@@ -1169,9 +1182,13 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             });
         };
         let (gns_lane, flags) = match message.lane {
-            Lane::UnreliableFast => (0u16, GnsSendFlags::UNRELIABLE_NO_DELAY),
-            Lane::ReliableBulk => (1u16, GnsSendFlags::RELIABLE),
-            Lane::ReliableOrdered => (0u16, GnsSendFlags::RELIABLE_NO_NAGLE),
+            Lane::UnreliableFast | Lane::UnreliableLatest => {
+                (0u16, GnsSendFlags::UNRELIABLE_NO_DELAY)
+            }
+            Lane::ReliableBulk | Lane::ReliableUnordered => (1u16, GnsSendFlags::RELIABLE),
+            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+                (0u16, GnsSendFlags::RELIABLE_NO_NAGLE)
+            }
         };
         match self
             .backend
@@ -1219,7 +1236,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             .get(&session)
             .filter(|s| matches!(s.lifecycle, PeerLifecycle::Connected))?;
         let quick = self.backend.quick_status(sess.handle);
-        let mut lanes = [LaneTelemetry::default(); 3];
+        let mut lanes = [LaneTelemetry::default(); Lane::COUNT];
         if let Some(q) = quick {
             // `pending_unreliable_bytes` represents unsent local queue depth on Lane 0.
             if let Some(l0) = lanes.get_mut(Lane::UnreliableFast.index()) {
@@ -1227,8 +1244,8 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                 l0.unacked_bytes = None;
                 l0.software_retransmits = 0;
             }
-            // Valve GNS reports connection-wide `pending_reliable_bytes`; attribute once on Lane 2
-            // (`ReliableOrdered`) and keep Lane 1 (`ReliableBulk`) as `None` to avoid double-counting.
+            // Valve GNS reports connection-wide `pending_reliable_bytes`; attribute once on Lane 4
+            // (`ReliableOrdered`) and keep Lane 3 (`ReliableBulk`) as `None` to avoid double-counting.
             if let Some(l1) = lanes.get_mut(Lane::ReliableBulk.index()) {
                 l1.unacked_bytes = None;
                 l1.software_retransmits = 0;

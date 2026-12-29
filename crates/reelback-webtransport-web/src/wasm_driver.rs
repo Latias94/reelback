@@ -126,7 +126,7 @@ impl<const WS: bool> BrowserDriver<WS> {
             if let Some(parsed) = parse_worker_event(&ev.data()) {
                 let ack = match &parsed {
                     WorkerEvent::Message {
-                        lane: Lane::UnreliableFast,
+                        lane: Lane::UnreliableFast | Lane::UnreliableLatest,
                         ..
                     } if !WS => Some("fast_ack"),
                     WorkerEvent::PayloadLimitsChanged { .. } => Some("mtu_ack"),
@@ -263,14 +263,7 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
         if let Some(message) = prepared {
             // Transfer directly without silent drop: if Worker IPC fails, return ownership!
             let remaining_us = self.core.borrow().remaining_us(&message, now);
-            if post_worker_send(
-                &self.worker,
-                message.lane,
-                message.is_replaceable_snapshot,
-                remaining_us,
-                &message.payload,
-            )
-            .is_err()
+            if post_worker_send(&self.worker, message.lane, remaining_us, &message.payload).is_err()
             {
                 self.core.borrow_mut().ipc_failed();
                 self.worker.terminate();
@@ -323,7 +316,6 @@ fn set_prop(obj: &Object, key: &str, val: &JsValue) -> Result<(), WebTransportWe
 fn post_worker_send(
     worker: &Worker,
     lane: Lane,
-    is_replaceable_snapshot: bool,
     remaining_us: Option<u64>,
     payload: &[u8],
 ) -> Result<(), WebTransportWebError> {
@@ -331,11 +323,7 @@ fn post_worker_send(
     let transfer = Array::new();
     set_prop(&obj, "type", &JsValue::from_str("send"))?;
     set_prop(&obj, "lane", &JsValue::from_f64(f64::from(lane as u8)))?;
-    set_prop(
-        &obj,
-        "isReplaceableSnapshot",
-        &JsValue::from_bool(is_replaceable_snapshot),
-    )?;
+
     if let Some(us) = remaining_us {
         set_prop(&obj, "remainingMs", &JsValue::from_f64(us as f64 / 1000.0))?;
         // Window and Worker have different performance time origins.
@@ -471,17 +459,10 @@ fn post_worker_command(
         }
         WorkerCommand::Send {
             lane,
-            is_replaceable_snapshot,
             remaining_us,
             payload,
         } => {
-            return post_worker_send(
-                worker,
-                *lane,
-                *is_replaceable_snapshot,
-                *remaining_us,
-                payload,
-            );
+            return post_worker_send(worker, *lane, *remaining_us, payload);
         }
         WorkerCommand::GrantRxCredit { count } => {
             set_prop(&obj, "type", &JsValue::from_str("rx_credit"))?;
@@ -520,12 +501,7 @@ fn get_u64(obj: &JsValue, key: &str) -> Option<u64> {
 }
 
 fn parse_lane(raw: u64) -> Option<Lane> {
-    match raw {
-        0 => Some(Lane::UnreliableFast),
-        1 => Some(Lane::ReliableBulk),
-        2 => Some(Lane::ReliableOrdered),
-        _ => None,
-    }
+    Lane::from_u8(u8::try_from(raw).ok()?)
 }
 
 fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {

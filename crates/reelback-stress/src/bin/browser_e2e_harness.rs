@@ -61,10 +61,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             driver.disconnect(msg.session, DisconnectReason::AuthRejected(0x5343));
                             continue;
                         }
-                        let reply = match msg.lane {
-                            Lane::UnreliableFast => OutboundMessage::fast_input(msg.payload, None),
-                            Lane::ReliableBulk => OutboundMessage::reliable_bulk(msg.payload),
-                            Lane::ReliableOrdered => OutboundMessage::reliable_ordered(msg.payload),
+                        let reply = OutboundMessage {
+                            lane: msg.lane,
+                            payload: msg.payload,
+                            deadline: None,
                         };
                         driver
                             .try_send(msg.session, reply, now)
