@@ -16,6 +16,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["3d"]
+dim2d = ["2d"]
+dim3d = ["3d"]
 std = [
     "reelback-core/std",
     "verim/std",

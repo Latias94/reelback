@@ -16,19 +16,47 @@
 //!
 //! # Stateful rollback
 //!
-//! Pass state through the extra parameter of the driver's step method. A capture-only
-//! implementation cannot accidentally inherit empty restore, digest, codec or shift hooks.
+//! Local rollback requires only [RollbackState]. Implement [PortableState] for portable
+//! checkpoints and [OriginShiftable] for floating origins. Stateful digests are mandatory.
 //!
 //! ```compile_fail,E0046
-//! use reelback_baryx::{BaryxError, BaryxRollbackExtra};
+//! use reelback_baryx::RollbackState;
 //! struct Incomplete(u32);
-//! impl BaryxRollbackExtra<baryx_3d::Vec3> for Incomplete {
+//! impl RollbackState for Incomplete {
 //!     type Snapshot = u32;
-//!     fn capture(&self, slot: &mut Option<u32>) -> Result<(), BaryxError> {
-//!         *slot = Some(self.0);
-//!         Ok(())
+//!     fn capture(&self) -> u32 { self.0 }
+//!     fn restore(&mut self, snapshot: &u32) { self.0 = *snapshot; }
+//! }
+//! ```
+//!
+//! # Borrowed ECS resources
+//!
+//! ```rust
+//! # #[cfg(feature = "3d")]
+//! # {
+//! use baryx_3d::{World3d, PhysicsError};
+//! use reelback_baryx::{BaryxAdapter3d, BaryxSimDriver, BaryxStep, BeforeFrame,
+//!     Dim3d, RollbackBackend, StepContext};
+//!
+//! struct Driver;
+//! impl BaryxSimDriver<Dim3d> for Driver {
+//!     type Input = ();
+//!     type Effect = ();
+//!     fn step_world(&self, step: &mut BaryxStep<'_, Dim3d>, _: BeforeFrame,
+//!         dt: f32, _: &[()], _: &mut StepContext<'_, ()>) -> Result<(), PhysicsError> {
+//!         step.world_mut().step(dt)
 //!     }
 //! }
+//! let mut adapter = BaryxAdapter3d::new(1.0 / 60.0);
+//! let mut world = World3d::new();
+//! let mut extra = ();
+//! let mut snapshot = None;
+//! let mut backend = adapter.bind_backend(&mut world, &Driver, &mut extra);
+//! backend.capture(&mut snapshot)?;
+//! backend.recycle_slot(&mut snapshot);
+//! assert_eq!(adapter.recycled_pool_len(), 1);
+//! # }
+//! # Ok::<(), reelback_baryx::BaryxError>(())
 //! ```
 //!
 //! # Capacity parity handshake
@@ -79,23 +107,23 @@ pub mod origin;
 
 #[cfg(feature = "3d")]
 mod dim3d;
-#[cfg(feature = "3d")]
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub mod lag_comp;
 
 #[cfg(feature = "2d")]
 mod dim2d;
 
 /// Re-export of `reelback-core` so host crates depending on `reelback-baryx` do not need to add
-/// a redundant direct `reelback-core` dependency just to implement `BaryxSimDriver2d/3d` or drive
+/// a redundant direct `reelback-core` dependency just to implement `BaryxSimDriver` or drive
 /// `BaryxHost2d/3d`.
 pub use reelback_core;
 pub use reelback_core::{
     BeforeFrame, CompletedTick, DeterminismDiagnostics, EntityKey, NetworkEntityId,
-    NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint, QuarantineEntry,
+    NonDestructiveOutcome, NonDestructiveReconcile, PeerId, PortableCheckpoint, QuarantineEntry,
     QuarantineTable, ReconcileKinematics, ReconcileSample, ReconcileThresholds, ReconcileZone,
-    RollbackBackend, StageDigestEntry,
+    RollbackBackend, StageDigestEntry, StepContext,
 };
-#[cfg(feature = "3d")]
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub use reelback_core::{LagCompBackend, LagCompHit, LagCompQuery, LagCompRay};
 
 pub use origin::{
@@ -103,19 +131,23 @@ pub use origin::{
 };
 
 #[cfg(feature = "2d")]
-pub use dim2d::{BaryxHost2d, BaryxSimDriver2d, BaryxSnapshot2d, Dim2d};
+pub use dim2d::{BaryxAdapter2d, BaryxBackendRef2d, BaryxHost2d, BaryxSnapshot2d, Dim2d};
 #[cfg(all(feature = "2d", feature = "character"))]
 pub use dim2d::{reconcile_character_2d, reconcile_character_2d_with_rotation};
 #[cfg(feature = "3d")]
-pub use dim3d::{BaryxHost3d, BaryxSimDriver3d, BaryxSnapshot3d, Dim3d};
+pub use dim3d::{BaryxAdapter3d, BaryxBackendRef3d, BaryxHost3d, BaryxSnapshot3d, Dim3d};
 #[cfg(all(feature = "3d", feature = "character"))]
 pub use dim3d::{reconcile_character_3d, reconcile_character_3d_with_rotation};
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use engine::BaryxDim;
-/// Alternate spelling of the unified trait with its default `Vec3` displacement.
-#[cfg(feature = "3d")]
-pub use host::BaryxRollbackExtra as BaryxRollbackExtra3d;
 #[cfg(any(feature = "2d", feature = "3d"))]
-pub use host::{BaryxHost, BaryxRollbackExtra, BaryxSimDriver, BaryxSnapshot};
+pub use host::{
+    BaryxAdapter, BaryxBackendRef, BaryxHost, BaryxSimDriver, BaryxSnapshot, BaryxStep,
+    OriginShiftable, PortableState, ReconcileContext, RollbackState,
+};
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use lag_comp::{DuplicateVolume, LagCompShape};
+#[cfg(feature = "2d")]
+pub use lag_comp::{LagCompRing2d, LagCompVolume2d};
 #[cfg(feature = "3d")]
-pub use lag_comp::{DuplicateVolume, LagCompRing3d, LagCompVolume3d};
+pub use lag_comp::{LagCompRing3d, LagCompVolume3d};

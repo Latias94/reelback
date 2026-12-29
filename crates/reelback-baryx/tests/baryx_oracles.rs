@@ -5,14 +5,13 @@
 
 #[cfg(feature = "3d")]
 mod tests_3d {
-    use std::collections::BTreeMap;
 
     use baryx_3d::{
-        BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Quat, QueryFilter3d, Ray3d,
-        ReconcilePolicy, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
+        BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Quat, QueryFilter3d, Ray3d, ReconcilePolicy,
+        Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
     };
     use reelback_baryx::{
-        BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d, LagCompRing3d,
+        BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, Dim3d, LagCompRing3d,
         LagCompVolume3d,
     };
     use reelback_core::{
@@ -24,18 +23,19 @@ mod tests_3d {
 
     struct NoopDriver3d;
 
-    impl BaryxSimDriver3d for NoopDriver3d {
+    impl BaryxSimDriver<Dim3d> for NoopDriver3d {
         type Input = u8;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World3d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            _extra: &mut (),
+            step: &mut reelback_baryx::BaryxStep<'_, Dim3d>,
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let world = step.world_mut();
             world.step(dt)
         }
     }
@@ -75,7 +75,7 @@ mod tests_3d {
             Err(BaryxError::DuplicateBody(body))
         );
         assert_eq!(
-            reelback_baryx::BaryxRollbackExtra::<baryx_3d::Vec3>::decode(&mut (), &[1]),
+            reelback_baryx::PortableState::decode_portable(&mut (), &[1]),
             Err(BaryxError::MalformedCheckpointFrame)
         );
     }
@@ -432,6 +432,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [0.0, 0.0, 0.0],
                     half_extents: [1.0, 1.0, 1.0],
+                    owner: None,
                     is_occluder: false,
                 },
                 // Multi-part hitboxes (torso volume_id=0 + head volume_id=1) on SAME entity!
@@ -440,6 +441,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [100_000.0, 1.0, 0.0],
                     half_extents: [0.5, 0.5, 0.5],
+                    owner: None,
                     is_occluder: false,
                 },
                 LagCompVolume3d {
@@ -447,6 +449,7 @@ mod tests_3d {
                     volume_id: 1,
                     center_f64: [100_000.0, 1.8, 0.0],
                     half_extents: [0.25, 0.25, 0.25],
+                    owner: None,
                     is_occluder: false,
                 },
                 LagCompVolume3d {
@@ -454,6 +457,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [99_995.0, 1.5, 4.0],
                     half_extents: [0.5, 2.0, 1.0],
+                    owner: None,
                     is_occluder: true,
                 },
             ],
@@ -504,6 +508,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [0.0, 0.0, 0.0],
                     half_extents: [1.0, 1.0, 1.0],
+                    owner: None,
                     is_occluder: false,
                 },
                 LagCompVolume3d {
@@ -511,6 +516,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [100_000.0, 1.0, 0.0],
                     half_extents: [0.5, 0.5, 0.5],
+                    owner: None,
                     is_occluder: false,
                 },
                 LagCompVolume3d {
@@ -518,6 +524,7 @@ mod tests_3d {
                     volume_id: 1,
                     center_f64: [100_000.0, 1.8, 0.0],
                     half_extents: [0.25, 0.25, 0.25],
+                    owner: None,
                     is_occluder: false,
                 },
                 LagCompVolume3d {
@@ -525,6 +532,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [99_995.0, 1.5, 0.0],
                     half_extents: [0.5, 2.0, 1.0],
+                    owner: None,
                     is_occluder: true,
                 },
             ],
@@ -587,6 +595,7 @@ mod tests_3d {
                     volume_id: 0,
                     center_f64: [10.0, 0.0, 0.0],
                     half_extents: [1.0, 1.0, 1.0],
+                    owner: None,
                     is_occluder: false,
                 }],
             )
@@ -600,6 +609,7 @@ mod tests_3d {
                         volume_id: 0,
                         center_f64: [10.0, 0.0, 0.0],
                         half_extents: [1.0, 1.0, 1.0],
+                        owner: None,
                         is_occluder: false,
                     },
                     LagCompVolume3d {
@@ -607,6 +617,7 @@ mod tests_3d {
                         volume_id: 0,
                         center_f64: [5.0, 0.0, 0.0],
                         half_extents: [1.0, 1.0, 1.0],
+                        owner: None,
                         is_occluder: true,
                     },
                 ],
@@ -653,6 +664,7 @@ mod tests_3d {
                         volume_id: 0,
                         center_f64: [10.0, 0.0, 0.0],
                         half_extents: [1.0, 1.0, 1.0],
+                        owner: None,
                         is_occluder: false,
                     }],
                 )
@@ -681,6 +693,7 @@ mod tests_3d {
                 volume_id: 0,
                 center_f64: [10.0, 0.0, 0.0],
                 half_extents: [1.0, 1.0, 1.0],
+                owner: None,
                 is_occluder: false,
             },
             LagCompVolume3d {
@@ -688,6 +701,7 @@ mod tests_3d {
                 volume_id: 0,
                 center_f64: [10.0, 0.0, 0.0],
                 half_extents: [1.0, 1.0, 1.0],
+                owner: None,
                 is_occluder: true,
             },
         ];
@@ -813,7 +827,6 @@ mod tests_3d {
 
 #[cfg(all(feature = "3d", feature = "character", feature = "vehicle"))]
 mod tests_3d_extensions {
-    use std::collections::BTreeMap;
 
     use baryx_3d::{
         BodyDesc3d, BodyId, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, ReconcilePolicy,
@@ -821,7 +834,7 @@ mod tests_3d_extensions {
     };
     use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
     use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
-    use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+    use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, Dim3d};
     use reelback_core::{
         BeforeFrame, CheckpointDelayPolicy, CompletedTick, DesyncPolicy, DeterminismDiagnostics,
         DeterministicSession, EntityKey, NetworkEntityId, NonDestructiveOutcome, NoopTelemetrySink,
@@ -887,18 +900,19 @@ mod tests_3d_extensions {
     }
 
     struct ArenaStep;
-    impl BaryxSimDriver3d<ArenaState> for ArenaStep {
+    impl BaryxSimDriver<Dim3d, ArenaState> for ArenaStep {
         type Input = ArenaInput;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World3d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            extra: &mut ArenaState,
+            step: &mut reelback_baryx::BaryxStep<'_, Dim3d, ArenaState>,
             frame: BeforeFrame,
             dt: f32,
             inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let (world, extra) = step.parts_mut();
             let p0 = inputs.first().copied().unwrap_or_default();
             let p1 = inputs.get(1).copied().unwrap_or_default();
 
@@ -935,39 +949,98 @@ mod tests_3d_extensions {
             extra.vehicle.register_codec(registry)
         }
     }
-    impl reelback_baryx::BaryxRollbackExtra<Vec3> for ArenaState {
+    impl reelback_baryx::OriginShiftable<Vec3> for ArenaState {
+        fn on_shift_origin(&mut self, delta: Vec3) {
+            self.character.shift_origin(delta).unwrap();
+        }
+    }
+    impl reelback_baryx::RollbackState for ArenaState {
         type Snapshot = Vec<u8>;
-        fn on_shift_origin(&mut self, delta: Vec3) -> Result<(), PhysicsError> {
-            self.character.shift_origin(delta)
+        fn capture(&self) -> Self::Snapshot {
+            let mut bytes = Vec::new();
+            self.character.capture_state(&mut bytes);
+            bytes
         }
-        fn capture(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
-            let buf = slot.get_or_insert_with(Vec::new);
-            self.character.capture_state(buf);
-            Ok(())
+        fn restore(&mut self, snapshot: &Self::Snapshot) {
+            self.character.restore_state(snapshot).unwrap();
         }
-
-        fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {
-            self.character.restore_state(snapshot)
-        }
-
-        fn digest(&self) -> Option<[u8; 32]> {
+        fn digest(&self) -> [u8; 32] {
             let mut raw = Vec::new();
             self.character.capture_state(&mut raw);
             let mut h = blake3::Hasher::new();
             h.update(b"arena.char_full.v1");
             h.update(&raw);
-            Some(*h.finalize().as_bytes())
+            *h.finalize().as_bytes()
         }
-
-        fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+    }
+    impl reelback_baryx::PortableState for ArenaState {
+        fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
             self.character.capture_state(out);
             Ok(())
         }
 
-        fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+        fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
             self.character.restore_state(bytes)?;
             Ok(())
         }
+    }
+
+    #[test]
+    fn controllers_in_extra_share_the_world_origin_and_policy() {
+        use reelback_baryx::ReconcileKinematics;
+        let mut world = World3d::new();
+        let key = EntityKey::new(NetworkEntityId::new(17).unwrap(), 0);
+        let (state, chassis) = ArenaState::setup(&mut world, key);
+        let mut host = BaryxHost3d::with_extra(world, ArenaStep, state, 1. / 60.);
+        host.bind_existing_body(key, chassis).unwrap();
+        host.shift_origin(Vec3::X * 100_000.).unwrap();
+        let policy = ReconcilePolicy {
+            position_snap_threshold: 0.5,
+            ..Default::default()
+        };
+        let wheels = [baryx_vehicle::WheelCorrection3d {
+            spin_angle: 0.,
+            angular_velocity: 0.,
+            compression: 0.,
+        }; 4];
+        for (x, escalate, expected) in [
+            (0., false, NonDestructiveOutcome::Teleported),
+            (0.001, true, NonDestructiveOutcome::SkippedNoOp),
+            (
+                0.123,
+                true,
+                NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body: false },
+            ),
+            (2., true, NonDestructiveOutcome::RequiresHardRollback),
+        ] {
+            host.set_reconcile_policy(policy, 0.01, 0., 0., escalate)
+                .unwrap();
+            let target = ReconcileKinematics {
+                position: [100_000. + x, 1., 0.],
+                rotation: [0., 0., 0., 1.],
+                linear_velocity: [0.; 3],
+                angular_velocity: [0.; 3],
+                authoritative_sleeping: false,
+            };
+            host.with_reconcile_context(|ctx| {
+                assert_eq!(ctx.origin.epoch(), 1);
+                assert_eq!(ctx.policy.position_snap_threshold, 0.5);
+                assert_eq!(
+                    ctx.adapter
+                        .reconcile_vehicle(ctx.world, &mut ctx.extra.vehicle, &target, &wheels)
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    ctx.adapter
+                        .reconcile_character(&mut ctx.extra.character, &target)
+                        .unwrap(),
+                    expected
+                );
+            });
+        }
+        assert_eq!(host.world().body_transform(chassis).unwrap().p.x, 0.123);
+        assert_eq!(host.extra().character.position().x, 0.123);
     }
 
     #[test]
@@ -1152,10 +1225,9 @@ mod tests_3d_extensions {
 
 #[cfg(feature = "2d")]
 mod tests_2d {
-    use std::collections::BTreeMap;
 
-    use baryx_2d::{BodyDesc2d, BodyId, Box2d, PhysicsError, Shape2d, ShapeDesc2d, Vec2, World2d};
-    use reelback_baryx::{BaryxError, BaryxHost2d, BaryxSimDriver2d};
+    use baryx_2d::{BodyDesc2d, Box2d, PhysicsError, Shape2d, ShapeDesc2d, Vec2, World2d};
+    use reelback_baryx::{BaryxError, BaryxHost2d, BaryxSimDriver, Dim2d};
     use reelback_core::{
         BeforeFrame, CompletedTick, EntityKey, NetworkEntityId, NonDestructiveOutcome,
         NonDestructiveReconcile, PortableCheckpoint, ReconcileKinematics, RollbackBackend,
@@ -1164,25 +1236,26 @@ mod tests_2d {
     #[test]
     fn reject_unhandled_extra() {
         assert_eq!(
-            reelback_baryx::BaryxRollbackExtra::<baryx_2d::Vec2>::decode(&mut (), &[1]),
+            reelback_baryx::PortableState::decode_portable(&mut (), &[1]),
             Err(reelback_baryx::BaryxError::MalformedCheckpointFrame)
         );
     }
 
     struct SimpleDriver2d;
 
-    impl BaryxSimDriver2d for SimpleDriver2d {
+    impl BaryxSimDriver<Dim2d> for SimpleDriver2d {
         type Input = i8;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World2d,
-            entities: &BTreeMap<EntityKey, BodyId>,
-            _extra: &mut (),
+            step: &mut reelback_baryx::BaryxStep<'_, Dim2d>,
             _frame: BeforeFrame,
             dt: f32,
             inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let (world, entities) = step.world_and_entities();
             let fx = f32::from(inputs.first().copied().unwrap_or(0)) * 2.0;
             for &id in entities.values() {
                 if world.is_body_enabled(id).unwrap_or(false) {
@@ -1384,4 +1457,72 @@ mod tests_2d_character {
             NonDestructiveOutcome::Teleported
         );
     }
+}
+
+#[cfg(all(feature = "2d", feature = "character"))]
+#[test]
+fn planar_character_and_body_share_global_kinematics() {
+    use baryx_2d::{BodyDesc2d, PhysicsError, Vec2, World2d};
+    use baryx_character::{CharacterSettings2d, CharacterVirtual2d};
+    use reelback_baryx::*;
+    struct Driver;
+    impl BaryxSimDriver<Dim2d> for Driver {
+        type Input = ();
+        type Effect = ();
+        fn step_world(
+            &self,
+            step: &mut BaryxStep<'_, Dim2d>,
+            _: BeforeFrame,
+            dt: f32,
+            _: &[()],
+            _: &mut StepContext<'_, ()>,
+        ) -> Result<(), PhysicsError> {
+            step.world_mut().step_default(dt)
+        }
+    }
+    let mut host = BaryxHost2d::new(World2d::new(), Driver, 1. / 60.);
+    host.shift_origin(Vec2::X * 100_000.).unwrap();
+    host.set_reconcile_policy(
+        baryx_2d::ReconcilePolicy {
+            position_snap_threshold: 1.,
+            rotation_snap_threshold: 1.,
+            ..Default::default()
+        },
+        0.001,
+        0.001,
+        0.001,
+        true,
+    )
+    .unwrap();
+    let key = EntityKey::new(NetworkEntityId::new(2).unwrap(), 0);
+    let id = host
+        .create_replicated_body(key, BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    let mut character =
+        CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO).unwrap();
+    let mut target = ReconcileKinematics::from_2d([100_000.123, 0.], 0.2, [1., 0.], 0., false);
+    let soft = host.reconcile_entity(key, &target).unwrap();
+    assert!(matches!(
+        soft,
+        NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+    assert_eq!(
+        host.reconcile_character(&mut character, &target).unwrap(),
+        soft
+    );
+    let pose = host.world().body_transform(id).unwrap();
+    assert_eq!(pose.p.x, 0.123);
+    assert_eq!(character.position(), pose.p);
+    assert_eq!(character.rotation(), pose.q);
+    assert_eq!(character.linear_velocity(), Vec2::X);
+    assert_eq!(
+        host.reconcile_character(&mut character, &target).unwrap(),
+        NonDestructiveOutcome::SkippedNoOp
+    );
+    target.position[0] += 2.;
+    assert_eq!(
+        host.reconcile_character(&mut character, &target).unwrap(),
+        NonDestructiveOutcome::RequiresHardRollback
+    );
+    assert_eq!(character.position(), pose.p);
 }
