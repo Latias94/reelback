@@ -1021,3 +1021,36 @@ fn one_way_clocks_cannot_stall_and_new_limiting_peer_keeps_its_sample() {
     assert_eq!(arena.pacing().speed_permille, 996);
     assert_eq!(arena.update_pacing(Timestamp(100_000)).speed_permille, 996);
 }
+
+#[test]
+fn rematch_before_poll_does_not_resurrect_closed_peer() {
+    let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let mut w = World::default();
+    let mut arena = room(server, 0, &mut w);
+    // Bind BEFORE polling so `TransportEvent::Connected(id)` is still queued in the driver.
+    arena.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    // Same seed (`42`) triggers rematch epoch collision and closes `id` with `LocalClose(409)`.
+    arena.reinitialize_with_seed(&mut w, 42).unwrap();
+    let mut events = vec![];
+    let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            ArenaRoomEvent::PeerDisconnected {
+                session_id,
+                player_slot: Some(PlayerSlot(1)),
+                reason: DisconnectReason::LocalClose(409),
+                ..
+            } if *session_id == id
+        )),
+        "expected LocalClose(409) disconnect event: {events:?}"
+    );
+    assert!(
+        !events.iter().any(
+            |e| matches!(e, ArenaRoomEvent::PeerConnected { session_id, .. } if *session_id == id)
+        ),
+        "stale driver Connected must not resurrect already-closed session: {events:?}"
+    );
+}

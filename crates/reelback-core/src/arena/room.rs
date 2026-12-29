@@ -133,6 +133,7 @@ pub struct ArenaRoom<D, S, I, E = (), P = RepeatLastInputPredictor, T = NoopTele
 
     telemetry: T,
     peers: BTreeMap<SessionId, PeerState<I>>,
+    closing_sessions: VecDeque<SessionId>,
     deferred: Vec<ArenaRoomEvent>,
     encoded: EncodedInputRing,
     needs_backfill: bool,
@@ -214,6 +215,7 @@ where
 
             telemetry,
             peers: BTreeMap::new(),
+            closing_sessions: VecDeque::new(),
             deferred: Vec::new(),
 
             live: Vec::new(),
@@ -371,6 +373,7 @@ where
         if was_initialized && epoch == self.timeline_epoch() {
             while let Some((&id, _)) = self.peers.first_key_value() {
                 let reason = DisconnectReason::LocalClose(409);
+                self.record_closing(id);
                 self.driver.disconnect(id, reason);
                 self.disconnected(id, reason, false, &mut closed);
             }
@@ -569,6 +572,7 @@ where
     ) -> Result<(), ArenaRoomError> {
         let player_idx = usize::from(slot);
         let cfg = self.session.config();
+        self.closing_sessions.retain(|&id| id != session_id);
         if let Some(PeerState::Bound(peer)) = self.peers.get(&session_id) {
             return if peer.player == player_idx {
                 Ok(())
@@ -689,8 +693,18 @@ where
             reason,
         });
     }
+    fn record_closing(&mut self, id: SessionId) {
+        const MAX_CLOSING_SESSIONS: usize = 64;
+        if !self.closing_sessions.contains(&id) {
+            if self.closing_sessions.len() >= MAX_CLOSING_SESSIONS {
+                self.closing_sessions.pop_front();
+            }
+            self.closing_sessions.push_back(id);
+        }
+    }
     fn protocol_fault(&mut self, id: SessionId, code: u16, out: &mut Vec<ArenaRoomEvent>) {
         let reason = DisconnectReason::TransportFault(code);
+        self.record_closing(id);
         self.driver.disconnect(id, reason);
         self.disconnected(id, reason, true, out);
     }
@@ -715,6 +729,9 @@ where
                     limits,
                     ..
                 } => {
+                    if self.closing_sessions.contains(&session) {
+                        continue;
+                    }
                     match self
                         .peers
                         .entry(session)
@@ -735,6 +752,9 @@ where
                     });
                 }
                 TransportEvent::PayloadLimitsChanged { session, limits } => {
+                    if self.closing_sessions.contains(&session) {
+                        continue;
+                    }
                     match self.peers.get_mut(&session) {
                         Some(PeerState::Bound(peer))
                             if peer.limits.is_none_or(|l| limits.revision >= l.revision) =>
@@ -750,6 +770,7 @@ where
                     }
                 }
                 TransportEvent::Disconnected { session, reason } => {
+                    self.closing_sessions.retain(|&id| id != session);
                     self.disconnected(session, reason, true, out);
                 }
                 TransportEvent::Message(mut m)

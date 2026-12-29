@@ -744,7 +744,29 @@ mod arena {
                 assert_eq!(p.room.peer_ack(id).is_none(), initialized);
             }
             if initialized {
-                for p in &mut g.players {
+                for (p, id) in g.players.iter_mut().zip(ids) {
+                    let mut closed = vec![];
+                    let _ = p
+                        .room
+                        .poll(Timestamp::ZERO, PollBudget::default(), &mut closed);
+                    assert!(
+                        closed.iter().any(|e| matches!(
+                            e,
+                            ArenaRoomEvent::PeerDisconnected {
+                                session_id,
+                                reason: DisconnectReason::LocalClose(409),
+                                ..
+                            } if *session_id == id
+                        )),
+                        "rematch epoch collision must emit PeerDisconnected(LocalClose(409)): {closed:?}"
+                    );
+                    assert!(
+                        !closed.iter().any(|e| matches!(
+                            e,
+                            ArenaRoomEvent::PeerConnected { session_id, .. } if *session_id == id
+                        )),
+                        "stale driver Connected must not resurrect closed rematch session: {closed:?}"
+                    );
                     p.room.driver_mut().net = network.create_endpoint();
                 }
                 bind(&mut g.players, &network, reliable, 0, 1);
