@@ -954,6 +954,7 @@ impl AuthHook for SequentialAuthHook {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MuxRoute {
     driver_idx: usize,
+    driver_generation: u32,
     local_session: SessionId,
     mux_generation: u32,
 }
@@ -996,12 +997,13 @@ impl MuxIdentity {
     }
 }
 
-/// Driver handle scoped to the originating multiplexer.
+/// Driver handle scoped to the originating multiplexer and slot generation.
 /// Clone the key for repeated use on targets without pointer-width atomics.
 #[derive(Debug)]
 pub struct DriverKey<D> {
     mux: MuxIdentity,
     index: usize,
+    generation: u32,
     marker: core::marker::PhantomData<fn() -> D>,
 }
 #[cfg(target_has_atomic = "ptr")]
@@ -1016,18 +1018,39 @@ impl<D> Clone for DriverKey<D> {
         Self {
             mux: self.mux.clone(),
             index: self.index,
+            generation: self.generation,
             marker: core::marker::PhantomData,
         }
     }
 }
-trait TypedDriver: TransportDriver + core::any::Any {}
-impl<D: TransportDriver + 'static> TypedDriver for D {}
+trait TypedDriver: TransportDriver + core::any::Any {
+    fn as_any(&self) -> &dyn core::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any;
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any>;
+}
+impl<D: TransportDriver + 'static> TypedDriver for D {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+        self
+    }
+}
+struct DriverSlot {
+    generation: u32,
+    driver: Option<Box<dyn TypedDriver>>,
+}
 /// Multiplexes heterogeneous [`TransportDriver`] instances (e.g., Memory + WebTransport + Steam)
-/// into one unified generational [`SessionId`] namespace (ADR-0003).
+/// into one unified generational [`SessionId`] namespace with O(1) slot mount/unmount (ADR-0003).
 #[derive(Default)]
 pub struct TransportMux {
     identity: Option<MuxIdentity>,
-    drivers: Vec<Box<dyn TypedDriver>>,
+    drivers: Vec<DriverSlot>,
+    free_slots: Vec<usize>,
+    active_driver_count: usize,
     routes: BTreeMap<u32, MuxRoute>,
     reverse: BTreeMap<(usize, SessionId), SessionId>,
     id_alloc: SessionIdAllocator,
@@ -1042,6 +1065,8 @@ impl TransportMux {
         Self {
             identity: None,
             drivers: Vec::new(),
+            free_slots: Vec::new(),
+            active_driver_count: 0,
             routes: BTreeMap::new(),
             reverse: BTreeMap::new(),
             id_alloc: SessionIdAllocator::new(),
@@ -1050,24 +1075,106 @@ impl TransportMux {
         }
     }
 
-    /// Mounts a driver and retains its concrete type for later host access.
+    /// Number of currently mounted drivers.
+    #[must_use]
+    pub const fn driver_count(&self) -> usize {
+        self.active_driver_count
+    }
+
+    /// Mounts a driver in an O(1) generational slot and retains its concrete type for host access.
     pub fn mount<D: TransportDriver + 'static>(&mut self, driver: D) -> DriverKey<D> {
         let identity = self.identity.get_or_insert_with(MuxIdentity::new);
-        let index = self.drivers.len();
-        self.drivers.push(Box::new(driver));
+        let boxed: Box<dyn TypedDriver> = Box::new(driver);
+        let (index, generation) = if let Some(slot_idx) = self.free_slots.pop()
+            && let Some(slot) = self.drivers.get_mut(slot_idx)
+        {
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.driver = Some(boxed);
+            (slot_idx, slot.generation)
+        } else {
+            let index = self.drivers.len();
+            self.drivers.push(DriverSlot {
+                generation: 1,
+                driver: Some(boxed),
+            });
+            (index, 1)
+        };
+        self.active_driver_count = self.active_driver_count.saturating_add(1);
         DriverKey {
             #[cfg(target_has_atomic = "ptr")]
             mux: *identity,
             #[cfg(not(target_has_atomic = "ptr"))]
             mux: identity.clone(),
             index,
+            generation,
             marker: core::marker::PhantomData,
         }
     }
+
+    /// Unmounts a previously mounted driver, disconnects every live session belonging to it,
+    /// appends synthetic [`TransportEvent::Disconnected`] notifications to `disconnects`, and
+    /// returns the concrete driver instance. Returns `None` for a foreign, stale, or wrong-type key.
+    pub fn unmount<D: TransportDriver + 'static>(
+        &mut self,
+        key: DriverKey<D>,
+        reason: DisconnectReason,
+        disconnects: &mut Vec<TransportEvent>,
+    ) -> Option<D> {
+        if !self.owns_key(&key) {
+            return None;
+        }
+        {
+            let slot = self.drivers.get(key.index)?;
+            if slot.generation != key.generation {
+                return None;
+            }
+            let driver = slot.driver.as_deref()?;
+            if !driver.as_any().is::<D>() {
+                return None;
+            }
+        }
+        let mut removed_sessions: Vec<(SessionId, SessionId)> = Vec::new();
+        let range =
+            (key.index, SessionId::new(0, 0))..=(key.index, SessionId::new(u32::MAX, u32::MAX));
+        for (&(_, local_session), &mux_id) in self.reverse.range(range) {
+            removed_sessions.push((local_session, mux_id));
+        }
+        let slot = self.drivers.get_mut(key.index)?;
+        let mut boxed = slot.driver.take()?;
+        self.active_driver_count = self.active_driver_count.saturating_sub(1);
+        self.free_slots.push(key.index);
+        for (local_session, mux_id) in removed_sessions {
+            self.reverse.remove(&(key.index, local_session));
+            self.routes.remove(&mux_id.index);
+            boxed.disconnect(local_session, reason);
+            disconnects.push(TransportEvent::Disconnected {
+                session: mux_id,
+                reason,
+            });
+        }
+        boxed.into_any().downcast::<D>().ok().map(|d| *d)
+    }
+
     fn owns_key<D>(&self, key: &DriverKey<D>) -> bool {
         self.identity
             .as_ref()
             .is_some_and(|id| id.matches(&key.mux))
+    }
+
+    fn slot_driver(&self, index: usize, generation: u32) -> Option<&dyn TypedDriver> {
+        let slot = self.drivers.get(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.driver.as_deref()
+    }
+
+    fn slot_driver_mut(&mut self, index: usize, generation: u32) -> Option<&mut dyn TypedDriver> {
+        let slot = self.drivers.get_mut(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.driver.as_deref_mut()
     }
 
     /// Resolves a handle issued by this mux.
@@ -1076,59 +1183,65 @@ impl TransportMux {
         if !self.owns_key(&key) {
             return None;
         }
-        let driver = self.drivers.get(key.index)?;
-        (driver.as_ref() as &dyn core::any::Any).downcast_ref()
+        let driver = self.slot_driver(key.index, key.generation)?;
+        driver.as_any().downcast_ref()
     }
     /// Mutably borrows a mounted driver without invalidating its routes.
     pub fn driver_mut<D: 'static>(&mut self, key: DriverKey<D>) -> Option<&mut D> {
         if !self.owns_key(&key) {
             return None;
         }
-        let driver = self.drivers.get_mut(key.index)?;
-        (driver.as_mut() as &mut dyn core::any::Any).downcast_mut()
+        let driver = self.slot_driver_mut(key.index, key.generation)?;
+        driver.as_any_mut().downcast_mut()
     }
     /// Binds an outbound route before connection so an early disconnect reaches the host.
-    /// Returns None for a foreign key or a driver of the wrong type.
+    /// Returns None for a foreign, stale, or wrong-type key.
     pub fn register_outbound_session_for<D: TransportDriver + 'static>(
         &mut self,
         key: DriverKey<D>,
         local_session: SessionId,
     ) -> Option<SessionId> {
         let index = key.index;
+        let generation = key.generation;
         self.driver(key)?;
-        Some(self.get_or_bind_route(index, local_session))
+        Some(self.get_or_bind_route(index, generation, local_session))
     }
 
-    /// Polls all mounted drivers in round-robin order so busy drivers never starve sibling drivers,
-    /// translating driver-local session handles into mux `SessionId`s while preserving 0-byte
-    /// control event progress even when `remaining.max_bytes == 0`.
+    /// Polls all mounted drivers in fair round-robin order so busy drivers never starve sibling
+    /// drivers, translating driver-local session handles into mux `SessionId`s while preserving
+    /// 0-byte control event progress even when `remaining.max_bytes == 0`.
     pub fn poll(
         &mut self,
         now: Timestamp,
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let driver_count = self.drivers.len();
-        if driver_count == 0 {
+        let slot_count = self.drivers.len();
+        if self.active_driver_count == 0 || slot_count == 0 {
             return PollOutcome::default();
         }
         let mut combined = PollOutcome::default();
         let mut tracker = PollBudgetTracker::new(budget);
         let mut scratch = core::mem::take(&mut self.poll_scratch);
-        let start = self.poll_cursor % driver_count;
-        self.poll_cursor = (start + 1) % driver_count;
+        let start = self.poll_cursor % slot_count;
+        let mut next_cursor = (start + 1) % slot_count;
 
-        for offset in 0..driver_count {
-            let driver_idx = (start + offset) % driver_count;
+        for offset in 0..slot_count {
+            let driver_idx = (start + offset) % slot_count;
+            let Some(slot) = self.drivers.get_mut(driver_idx) else {
+                continue;
+            };
+            let driver_generation = slot.generation;
+            let Some(driver) = slot.driver.as_deref_mut() else {
+                continue;
+            };
             if tracker.events_exhausted() {
                 combined.has_pending_work = true;
+                next_cursor = driver_idx;
                 break;
             }
             let remaining = tracker.remaining();
             scratch.clear();
-            let Some(driver) = self.drivers.get_mut(driver_idx) else {
-                continue;
-            };
             let mut outcome = driver.poll(now, &mut scratch, remaining);
             // Only report `blocked_event_min_bytes` when the blocked event strictly exceeds the
             // caller's full `budget.max_bytes` (not merely the shrunken per-driver remainder).
@@ -1145,7 +1258,7 @@ impl TransportMux {
                         capabilities,
                         limits,
                     } => {
-                        let mux_id = self.get_or_bind_route(driver_idx, session);
+                        let mux_id = self.get_or_bind_route(driver_idx, driver_generation, session);
                         tracker.record_emitted(0);
                         events.push(TransportEvent::Connected {
                             session: mux_id,
@@ -1184,6 +1297,7 @@ impl TransportMux {
             }
         }
 
+        self.poll_cursor = next_cursor;
         self.poll_scratch = scratch;
         combined
     }
@@ -1207,7 +1321,7 @@ impl TransportMux {
                 error: SendError::NotConnected,
             });
         }
-        let Some(driver) = self.drivers.get_mut(route.driver_idx) else {
+        let Some(driver) = self.slot_driver_mut(route.driver_idx, route.driver_generation) else {
             return Err(RejectedMessage {
                 message,
                 error: SendError::Closed,
@@ -1223,8 +1337,7 @@ impl TransportMux {
         if route.mux_generation != session.generation {
             return None;
         }
-        self.drivers
-            .get(route.driver_idx)?
+        self.slot_driver(route.driver_idx, route.driver_generation)?
             .payload_limits(route.local_session)
     }
 
@@ -1235,8 +1348,7 @@ impl TransportMux {
         if route.mux_generation != session.generation {
             return None;
         }
-        self.drivers
-            .get(route.driver_idx)?
+        self.slot_driver(route.driver_idx, route.driver_generation)?
             .capabilities(route.local_session)
     }
 
@@ -1247,15 +1359,16 @@ impl TransportMux {
         if route.mux_generation != session.generation {
             return None;
         }
-        self.drivers
-            .get(route.driver_idx)?
+        self.slot_driver(route.driver_idx, route.driver_generation)?
             .telemetry(route.local_session, now)
     }
 
     /// Flushes all mounted drivers.
     pub fn flush(&mut self, now: Timestamp) {
-        for d in &mut self.drivers {
-            d.flush(now);
+        for slot in &mut self.drivers {
+            if let Some(d) = slot.driver.as_deref_mut() {
+                d.flush(now);
+            }
         }
     }
 
@@ -1263,13 +1376,18 @@ impl TransportMux {
     pub fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         if let Some(&route) = self.routes.get(&session.index)
             && route.mux_generation == session.generation
-            && let Some(driver) = self.drivers.get_mut(route.driver_idx)
+            && let Some(driver) = self.slot_driver_mut(route.driver_idx, route.driver_generation)
         {
             driver.disconnect(route.local_session, reason);
         }
     }
 
-    fn get_or_bind_route(&mut self, driver_idx: usize, local_session: SessionId) -> SessionId {
+    fn get_or_bind_route(
+        &mut self,
+        driver_idx: usize,
+        driver_generation: u32,
+        local_session: SessionId,
+    ) -> SessionId {
         if let Some(&existing) = self.reverse.get(&(driver_idx, local_session)) {
             return existing;
         }
@@ -1284,6 +1402,7 @@ impl TransportMux {
             mux_id.index,
             MuxRoute {
                 driver_idx,
+                driver_generation,
                 local_session,
                 mux_generation: mux_id.generation,
             },

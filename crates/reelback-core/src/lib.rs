@@ -126,8 +126,9 @@ mod room_runtime_oracles;
 
 pub mod bulk;
 pub use bulk::{
-    BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig, BulkSenderConfig,
-    CompletedBulkTransfer,
+    BULK_INTERVAL_OVERHEAD_BYTES, BulkChunkSender, BulkDriveOutcome, BulkError, BulkManagerConfig,
+    BulkReassembler, BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager,
+    CompletedBulkTransfer, MAX_BULK_DISJOINT_RANGES, decode_tagged_bulk, encode_tagged_bulk,
 };
 pub mod diagnostics;
 pub mod fallback;
@@ -151,8 +152,8 @@ pub use diagnostics::{
     TelemetryEvent, TelemetrySink,
 };
 pub use fallback::{
-    CandidateSpec, FallbackConfigError, FallbackStopReason, FallbackTransportDriver,
-    ReconnectPolicy,
+    BoxedTransportFactory, CandidateSpec, DEFAULT_STAGGER_DELAY_US, FallbackConfigError,
+    FallbackStopReason, FallbackTransportDriver, ReconnectPolicy, TransportFactory,
 };
 pub use identity::{
     AuthorityBinding, EffectId, EntityKey, NetworkEntityId, PeerId, ScopeId, SessionEntitySlot,

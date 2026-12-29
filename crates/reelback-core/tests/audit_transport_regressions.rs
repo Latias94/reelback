@@ -1,9 +1,10 @@
 //! Transport regressions exercised through the public driver contract.
 use reelback_core::{
-    BoundedEventQueue, CandidateSpec, DisconnectReason, FallbackStopReason,
-    FallbackTransportDriver, InMemoryConfig, InMemoryServerDriver, InboundMessage, Lane,
-    OutboundMessage, PayloadLimits, PollBudget, ReconnectPolicy, SendError, SequentialAuthHook,
-    SessionId, Timestamp, TransportDriver, TransportEvent, UnreliableCapability,
+    BoundedEventQueue, CandidateSpec, ClientTransport, ClientTransportEvent, DisconnectReason,
+    FallbackStopReason, FallbackTransportDriver, InMemoryConfig, InMemoryServerDriver,
+    InboundMessage, Lane, OutboundMessage, PayloadLimits, PollBudget, ReconnectPolicy, SendError,
+    SequentialAuthHook, SessionId, Timestamp, TransportDriver, TransportEvent,
+    UnreliableCapability,
 };
 
 const NOW: Timestamp = Timestamp::ZERO;
@@ -73,14 +74,18 @@ fn reliable_retry_past_deadline_delivers_on_both_lanes() {
         OutboundMessage::reliable_bulk(vec![2]),
     ] {
         msg.deadline = Some(END);
-        client
-            .try_send(id, OutboundMessage::fast_input(vec![0], Some(END)), END)
-            .unwrap();
-        let rejected = client.try_send(id, msg.clone(), END).unwrap_err();
+        TransportDriver::try_send(
+            &mut client,
+            id,
+            OutboundMessage::fast_input(vec![0], Some(END)),
+            END,
+        )
+        .unwrap();
+        let rejected = TransportDriver::try_send(&mut client, id, msg.clone(), END).unwrap_err();
         assert_eq!(rejected.error, SendError::WouldBlock);
         let _ = srv.poll(END, &mut vec![], PollBudget::default());
         let late = Timestamp(1001);
-        client.try_send(id, rejected.message, late).unwrap();
+        TransportDriver::try_send(&mut client, id, rejected.message, late).unwrap();
         let mut out = vec![];
         let _ = srv.poll(late, &mut out, PollBudget::default());
         assert!(
@@ -96,13 +101,14 @@ fn oversized_head_reports_size_without_anchoring_round_robin() {
     let _ = srv.poll(NOW, &mut vec![], PollBudget::default());
     for (client, n) in &mut clients {
         for _ in 0..6 {
-            client
-                .try_send(
-                    client.session_id(),
-                    OutboundMessage::reliable_ordered(vec![0; *n]),
-                    NOW,
-                )
-                .unwrap();
+            let sid = client.session_id();
+            TransportDriver::try_send(
+                client,
+                sid,
+                OutboundMessage::reliable_ordered(vec![0; *n]),
+                NOW,
+            )
+            .unwrap();
         }
     }
     for len in [8, 60].into_iter().cycle().take(12) {
@@ -174,7 +180,7 @@ fn datagram_capability_tracks_limit_changes_before_and_after_admission() {
     }
 }
 
-fn queued(srv: &mut InMemoryServerDriver, count: usize, bytes: usize) -> Box<dyn TransportDriver> {
+fn queued(srv: &mut InMemoryServerDriver, count: usize, bytes: usize) -> Box<dyn ClientTransport> {
     let client = srv.connect_local_client(vec![]);
     let id = client.session_id();
     assert_eq!(id, SessionId::new(1, 1));
@@ -270,7 +276,7 @@ fn preconnect_terminal_never_reuses_a_retired_external_id() {
             TransportEvent::Disconnected { session: fresh, reason: REJECT },
         ] if live == retired && retired != fresh));
     let mut sync =
-        FallbackTransportDriver::new(vec![ROUTE], ReconnectPolicy::default(), |_| Err(REJECT))
+        FallbackTransportDriver::boxed(vec![ROUTE], ReconnectPolicy::default(), |_| Err(REJECT))
             .unwrap();
     out.clear();
     let _ = sync.poll(NOW, &mut out, PollBudget::default());
@@ -280,11 +286,11 @@ fn preconnect_terminal_never_reuses_a_retired_external_id() {
 struct BusyChild {
     streaming: bool,
 }
-impl TransportDriver for BusyChild {
-    fn poll(
+impl ClientTransport for BusyChild {
+    fn poll_client(
         &mut self,
         now: Timestamp,
-        events: &mut Vec<TransportEvent>,
+        events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> reelback_core::PollOutcome {
         if now >= END {
@@ -292,12 +298,11 @@ impl TransportDriver for BusyChild {
             assert_eq!(budget.max_bytes, usize::MAX);
             if self.streaming {
                 for _ in 0..budget.max_events.min(9) {
-                    events.push(TransportEvent::Message(reelback_core::InboundMessage {
-                        session: SessionId::new(1, 1),
+                    events.push(ClientTransportEvent::Message {
                         lane: reelback_core::Lane::ReliableBulk,
                         received_at: now,
                         payload: vec![1].into(),
-                    }));
+                    });
                 }
             }
         }
@@ -308,7 +313,6 @@ impl TransportDriver for BusyChild {
     }
     fn try_send(
         &mut self,
-        _: SessionId,
         message: OutboundMessage,
         _: Timestamp,
     ) -> Result<(), reelback_core::RejectedMessage> {
@@ -317,27 +321,27 @@ impl TransportDriver for BusyChild {
             message,
         })
     }
-    fn capabilities(&self, _: SessionId) -> Option<reelback_core::TransportCapabilities> {
+    fn capabilities(&self) -> Option<reelback_core::TransportCapabilities> {
         None
     }
-    fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
+    fn payload_limits(&self) -> Option<PayloadLimits> {
         None
     }
-    fn telemetry(&self, _: SessionId, _: Timestamp) -> Option<reelback_core::TransportTelemetry> {
+    fn telemetry(&self, _: Timestamp) -> Option<reelback_core::TransportTelemetry> {
         None
     }
     fn flush(&mut self, _: Timestamp) {}
-    fn disconnect(&mut self, _: SessionId, _: DisconnectReason) {}
+    fn disconnect(&mut self, _: DisconnectReason) {}
 }
 
 fn check_busy_timeout(streaming: bool, polls: usize) {
     let mut srv = server(Default::default());
-    let mut driver = FallbackTransportDriver::new(
+    let mut driver = FallbackTransportDriver::boxed(
         vec![ROUTE, ROUTE],
         ReconnectPolicy::no_reconnect(),
         |index| {
             if index == 0 {
-                Ok(Box::new(BusyChild { streaming }) as Box<dyn TransportDriver>)
+                Ok(Box::new(BusyChild { streaming }))
             } else {
                 Ok(queued(&mut srv, 0, 0))
             }

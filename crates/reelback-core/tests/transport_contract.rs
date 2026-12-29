@@ -365,13 +365,16 @@ fn cancellation_before_admission_does_not_invoke_the_hook_or_consume_a_slot() {
 fn sync_failures_are_bounded_and_never_invent_sessions() {
     for fault in [FAULT, DisconnectReason::AuthRejected(401)] {
         let calls = Cell::new(0);
-        let mut driver =
-            FallbackTransportDriver::new(vec![ROUTE; 300], ReconnectPolicy::no_reconnect(), |i| {
+        let mut driver = FallbackTransportDriver::boxed(
+            vec![ROUTE; 300],
+            ReconnectPolicy::no_reconnect(),
+            |i| {
                 assert_eq!(i, calls.get());
                 calls.set(i + 1);
                 Err(fault)
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let mut out = vec![];
         for budget in [ZERO, PollBudget::default()] {
             let _ = driver.poll(Timestamp(0), &mut out, budget);
@@ -508,7 +511,7 @@ fn rapid_drops_escalate_stable_sessions_restore_cycles_and_terminal_is_ordered()
 #[test]
 fn seeded_jitter_is_deterministic_capped_and_stops_at_clock_saturation() {
     let sample = |jitter_seed| {
-        let mut d = FallbackTransportDriver::new(
+        let mut d = FallbackTransportDriver::boxed(
             vec![ROUTE],
             ReconnectPolicy {
                 jitter_seed,
@@ -752,4 +755,142 @@ fn adapters_preserve_budget_handles_and_mux_events() {
         matches!(events.as_slice(),[TransportEvent::Disconnected{session,..}] if *session==route)
     );
     assert!(mux.payload_limits(route).is_none());
+}
+
+#[test]
+fn transport_mux_unmount_disconnects_sessions_and_rejects_stale_keys_after_slot_reuse() {
+    let mut mux = TransportMux::new();
+    let srv_a = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn_a = srv_a.connector();
+    let srv_b = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn_b = srv_b.connector();
+
+    let key_a = mux.mount(srv_a);
+    let key_b = mux.mount(srv_b);
+    assert_eq!(mux.driver_count(), 2);
+
+    let mut cli_a = conn_a.connect_local_client(vec![]);
+    let mut cli_b = conn_b.connect_local_client(vec![]);
+    let now = Timestamp(10);
+    let mut events = Vec::new();
+    let _ = mux.poll(now, &mut events, PollBudget::default());
+    assert_eq!(events.len(), 2);
+    let mut cli_evs = Vec::new();
+    let _ = cli_a.poll_client(now, &mut cli_evs, PollBudget::default());
+    let _ = cli_b.poll_client(now, &mut cli_evs, PollBudget::default());
+
+    // Unmount driver A: must return concrete driver, emit synthetic Disconnected for A's session,
+    // and leave driver B completely unaffected.
+    let mut disconnects = Vec::new();
+    let unmounted = mux
+        .unmount(key_a, DisconnectReason::LocalClose(55), &mut disconnects)
+        .expect("unmount must return concrete driver");
+    assert_eq!(mux.driver_count(), 1);
+    assert_eq!(disconnects.len(), 1);
+    let dead_mux_session = match disconnects.as_slice() {
+        [TransportEvent::Disconnected { session, reason }] => {
+            assert_eq!(*reason, DisconnectReason::LocalClose(55));
+            *session
+        }
+        other => panic!("expected one disconnect, got {other:?}"),
+    };
+    assert!(mux.capabilities(dead_mux_session).is_none());
+    assert!(mux.driver(key_a).is_none());
+    assert!(mux.driver_mut(key_a).is_none());
+
+    // Re-mounting a fresh driver reuses slot 0 with bumped generation; stale `key_a` MUST fail!
+    let key_c = mux.mount(unmounted);
+    assert_eq!(mux.driver_count(), 2);
+    assert!(mux.driver(key_a).is_none());
+    assert!(
+        mux.unmount(key_a, DisconnectReason::LocalClose(1), &mut disconnects)
+            .is_none()
+    );
+    assert!(mux.driver(key_c).is_some());
+    assert!(mux.driver(key_b).is_some());
+
+    // Client A observed RemoteClose(55) from unmount.
+    cli_evs.clear();
+    let _ = cli_a.poll_client(now, &mut cli_evs, PollBudget::default());
+    assert_eq!(
+        cli_evs,
+        vec![ClientTransportEvent::Disconnected {
+            reason: DisconnectReason::RemoteClose(55)
+        }]
+    );
+}
+
+#[test]
+fn bounded_event_queue_tracks_per_session_counts_across_evictions_and_drains() {
+    let mut q = BoundedEventQueue::new(3, 2, 4);
+    let a = SessionId::new(1, 1);
+    let b = SessionId::new(2, 1);
+    let msg = |session, lane, byte| {
+        TransportEvent::Message(InboundMessage {
+            session,
+            lane,
+            received_at: Timestamp(1),
+            payload: Payload::from(vec![byte]),
+        })
+    };
+
+    assert_eq!(q.session_data_len(a), 0);
+    q.push(msg(a, Lane::UnreliableLatest, 1)).unwrap();
+    q.push(msg(a, Lane::UnreliableFast, 2)).unwrap();
+    assert_eq!(q.session_data_len(a), 2);
+    assert!(!q.can_accept_data(a));
+    assert!(q.can_accept_data(b));
+
+    // Same-session eviction of stale UnreliableLatest keeps count at 2.
+    let evicted = q.push(msg(a, Lane::ReliableOrdered, 3)).unwrap();
+    assert_eq!(evicted.unwrap().lane, Lane::UnreliableLatest);
+    assert_eq!(q.session_data_len(a), 2);
+
+    // Fill global capacity with B's UnreliableLatest -> global=3 (A=2, B=1).
+    q.push(msg(b, Lane::UnreliableLatest, 4)).unwrap();
+    assert_eq!(q.session_data_len(b), 1);
+    assert_eq!(q.data_len(), 3);
+
+    // Cross-session eviction: B sends ReliableOrdered -> global full, B evicts B's UnreliableLatest;
+    // then C sends ReliableOrdered -> global full, evicts A's UnreliableFast!
+    let c = SessionId::new(3, 1);
+    let ev2 = q.push(msg(b, Lane::ReliableOrdered, 5)).unwrap();
+    assert_eq!(ev2.unwrap().session, b);
+    assert_eq!((q.session_data_len(a), q.session_data_len(b)), (2, 1));
+
+    let ev3 = q.push(msg(c, Lane::ReliableOrdered, 6)).unwrap();
+    assert_eq!(ev3.unwrap().session, a);
+    assert_eq!(
+        (
+            q.session_data_len(a),
+            q.session_data_len(b),
+            q.session_data_len(c)
+        ),
+        (1, 1, 1)
+    );
+
+    // Partial drain decrements exact session counts down to 0 cleanly.
+    let mut out = Vec::new();
+    let _ = q.drain_with_budget(
+        PollBudget {
+            max_events: 1,
+            max_bytes: 1024,
+        },
+        &mut out,
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        q.session_data_len(a) + q.session_data_len(b) + q.session_data_len(c),
+        2
+    );
+    let _ = q.drain_with_budget(PollBudget::default(), &mut out);
+    assert_eq!(
+        (
+            q.session_data_len(a),
+            q.session_data_len(b),
+            q.session_data_len(c)
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(q.data_len(), 0);
 }
