@@ -919,6 +919,9 @@ impl RelayAuthorityTable {
                 .ok_or(RelayError::IslandHopLimitExceeded)?;
             let ancestor = self.entities.get(&key).ok_or(RelayError::UnknownEntity)?;
             if ancestor.lease.binding.owner == requester {
+                depth = depth
+                    .checked_add(ancestor.lease.island_hop)
+                    .ok_or(RelayError::IslandHopLimitExceeded)?;
                 break;
             }
             cursor = ancestor.parent;
@@ -1008,7 +1011,11 @@ impl RelayAuthorityTable {
             .ok_or(RelayError::EpochExhausted)?;
         if record.policy == AuthorityPolicy::OwnerApproval && consent != Some(current) {
             return Ok(Decision::PendingApproval {
-                owner: current.owner,
+                owner: if record.lease.leased_until.is_some_and(|until| now >= until) {
+                    self.session_owner()
+                } else {
+                    current.owner
+                },
             });
         }
         let lease = &mut self
@@ -1635,6 +1642,34 @@ mod tests {
     use super::*;
     use crate::protocol::encode_snapshot;
     use reelback_core::NetworkEntityId;
+
+    #[test]
+    fn expired_guest_cannot_approve_its_own_reacquisition() -> Result<(), RelayError> {
+        let entity = EntityKey::new(NetworkEntityId::new(1).ok_or(RelayError::UnknownEntity)?, 1);
+        let owner = PeerId(1);
+        let guest = PeerId(2);
+        let tick = BeforeFrame(1);
+        let mut table = RelayAuthorityTable::new(RelayConfig::default(), owner)?;
+        table.join_peer(guest, tick);
+        let initial = table.register_entity_with_policy(
+            entity,
+            owner,
+            tick,
+            None,
+            Timestamp::ZERO,
+            AuthorityPolicy::OwnerApproval,
+        )?;
+        table.decide_lease(entity, guest, 0, tick, Timestamp::ZERO, Some(initial))?;
+        let until = table
+            .lease(entity)
+            .and_then(|l| l.leased_until)
+            .ok_or(RelayError::UnknownEntity)?;
+        assert_eq!(
+            table.decide_lease(entity, guest, 0, tick, until, None)?,
+            crate::LeaseDecisionOutcome::PendingApproval { owner }
+        );
+        Ok(())
+    }
 
     #[test]
     fn exhausted_epochs_retain_only_encodable_history() -> Result<(), RelayError> {

@@ -58,9 +58,12 @@ impl Properties {
         value: Option<Payload>,
         cap: usize,
         limits: &RelayServerConfig,
-    ) -> Result<Wire, RelayError> {
+    ) -> Result<Option<Wire>, RelayError> {
         let (scope, key) = id;
         let old = self.records.get(&id);
+        if value.is_none() && old.is_none() {
+            return Ok(None);
+        }
         let revision = self
             .revision
             .checked_add(1)
@@ -107,7 +110,7 @@ impl Properties {
             }
         };
         self.revision = revision;
-        Ok(frame)
+        Ok(Some(frame))
     }
 }
 impl RoomRelayServer {
@@ -196,7 +199,8 @@ impl RoomRelayServer {
             .validate_property(peer, id.0, epoch, value.as_ref().map_or(0, Payload::len))
             .and_then(|cap| self.properties.commit(id, value, cap, &self.limits))
         {
-            Ok(frame) => frame,
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
             Err(error) => return self.record_reject(peer, error),
         };
         let max_dirty = self

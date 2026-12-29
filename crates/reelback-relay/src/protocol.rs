@@ -32,6 +32,7 @@ const TAG_SET_ENTITY_AUTHORITY_POLICY: u8 = 0x2e;
 const TAG_LEASE_DECISION: u8 = 0x2f;
 const TAG_LEASE_APPROVAL_REQUESTED: u8 = 0x30;
 const TAG_LEASE_APPROVAL_RESPONSE: u8 = 0x31;
+const TAG_SET_ENTITY_PARENT: u8 = 0x32;
 
 /// Where a command is resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -59,6 +60,8 @@ pub enum CommandFailReason {
     CapacityExceeded = 5,
     /// The original is still pending.
     DuplicateInFlight = 6,
+    /// The destination did not respond before the command deadline.
+    TimedOut = 7,
 }
 /// Final response to a routed request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +384,13 @@ pub enum RelayWireMessage {
         /// Ownership rule.
         policy: AuthorityPolicy,
     },
+    /// Session owner update to the trusted island graph.
+    SetEntityParent {
+        /// Child incarnation.
+        entity: EntityKey,
+        /// Parent incarnation, or None to detach the child.
+        parent: Option<EntityKey>,
+    },
     /// Change an existing ownership rule.
     SetEntityAuthorityPolicy {
         /// Target incarnation.
@@ -594,6 +604,7 @@ impl CommandFailReason {
             4 => Self::Unauthorized,
             5 => Self::CapacityExceeded,
             6 => Self::DuplicateInFlight,
+            7 => Self::TimedOut,
             _ => return Err(RelayError::Malformed),
         })
     }
@@ -1088,6 +1099,14 @@ pub fn encode_relay_message(msg: &RelayWireMessage) -> Result<Vec<u8>, RelayErro
             push_vec3(&mut out, *position_m)?;
             out.push(*policy as u8);
         }
+        RelayWireMessage::SetEntityParent { entity, parent } => {
+            out.push(TAG_SET_ENTITY_PARENT);
+            push_entity(&mut out, *entity);
+            out.push(u8::from(parent.is_some()));
+            if let Some(key) = parent {
+                push_entity(&mut out, *key);
+            }
+        }
         RelayWireMessage::SetEntityAuthorityPolicy { entity, policy } => {
             out.push(TAG_SET_ENTITY_AUTHORITY_POLICY);
             push_entity(&mut out, *entity);
@@ -1404,6 +1423,13 @@ fn decode(raw: &[u8], shared: Option<&Payload>) -> Result<RelayWireMessage, Rela
                 position_m,
                 policy,
             }
+        }
+        TAG_SET_ENTITY_PARENT => {
+            let entity = read_entity(&mut r)?;
+            let parent = read_bool(&mut r)?
+                .then(|| read_entity(&mut r))
+                .transpose()?;
+            RelayWireMessage::SetEntityParent { entity, parent }
         }
         TAG_SET_ENTITY_AUTHORITY_POLICY => {
             let entity = read_entity(&mut r)?;
