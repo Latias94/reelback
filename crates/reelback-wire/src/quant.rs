@@ -153,6 +153,7 @@ impl DyadicAxisConfig {
 /// Quantizes a global `f64` coordinate onto the canonical dyadic `i64` lattice using
 /// deterministic round-to-nearest-even (ties-to-even).
 ///
+/// Rejects nonzero magnitudes below `1e-20` before rounding. Both signed zeros map to zero.
 /// Delegates to `verim::quant::quantize_dyadic_i64` when the `verim` feature is enabled.
 pub fn q_abs_from_f64(value: f64, frac_bits: u8) -> Result<i64, EncodeError> {
     if frac_bits > MAX_DYADIC_FRAC_BITS {
@@ -160,6 +161,11 @@ pub fn q_abs_from_f64(value: f64, frac_bits: u8) -> Result<i64, EncodeError> {
     }
     if !value.is_finite() {
         return Err(EncodeError::NonFiniteFloat);
+    }
+    // Inspect the original bits before arithmetic can flush subnormals to zero.
+    let magnitude = value.to_bits() & (u64::MAX >> 1);
+    if magnitude != 0 && magnitude < 1e-20_f64.to_bits() {
+        return Err(EncodeError::NonCanonicalFloat);
     }
     let scale = f64::from(1u32 << frac_bits);
     let scaled = value * scale;
@@ -271,6 +277,51 @@ fn quat_sqrt(x: f64) -> f64 {
     let root = scaled.isqrt();
     let rounded = root + u128::from(scaled - root * root > root);
     f64::from_bits(((((exponent >> 1) + 1022) as u64) << 52) + rounded as u64)
+}
+
+/// Checks that every code on an inclusive fixed grid decodes to a canonical `f32`
+/// and quantizes back to itself. Run once when constructing a bounded-word schema.
+#[must_use]
+pub fn fixed_grid_is_canonical(min: f32, max: f32, bits: u8) -> bool {
+    let Some(last) = fixed_limit(min, max, bits) else {
+        return false;
+    };
+    let canonical = |code| dequantize_fixed(code, min, max, bits).is_ok();
+
+    // Only the closest points on each side of zero can enter the tiny-float
+    // exclusion zone without a closer nonzero point also entering it.
+    if min <= 0.0 && max >= 0.0 {
+        let zero = fixed_code(0.0, min, max, last);
+        if !(zero.saturating_sub(1)..=(zero + 1).min(last)).all(canonical) {
+            return false;
+        }
+    }
+
+    // The largest f32 gap inside the interval is at its largest magnitude.
+    // Rounding moves a grid point by at most half that gap. Leave a margin for
+    // f64 interpolation and inverse scaling (at most 24 bits of code precision).
+    let peak = if -min > max { -min } else { max };
+    let gap = f64::from(peak) - f64::from(peak.next_down());
+    let step = (f64::from(max) - f64::from(min)) / f64::from(last);
+    let margin = 16.0 * f64::EPSILON * f64::from(last);
+    if step - gap > step * margin {
+        return true;
+    }
+
+    // On a grid aligned to that exact power-of-two gap, all points are already
+    // representable. The endpoint indices and codes each fit in 24 bits, so
+    // the weighted products in fixed_value are exact in f64.
+    if step == gap
+        && [min, max]
+            .into_iter()
+            .all(|bound| f64::from(bound) % gap == 0.0)
+    {
+        return true;
+    }
+
+    // Close to the precision limit, the largest gap alone is inconclusive.
+    // Check the actual codec, starting at the coarsest end to catch aliases early.
+    (0..=last).all(|i| canonical(if -min > max { i } else { last - i }))
 }
 
 /// Quantizes one bounded vector coordinate on an inclusive uniform grid.

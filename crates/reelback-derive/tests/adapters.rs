@@ -76,6 +76,34 @@ fn skip_is_local_on_both_partial_and_full_apply() {
     );
 }
 
+#[test]
+fn skipped_defaults_accept_rust_expressions_without_syn_full() {
+    struct Cache {
+        count: u32,
+    }
+    #[derive(Replicate)]
+    struct Defaults {
+        #[reelback(bool)]
+        active: bool,
+        #[reelback(skip, default = "[0; 4]")]
+        buffer: [u8; 4],
+        #[reelback(skip, default = "Some(42)")]
+        option: Option<u32>,
+        #[reelback(skip, default = "Cache { count: 7 }")]
+        cache: Cache,
+        #[reelback(skip, default = "{ let base = 4; base + 1 }")]
+        local: u32,
+        #[reelback(skip, default = "|n| n + 1")]
+        increment: fn(u32) -> u32,
+    }
+    let value = Defaults::decode_shadow(&[1]).unwrap();
+    assert!(value.active);
+    assert_eq!(value.buffer, [0; 4]);
+    assert_eq!(value.option, Some(42));
+    assert_eq!(value.cache.count, 7);
+    assert_eq!((value.increment)(value.local), 6);
+}
+
 #[derive(Debug, Clone, PartialEq, Replicate)]
 struct Pose {
     #[reelback(dyadic_vec3, frac_bits = 10, residual_bits = 8, view = "public")]
@@ -185,6 +213,12 @@ fn adapters_reject_invalid_inputs() {
         pose.encode_shadow(&mut words),
         Err(EncodeError::ValueOutOfRange)
     );
+    pose.speed[1] = 0.;
+    pose.pos[0] = -1e-21;
+    assert_eq!(
+        pose.encode_shadow(&mut words),
+        Err(EncodeError::NonCanonicalFloat)
+    );
     pose.pos[0] = f64::NAN;
     assert_eq!(
         pose.encode_shadow(&mut words),
@@ -196,38 +230,80 @@ fn adapters_reject_invalid_inputs() {
 
 #[test]
 fn fixed_aliases_and_tiny_grid_points_fail_atomically() {
-    #[derive(Debug, PartialEq, Replicate)]
-    struct Fine {
+    #[derive(Replicate)]
+    struct Aliased {
         #[reelback(fixed_vec2, min = 1, max = 1.0000001, bits = 8)]
         narrow: [f32; 2],
+    }
+    #[derive(Replicate)]
+    struct Tiny {
         #[reelback(fixed_vec2, min = -1e-20, max = 1e-20, bits = 2, view = "owner")]
         tiny: [f32; 2],
     }
-    let valid = [0, 255, 0, 3];
-    let mut target = Fine::decode_shadow(&valid).unwrap();
-    let mut words = [0; 4];
-    target.encode_shadow(&mut words).unwrap();
-    assert_eq!(words, valid);
-    // A grid with 256 codes but only two representable f32 values has aliases.
+    for schema in [Aliased::component_schema(), Tiny::component_schema()] {
+        assert!(matches!(schema, Err(EncodeError::InvalidSchema)));
+    }
+    let mut table = wire::SchemaTable::new();
     assert_eq!(
-        Fine::decode_shadow(&[1, 255, 0, 3]),
-        Err(DecodeError::NonCanonicalFloat)
+        table.register_replicated::<Aliased>(),
+        Err(EncodeError::InvalidSchema)
     );
-    let invalid = [255, 0, 0, 1];
+    assert_eq!(
+        table.register_replicated::<Tiny>(),
+        Err(EncodeError::InvalidSchema)
+    );
+    assert!(table.schemas().is_empty());
+}
+
+#[test]
+fn every_fixed_code_survives_schema_bitstream_and_typed_roundtrip() {
+    #[derive(Replicate)]
+    struct Pair {
+        #[reelback(fixed_vec2, min = -1, max = 2, bits = 8)]
+        v: [f32; 2],
+    }
+    let schema = Pair::component_schema().unwrap();
+    for code in 0..=255 {
+        let words = [code, 255 - code];
+        let mut buf = [0; 16];
+        let mut writer = wire::BitWriter::new(&mut buf);
+        schema
+            .encode_full(
+                schema.validate_words(&words).unwrap(),
+                ViewMask::ALL,
+                &mut writer,
+                None,
+            )
+            .unwrap();
+        let len = writer.finish().unwrap();
+        let mut reader = wire::BitReader::new(&buf[..len]);
+        let mut received = [0; 2];
+        schema
+            .decode_into(
+                None,
+                ViewMask::ALL,
+                &mut reader,
+                &mut wire::BudgetTracker::new(wire::DecodeBudget::default()),
+                &mut received,
+            )
+            .unwrap();
+        reader.finish().unwrap();
+        assert_eq!(received, words);
+        let proof = schema.validate_words(&received).unwrap();
+        let decoded = Pair::decode_shadow(proof.as_slice()).unwrap();
+        let mut encoded = [0; 2];
+        decoded.encode_shadow(&mut encoded).unwrap();
+        assert_eq!(encoded, words);
+    }
+    let invalid = [0, 256];
+    assert!(schema.validate_words(&invalid).is_err());
+    assert!(Pair::decode_shadow(&invalid).is_err());
+    let mut target = Pair { v: [1., 2.] };
     assert_eq!(
         target.apply_shadow(&invalid),
-        Err(DecodeError::NonCanonicalFloat)
+        Err(DecodeError::ValueOutOfRange)
     );
-    assert_eq!(target, Fine::decode_shadow(&valid).unwrap());
-    target
-        .apply_shadow_for_view(&invalid, ViewMask::PUBLIC)
-        .unwrap();
-    assert_eq!(target.narrow, [1.0000001, 1.]);
-    target.tiny[0] = 0.;
-    assert_eq!(
-        target.encode_shadow(&mut words),
-        Err(EncodeError::NonCanonicalFloat)
-    );
+    assert_eq!(target.v, [1., 2.]);
 }
 
 #[test]

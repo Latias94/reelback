@@ -37,32 +37,106 @@ fn default_wire_path() -> &'static str {
     }
 }
 
-// Detect conventional Cargo dependency names only. Do not guess at renamed packages,
-// target predicates or arbitrary re-exports. Explicit paths always take precedence.
-fn facade_only(manifest: &str) -> bool {
-    let mut dependencies = false;
-    let mut facade = false;
-    for line in manifest.lines() {
-        let line = line
-            .split_once('#')
-            .map_or(line, |(prefix, _)| prefix)
-            .trim();
-        let key = if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let section = section.trim();
-            dependencies = section == "dependencies";
-            section.strip_prefix("dependencies.")
-        } else if dependencies {
-            line.split_once('=')
-                .and_then(|(key, _)| key.split('.').next())
-        } else {
-            None
-        };
-        if let Some(key) = key {
-            match key.trim().trim_matches(['"', '\'']) {
-                "reelback-wire" | "reelback_wire" => return false,
-                "reelback" => facade = true,
-                _ => {}
+// Cargo has already parsed the manifest. Keep quoted text opaque so punctuation
+// inside a target predicate, string value or comment cannot create dependency keys.
+fn manifest_tokens(mut input: &str) -> impl Iterator<Item = &str> {
+    const PUNCT: &[char] = &[
+        '[', ']', '{', '}', '.', ',', '=', '\n', '#', ' ', '\t', '\r',
+    ];
+    std::iter::from_fn(move || {
+        input = input.trim_start_matches([' ', '\t', '\r']);
+        let mut chars = input.chars();
+        let first = chars.next()?;
+        if first == '#' {
+            input = input.split_once('\n').map_or("", |(_, tail)| tail);
+            return Some("\n");
+        }
+        let len = if matches!(first, '\'' | '"') {
+            let multi = chars
+                .as_str()
+                .starts_with(if first == '"' { "\"\"" } else { "''" });
+            if multi {
+                chars.next();
+                chars.next();
             }
+            let mut closing = 0;
+            while let Some(ch) = chars.next() {
+                if ch == first {
+                    closing += 1;
+                    if !multi || closing == 3 {
+                        // Multiline strings may end in one or two literal quotes.
+                        if multi {
+                            while chars.as_str().starts_with(first) {
+                                chars.next();
+                            }
+                        }
+                        break;
+                    }
+                } else {
+                    closing = 0;
+                    if first == '"' && ch == '\\' {
+                        chars.next();
+                    }
+                }
+            }
+            input.len() - chars.as_str().len()
+        } else if PUNCT.contains(&first) {
+            1
+        } else {
+            input.find(PUNCT).unwrap_or(input.len())
+        };
+        let (token, tail) = input.split_at_checked(len)?;
+        input = tail;
+        Some(token)
+    })
+}
+
+// Match normal dependency paths, including target tables. Do not evaluate cfg
+// predicates or guess package aliases. An explicit crate_path or facade wins.
+fn facade_only(manifest: &str) -> bool {
+    let mut facade = false;
+    let mut path = Vec::new();
+    let mut section = 0;
+    let mut inline = Vec::new();
+    let mut key = true;
+    let mut array_depth = 0usize;
+    for token in manifest_tokens(manifest) {
+        match token {
+            "[" if !key => array_depth += 1,
+            "]" if array_depth > 0 => array_depth -= 1,
+            _ if array_depth > 0 => continue,
+            "[" => path.clear(),
+            "]" | "=" => {
+                if token == "]" {
+                    section = path.len();
+                }
+                key = false;
+                let name = match path.as_slice() {
+                    ["dependencies", name, ..] | ["target", _, "dependencies", name, ..] => *name,
+                    _ => continue,
+                };
+                match name {
+                    "reelback-wire" | "reelback_wire" => return false,
+                    "reelback" => facade = true,
+                    _ => {}
+                }
+            }
+            "{" => {
+                inline.push(path.len());
+                key = true;
+            }
+            "}" => {
+                inline.pop();
+                key = false;
+            }
+            "\n" if !inline.is_empty() => continue,
+            "," | "\n" => {
+                path.truncate(inline.last().copied().unwrap_or(section));
+                key = true;
+            }
+            "." => {}
+            part if key => path.push(part.trim_matches(['"', '\''])),
+            _ => {}
         }
     }
     facade
@@ -118,7 +192,7 @@ pub(super) struct Component<'a> {
     pub id: Option<u64>,
     pub wire: Path,
     pub fields: Vec<ParsedField<'a>>,
-    pub skipped: Vec<(Ident, Option<Expr>)>,
+    pub skipped: Vec<(Ident, Option<proc_macro2::TokenStream>)>,
 }
 
 pub(super) fn parse(ast: &DeriveInput) -> syn::Result<Component<'_>> {
@@ -346,6 +420,34 @@ pub(super) fn parse(ast: &DeriveInput) -> syn::Result<Component<'_>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detects_quoted_dotted_inline_and_target_dependencies() {
+        for manifest in [
+            "[\"dependencies\"]\nreelback = '1'",
+            "[ dependencies . reelback ] # comment\nversion = '1'",
+            "[ 'dependencies' . \"reelback\" ]\nworkspace = true",
+            "dependencies = { reelback = { version = '1', features = ['derive'] } }",
+            "dependencies = { other = '1', 'reelback' = '1' }",
+            "[target.'cfg(target_os = \"linux\")'.dependencies]\nreelback = '1'",
+            "[target . 'cfg(unix)' . dependencies . reelback]\nversion = '1'",
+            "[target.'cfg(windows)']\ndependencies = { reelback = '1' }",
+            "[dependencies]\nreelback = { version = '1', features = ['reelback-wire'] }",
+        ] {
+            assert!(super::facade_only(manifest), "{manifest}");
+        }
+        for manifest in [
+            "dependencies = { reelback = { features = ['a', 'b'] }, 'reelback-wire' = '1' }",
+            "[dependencies]\nreelback = '1'\n[target.'cfg(unix)'.dependencies.reelback_wire]",
+            "[workspace . dependencies . reelback]",
+            "[target.'cfg(unix)'.dev-dependencies]\nreelback = '1'",
+            "[package.metadata]\ndependencies = { reelback = '1' }",
+            "[dependencies]\nother = { package = 'reelback', version = '1' }",
+            "[package]\ndescription = \"\"\"\n[dependencies]\nreelback = '1'\n\"\"\"",
+        ] {
+            assert!(!super::facade_only(manifest), "{manifest}");
+        }
+    }
+
     #[test]
     fn selects_the_facade_only_for_direct_facade_dependencies() {
         for manifest in [

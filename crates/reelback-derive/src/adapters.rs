@@ -1,11 +1,12 @@
 use super::ParsedFieldKind;
+use proc_macro2::TokenStream;
 use syn::{
     Error, Expr, Field, Ident, Lit, LitInt, Meta, Result, Token, meta::ParseNestedMeta,
     punctuated::Punctuated,
 };
 
 // Resolve skip before inspecting the shape. Local fields can have arbitrary Rust types.
-pub(super) fn skipped(field: &Field) -> Result<Option<Option<Expr>>> {
+pub(super) fn skipped(field: &Field) -> Result<Option<Option<TokenStream>>> {
     let mut skip = false;
     let mut default = None;
     let mut wire = None;
@@ -27,7 +28,16 @@ pub(super) fn skipped(field: &Field) -> Result<Option<Option<Expr>>> {
                     && let Lit::Str(s) = &expr.lit
                     && default.is_none()
                 {
-                    default = Some(s.parse()?);
+                    // Let rustc parse the parenthesized expression in its original context.
+                    // Tokenization checks delimiters without requiring syn's full grammar.
+                    let tokens = s.parse::<TokenStream>()?;
+                    if tokens.is_empty() {
+                        return Err(Error::new_spanned(
+                            s,
+                            "expected a nonempty default expression",
+                        ));
+                    }
+                    default = Some(tokens);
                 } else {
                     return Err(Error::new_spanned(
                         item,
