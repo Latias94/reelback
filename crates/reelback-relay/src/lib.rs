@@ -40,15 +40,12 @@ pub mod protocol;
 pub mod server;
 
 pub use authority::{
-    AuthorityLease, BarrierTimeoutReport, CollaboratorPull, KinematicSample, OwnerPullBatch,
-    PeerDisconnectReport, RelayAuthorityTable, RelayConfig, RelayError, RelayPreset,
+    AuthorityLease, AuthorityPolicy, BarrierTimeoutReport, CollaboratorPull, KinematicSample,
+    OwnerPullBatch, PeerDisconnectReport, RelayAuthorityTable, RelayConfig, RelayError,
     TopologyBarrier, UnregisterOutcome,
 };
 pub use client::{
-    AckStatus, AuthorityStatus, BarrierWait, RelayClient, RelayClientEvent, RelayClientState,
+    AuthorityStatus, RelayClient, RelayClientEvent, RelayClientState, RelaySyncDiagnostics,
 };
-pub use protocol::{
-    MAX_RELAY_STATE_PAYLOAD, RelayStateSample, RelayWireMessage, decode_relay_message,
-    encode_relay_message, encode_state_update,
-};
+pub use protocol::*;
 pub use server::{RelayRejectNotice, RelayServerConfig, RelayServerStats, RoomRelayServer};
