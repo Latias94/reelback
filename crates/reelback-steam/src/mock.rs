@@ -15,6 +15,8 @@ struct MockPeerLink {
     remote_endpoint: usize,
     remote_handle: GnsConnHandle,
     configured_lanes: Vec<GnsLaneSpec>,
+    paused: [bool; 4],
+    last_flags: [Option<GnsSendFlags>; 4],
     status: GnsQuickStatus,
     closed: bool,
 }
@@ -84,6 +86,8 @@ impl MockGnsNetwork {
                     remote_endpoint: client.endpoint_id,
                     remote_handle: cli_h,
                     configured_lanes: Vec::new(),
+                    paused: [false; 4],
+                    last_flags: [None; 4],
                     status: simulated_status,
                     closed: false,
                 },
@@ -100,6 +104,8 @@ impl MockGnsNetwork {
                     remote_endpoint: server.endpoint_id,
                     remote_handle: srv_h,
                     configured_lanes: Vec::new(),
+                    paused: [false; 4],
+                    last_flags: [None; 4],
                     status: simulated_status,
                     closed: false,
                 },
@@ -122,6 +128,32 @@ pub struct MockGnsBackend {
 }
 
 impl MockGnsBackend {
+    /// Pause inbound delivery on a single native lane to model independent ordered streams.
+    pub fn pause_lane(&self, handle: GnsConnHandle, lane: u16, paused: bool) {
+        if let Some(slot) = self
+            .net
+            .endpoints
+            .borrow_mut()
+            .get_mut(self.endpoint_id)
+            .and_then(|ep| ep.links.get_mut(&handle))
+            .and_then(|link| link.paused.get_mut(usize::from(lane)))
+        {
+            *slot = paused;
+        }
+    }
+    /// Flags of the last submission on a native lane.
+    pub fn last_flags(&self, handle: GnsConnHandle, lane: u16) -> Option<GnsSendFlags> {
+        self.net
+            .endpoints
+            .borrow()
+            .get(self.endpoint_id)?
+            .links
+            .get(&handle)?
+            .last_flags
+            .get(usize::from(lane))
+            .copied()
+            .flatten()
+    }
     /// Inspects the [`GnsLaneSpec`] slice configured via `ConfigureConnectionLanes` for `handle`.
     #[must_use]
     pub fn configured_lanes(&self, handle: GnsConnHandle) -> Vec<GnsLaneSpec> {
@@ -183,20 +215,24 @@ impl GnsSocketBackend for MockGnsBackend {
         &mut self,
         handle: GnsConnHandle,
         gns_lane: u16,
-        _flags: GnsSendFlags,
+        flags: GnsSendFlags,
         payload: &[u8],
     ) -> Result<(), GnsSendError> {
         let mut eps = self.net.endpoints.borrow_mut();
         let (remote_ep, remote_handle) = {
-            let Some(ep) = eps.get(self.endpoint_id) else {
+            let Some(ep) = eps.get_mut(self.endpoint_id) else {
                 return Err(GnsSendError::NotConnected);
             };
-            let Some(link) = ep.links.get(&handle) else {
+            let Some(link) = ep.links.get_mut(&handle) else {
                 return Err(GnsSendError::NotConnected);
             };
             if link.closed {
                 return Err(GnsSendError::NotConnected);
             }
+            let Some(slot) = link.last_flags.get_mut(usize::from(gns_lane)) else {
+                return Err(GnsSendError::NotConnected);
+            };
+            *slot = Some(flags);
             (link.remote_endpoint, link.remote_handle)
         };
         let Some(dst) = eps.get_mut(remote_ep) else {
@@ -216,7 +252,18 @@ impl GnsSocketBackend for MockGnsBackend {
     fn poll_events(&mut self, out: &mut Vec<GnsInboundFrame>, max_events: usize) {
         if let Some(ep) = self.net.endpoints.borrow_mut().get_mut(self.endpoint_id) {
             for _ in 0..max_events {
-                let Some(ev) = ep.inbox.pop_front() else {
+                let ready = ep.inbox.iter().position(|ev| match ev {
+                    GnsInboundFrame::Message {
+                        handle, gns_lane, ..
+                    } => !ep
+                        .links
+                        .get(handle)
+                        .and_then(|link| link.paused.get(usize::from(*gns_lane)))
+                        .copied()
+                        .unwrap_or(false),
+                    _ => true,
+                });
+                let Some(ev) = ready.and_then(|index| ep.inbox.remove(index)) else {
                     break;
                 };
                 if let GnsInboundFrame::Closed { handle, .. } = &ev {

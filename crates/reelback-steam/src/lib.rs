@@ -8,14 +8,14 @@
 //! - [`GnsTransportDriver`] maps Reelback's six semantic lanes natively onto GNS flags & lane
 //!   priorities with **Zero Double-ARQ** (`software_retransmits == 0`):
 //!   - `Lane::UnreliableFast` and `Lane::UnreliableLatest` -> `k_nSteamNetworkingSend_UnreliableNoDelay` (`UnreliableCapability::Datagram`)
-//!   - `Lane::ReliableBulk` and `Lane::ReliableUnordered` -> GNS Lane 3 (`k_nSteamNetworkingSend_Reliable`, lower weight, `BulkCapability::ReliableOrdered`)
-//!   - `Lane::ReliableOrdered` and `Lane::ReliableOrderedGameplay` -> GNS Lane 0 (`k_nSteamNetworkingSend_Reliable`, highest priority, carries symmetric `AuthHook` Steam Auth Session Ticket handshake)
+//!   - Control, gameplay, independent reliable messages and bulk use GNS lanes 0 through 3.
+//!     Native ordering is scoped to one lane. Only bulk uses Nagle buffering.
 //! - Maps native `SteamNetConnectionRealTimeStatus_t` ([`GnsQuickStatus`]) directly into
 //!   [`reelback_core::TransportTelemetry`].
 //! - The `mock` feature provides `MockGnsBackend` for deterministic in-process loopback and `TransportMux` tests.
 //!
 //! # Authentication failures
-//! The server invokes the ticket hook synchronously during poll. A rejected ticket
+//! The server uses a synchronous ticket hook or defers verification to the host. A rejected ticket
 //! creates no public server session. The client receives AuthRejected(code) for
 //! a decoded handshake rejection, including a rejection buffered at native close.
 //! A native close without that frame carries the backend reason (typically RemoteClose).
@@ -45,8 +45,8 @@ pub mod protocol;
 pub mod steamworks_bridge;
 
 pub use driver::{
-    GnsConfig, GnsConnHandle, GnsError, GnsInboundFrame, GnsLaneSpec, GnsQuickStatus, GnsSendError,
-    GnsSendFlags, GnsSocketBackend, GnsTransportDriver,
+    GnsClientDriver, GnsConfig, GnsConnHandle, GnsError, GnsInboundFrame, GnsLaneSpec,
+    GnsQuickStatus, GnsSendError, GnsSendFlags, GnsSocketBackend, GnsTransportDriver,
 };
 pub use protocol::{
     GNS_PROTOCOL_VERSION, HandshakeRequest, HandshakeResponse, MAX_STEAM_TICKET_BYTES,

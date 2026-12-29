@@ -56,18 +56,45 @@ impl WebRtcEngine {
             return false;
         }
 
-        let auth_result = match self.auth_hook.as_mut() {
-            Some(hook) => hook.authenticate(&req.auth_payload),
-            None => Err(1),
+        let limits = PayloadLimits {
+            max_unreliable_payload: negotiated_unrel,
+            max_reliable_message: negotiated_rel,
+            preferred_bulk_chunk: self.config.preferred_bulk_chunk.min(negotiated_rel),
+            revision: 0,
         };
+        let Some(hook) = self.auth_hook.as_mut() else {
+            if let Some(sess) = self.sessions.get_mut(&session_id) {
+                sess.deferred = Some(super::super::DeferredAuth {
+                    payload: Some(req.auth_payload.into()),
+                    limits,
+                });
+            }
+            return false;
+        };
+        let result = hook.authenticate(&req.auth_payload);
+        self.apply_auth(session_id, limits, result, now)
+    }
+
+    pub(in crate::driver) fn resolve_auth(
+        &mut self,
+        sid: SessionId,
+        limits: PayloadLimits,
+        result: Result<reelback_core::PeerId, u16>,
+    ) {
+        let now = self.time.last_ts;
+        if self.apply_auth(sid, limits, result, now) {
+            self.drain_session(sid, now);
+        }
+    }
+    fn apply_auth(
+        &mut self,
+        session_id: SessionId,
+        limits: PayloadLimits,
+        auth_result: Result<reelback_core::PeerId, u16>,
+        now: Timestamp,
+    ) -> bool {
         match auth_result {
             Ok(peer_id) => {
-                let limits = PayloadLimits {
-                    max_unreliable_payload: negotiated_unrel,
-                    max_reliable_message: negotiated_rel,
-                    preferred_bulk_chunk: self.config.preferred_bulk_chunk.min(negotiated_rel),
-                    revision: 0,
-                };
                 if let Some(sess) = self.sessions.get_mut(&session_id)
                     && let PeerLifecycle::Handshaking { pending_accept, .. } = &mut sess.lifecycle
                 {
@@ -238,7 +265,7 @@ impl WebRtcEngine {
             self.teardown_session(session_id, DisconnectReason::TransportFault(2));
             return;
         };
-        if pending_req.is_some() || pending_accept.is_some() {
+        if pending_req.is_some() || pending_accept.is_some() || sess.deferred.is_some() {
             self.teardown_session(session_id, DisconnectReason::TransportFault(2));
             return;
         }

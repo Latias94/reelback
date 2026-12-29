@@ -1343,3 +1343,62 @@ fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
         matches!(out.as_slice(),[TransportEvent::Message(a),TransportEvent::Message(b),TransportEvent::Disconnected{reason:DisconnectReason::TransportFault(22),..}] if a.payload==[4] && b.payload==[5])
     );
 }
+
+#[test]
+fn browser_clients_track_visibility_and_worker_goodput() {
+    use reelback_core::{ClientTransport, ClientTransportEvent};
+    fn exercise<const WS: bool>(mut core: reelback_webtransport_web::state::BrowserCore<WS>) {
+        let start = Timestamp::from_micros(9_000_000);
+        let client: &mut dyn ClientTransport = &mut core;
+        client.notify_visibility(false);
+        let mut events = Vec::new();
+        let _ = client.poll_client(start, &mut events, PollBudget::default());
+        client.notify_visibility(true);
+        assert!(!client.take_resync_needed());
+        core.push_worker_event(ws_connected(), start);
+        for rtt_us in [16_000, 32_000] {
+            core.push_worker_event(WorkerEvent::RttSample { rtt_us }, start);
+        }
+        let client: &mut dyn ClientTransport = &mut core;
+        let _ = client.poll_client(start, &mut events, PollBudget::default());
+        assert!(matches!(
+            events.as_slice(),
+            [ClientTransportEvent::Connected { .. }]
+        ));
+        client
+            .try_send(OutboundMessage::fast_input(vec![2; 100], None), start)
+            .unwrap();
+        let now = start.saturating_add_micros(100_000);
+        core.push_worker_event(
+            WorkerEvent::TxAck {
+                lane: Lane::UnreliableFast,
+                bytes: 100,
+                delivered: true,
+            },
+            now,
+        );
+        let client: &mut dyn ClientTransport = &mut core;
+        let t = client.telemetry(now).unwrap();
+        assert_eq!(t.smoothed_rtt_us, Some(18_000));
+        assert_eq!(t.jitter_us, Some(10_000));
+        assert_eq!(t.queue_delay_us, Some(2000));
+        assert_eq!(t.estimated_bandwidth_bps, Some(8000));
+        assert_eq!(t.acked_bandwidth_bps, Some(8000));
+        client.notify_visibility(false);
+        let _ = client.poll_client(
+            now.saturating_add_micros(1_500_000),
+            &mut events,
+            PollBudget::default(),
+        );
+        client.notify_visibility(true);
+        assert!(client.take_resync_needed());
+        assert!(!client.take_resync_needed());
+    }
+    exercise(
+        WebTransportWebCore::connect("https://example.test".into(), vec![], Default::default())
+            .unwrap(),
+    );
+    exercise(
+        WebSocketWebCore::connect("wss://example.test".into(), vec![], Default::default()).unwrap(),
+    );
+}

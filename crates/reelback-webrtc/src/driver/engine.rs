@@ -41,7 +41,7 @@ struct QueuedDatagram {
 
 pub(super) struct WebRtcEngine {
     role: Role,
-    config: WebRtcConfig,
+    pub(super) config: WebRtcConfig,
     local_addr: SocketAddr,
     auth_hook: Option<Box<dyn AuthHook>>,
     client_auth_payload: Vec<u8>,
@@ -85,7 +85,6 @@ impl WebRtcEngine {
             .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
         Ok(Self {
             role,
-            config,
             local_addr,
             auth_hook,
             client_auth_payload,
@@ -93,8 +92,9 @@ impl WebRtcEngine {
             sessions: BTreeMap::new(),
             remote_index: BTreeMap::new(),
             outbound_datagrams: VecDeque::new(),
-            pending_events: Self::event_queue(config, config.max_pending_events),
+            pending_events: Self::event_queue(&config, config.max_pending_events),
             data_capacity: config.max_pending_events,
+            config,
             pending_connections: 0,
             normal_pending_events: 0,
             udp_recv_buf: Vec::new(),
@@ -119,7 +119,7 @@ impl WebRtcEngine {
         &mut self,
         session_id: SessionId,
         now: Timestamp,
-    ) -> Result<(Rtc, Option<Instant>), WebRtcError> {
+    ) -> Result<(Rtc, Option<Instant>, String), WebRtcError> {
         let start = self.time.instant_for(now);
         // Ensure SCTP receive ceiling always accommodates valid handshake frames (up to 16 KiB auth
         // payload + 11-byte header) as well as configured application payloads + 1-byte ordered tag.
@@ -150,7 +150,10 @@ impl WebRtcEngine {
             .build(start);
         let cand = Candidate::host(self.local_addr, Protocol::Udp)
             .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
-        rtc.add_local_candidate(cand);
+        let host = rtc
+            .add_local_candidate(cand)
+            .ok_or_else(|| WebRtcError::InvalidCandidate("initial host candidate rejected".into()))?
+            .to_sdp_string();
 
         // Drain initial candidate registration to `Output::Timeout` before any `sdp_api()` call.
         let mut next_timeout = None;
@@ -177,7 +180,7 @@ impl WebRtcEngine {
                 Err(e) => return Err(WebRtcError::Rtc(e.to_string())),
             }
         }
-        Ok((rtc, next_timeout))
+        Ok((rtc, next_timeout, host))
     }
 
     fn alloc_session_id(&mut self) -> Option<SessionId> {
@@ -209,6 +212,24 @@ impl WebRtcEngine {
             && terminals < self.config.max_pending_events
     }
 
+    pub(super) fn trickle(
+        &mut self,
+        session: SessionId,
+        apply: impl FnOnce(&mut WebRtcSession) -> Result<(), WebRtcError>,
+    ) -> Result<(), WebRtcError> {
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(WebRtcError::UnknownSession(session))?;
+        apply(sess)?;
+        self.drain_session(session, self.time.last_ts);
+        Ok(())
+    }
+
+    pub(super) fn client_busy(&self) -> bool {
+        !self.sessions.is_empty() || !self.pending_events.is_empty()
+    }
+
     pub(super) fn create_offer(
         &mut self,
         now: Timestamp,
@@ -219,7 +240,7 @@ impl WebRtcEngine {
         let session_id = self
             .alloc_session_id()
             .ok_or(WebRtcError::SessionLimitReached)?;
-        let (mut rtc, init_timeout) = self.build_rtc(session_id, now)?;
+        let (mut rtc, init_timeout, host) = self.build_rtc(session_id, now)?;
         let mut change = rtc.sdp_api();
         for lane in Lane::ALL {
             change.add_channel_with_config(ChannelConfig {
@@ -242,9 +263,9 @@ impl WebRtcEngine {
             session_id,
             WebRtcSession::new_handshaking(
                 rtc,
-                init_timeout,
+                (init_timeout, host),
                 now,
-                self.config,
+                &self.config,
                 self.capabilities(),
                 Some(pending),
                 DEFAULT_SDP_MAX_MESSAGE_SIZE,
@@ -304,7 +325,7 @@ impl WebRtcEngine {
         let session_id = self
             .alloc_session_id()
             .ok_or(WebRtcError::SessionLimitReached)?;
-        let (mut rtc, init_timeout) = self.build_rtc(session_id, now)?;
+        let (mut rtc, init_timeout, host) = self.build_rtc(session_id, now)?;
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -314,9 +335,9 @@ impl WebRtcEngine {
             session_id,
             WebRtcSession::new_handshaking(
                 rtc,
-                init_timeout,
+                (init_timeout, host),
                 now,
-                self.config,
+                &self.config,
                 self.capabilities(),
                 None,
                 remote_sdp_max_msg,
@@ -332,7 +353,7 @@ impl WebRtcEngine {
         }
     }
 
-    fn event_queue(config: WebRtcConfig, data_capacity: usize) -> BoundedEventQueue {
+    fn event_queue(config: &WebRtcConfig, data_capacity: usize) -> BoundedEventQueue {
         // Each active session can emit one Connected and one terminal. Churn
         // can leave at most max_pending_events additional terminals behind.
         let controls = config
@@ -354,7 +375,7 @@ impl WebRtcEngine {
             },
             &mut queued,
         );
-        self.pending_events = Self::event_queue(self.config, capacity);
+        self.pending_events = Self::event_queue(&self.config, capacity);
         self.data_capacity = capacity;
         let mut evicted = false;
         for event in queued {
@@ -580,6 +601,16 @@ impl WebRtcEngine {
                 if is_rejecting {
                     return;
                 }
+                if !data.binary
+                    && lane == Lane::UnreliableFast
+                    && data.data != [0]
+                    && self
+                        .sessions
+                        .get_mut(&session_id)
+                        .is_some_and(|s| s.control(&data.data, now))
+                {
+                    return;
+                }
                 if !data.binary && lane != Lane::ReliableOrdered && data.data == [0] {
                     // Text and binary use distinct SCTP PPIDs, so binary [0] stays intact.
                     data.data.clear();
@@ -738,17 +769,29 @@ impl WebRtcEngine {
                         });
                 self.teardown_session(session_id, reason);
             }
+            Event::EgressBitrateEstimate(
+                str0m::bwe::BweKind::Twcc { estimate, .. }
+                | str0m::bwe::BweKind::Remb { estimate, .. },
+            ) => {
+                if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    sess.metrics.native_bps = Some(estimate.as_u64());
+                }
+            }
             Event::PeerStats(stats) => {
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    // PeerStats repeats the last ICE measurement between STUN responses.
                     let rtt = stats.rtt.or_else(|| {
-                        stats
-                            .selected_candidate_pair
-                            .as_ref()
-                            .and_then(|p| p.current_round_trip_time)
+                        let pair = stats.selected_candidate_pair.as_ref()?;
+                        let rtt = pair.current_round_trip_time?;
+                        let sample = (pair.local.addr, pair.remote.addr, pair.responses_received);
+                        (sess.metrics.last_ice.replace(sample) != Some(sample)).then_some(rtt)
                     });
                     if let Some(rtt) = rtt {
-                        sess.smoothed_rtt_us =
-                            Some(u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
+                        sess.metrics
+                            .observe_rtt(u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
+                    }
+                    if let Some(rate) = stats.bwe_tx {
+                        sess.metrics.native_bps = Some(rate.as_u64());
                     }
                     if let Some(loss) = stats.egress_loss_fraction.or(stats.ingress_loss_fraction)
                         && loss.is_finite()
@@ -756,7 +799,7 @@ impl WebRtcEngine {
                         let clamped = loss.clamp(0.0, 1.0);
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let ppm = (clamped * 1_000_000.0) as u32;
-                        sess.packet_loss_ppm = Some(ppm.min(1_000_000));
+                        sess.metrics.native_loss = Some(ppm.min(1_000_000));
                     }
                 }
             }
@@ -902,6 +945,18 @@ impl WebRtcEngine {
                 }
             }
 
+            let room =
+                self.outbound_datagrams.len() < self.config.max_outbound_datagrams.div_ceil(2);
+            if self
+                .sessions
+                .get_mut(&sid)
+                .is_some_and(|sess| sess.probe(now, self.config.stats_interval_ms, room))
+            {
+                self.drain_session(sid, now);
+                if self.sessions.get(&sid).is_none_or(|s| s.needs_drain) {
+                    continue;
+                }
+            }
             let needs_rtc_timeout = self
                 .sessions
                 .get(&sid)
@@ -947,6 +1002,9 @@ impl WebRtcEngine {
         for sess in self.sessions.values() {
             if sess.needs_drain {
                 any_undrained = true;
+            }
+            if let Some(due) = sess.metrics.next_probe {
+                next_wakeup = Some(next_wakeup.map_or(due, |t| t.min(due)));
             }
             if let Some(t) = sess.next_timeout
                 && let Some(w) = self.time.wakeup_for(t, now)
@@ -1018,7 +1076,35 @@ impl WebRtcEngine {
                 self.record_drop(session);
                 Ok(())
             }
-            OutboundSendDisposition::Send(message) => self.write_channel(session, message),
+            OutboundSendDisposition::Send(message) => {
+                // Protect the shared association and UDP queue before snapshots can fill either.
+                if message.is_replaceable() {
+                    let buffered = sess
+                        .queues
+                        .iter()
+                        .fold(0usize, |n, q| n.saturating_add(q.bytes));
+                    // Even a minimal association must admit one negotiated snapshot when idle.
+                    let snapshot_budget = (self.config.sctp_max_buffered_amount / 2)
+                        .max(sess.limits.max_unreliable_payload);
+                    if self.outbound_datagrams.len()
+                        >= self.config.max_outbound_datagrams.div_ceil(2)
+                        || buffered.saturating_add(message.payload.len().max(1)) > snapshot_budget
+                    {
+                        self.record_drop(session);
+                        return Ok(());
+                    }
+                }
+                match self.write_channel(session, message) {
+                    Err(rejected)
+                        if rejected.error == SendError::WouldBlock
+                            && rejected.message.is_replaceable() =>
+                    {
+                        self.record_drop(session);
+                        Ok(())
+                    }
+                    other => other,
+                }
+            }
         }
     }
 
@@ -1189,7 +1275,7 @@ mod tests {
         for retained in [2, 3, 4] {
             let mut engine = WebRtcEngine::new(
                 Role::Client,
-                config,
+                config.clone(),
                 "127.0.0.1:3456".parse()?,
                 None,
                 vec![],
@@ -1248,12 +1334,12 @@ mod tests {
     fn reject_datagram_survives_would_block_past_session_teardown()
     -> Result<(), Box<dyn std::error::Error>> {
         for expire in [false, true] {
-            // A server without an auth hook rejects the real SCTP handshake with code 1.
+            // Explicitly reject the real SCTP handshake with code 1.
             let mut server = WebRtcEngine::new(
                 Role::Server,
                 WebRtcConfig::default(),
                 "127.0.0.1:3456".parse()?,
-                None,
+                Some(Box::new(|_: &[u8]| Err(1))),
                 vec![],
             )?;
             let mut client = WebRtcEngine::new(
@@ -1645,7 +1731,17 @@ mod tests {
             terminal_deadline: None,
         });
         for deadline in [Some(now), None] {
-            let msg = OutboundMessage::fast_snapshot(vec![1; 8], deadline);
+            assert!(
+                engine
+                    .try_send(
+                        sid,
+                        OutboundMessage::fast_snapshot(vec![1; 8], deadline),
+                        now
+                    )
+                    .is_ok()
+            );
+            assert_eq!(engine.outbound_datagrams.len(), 1);
+            let msg = OutboundMessage::fast_input(vec![1; 8], deadline);
             assert_eq!(
                 engine.try_send(sid, msg.clone(), now),
                 Err(RejectedMessage {
@@ -1668,7 +1764,7 @@ mod tests {
                 .telemetry_for(sid, now)
                 .ok_or("missing telemetry")?
                 .application_drops,
-            1
+            3
         );
         Ok(())
     }

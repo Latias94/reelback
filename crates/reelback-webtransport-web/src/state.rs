@@ -9,7 +9,7 @@ use core::fmt;
 use reelback_core::{
     BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
     OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollOutcome,
-    RejectedMessage, ReliabilityOwner, RttSmoother, SendError, SessionId, Timestamp,
+    RejectedMessage, ReliabilityOwner, RttEstimator, SendError, SessionId, Timestamp,
     TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
     UnreliableCapability, validate_outbound_send,
 };
@@ -445,6 +445,52 @@ enum SessionLifecycle {
     Closed,
 }
 
+// Two consecutive buckets bound the history independently of polling frequency.
+// TxAck confirms worker delivery only. Browsers expose no per-message remote ACK here.
+#[derive(Default)]
+struct Goodput {
+    start: Option<Timestamp>,
+    previous: Option<(Timestamp, u64, u64)>,
+    sent: u64,
+    delivered: u64,
+}
+impl Goodput {
+    fn advance(&mut self, now: Timestamp) {
+        let start = *self.start.get_or_insert(now);
+        if now.saturating_sub(start) >= 1_000_000 {
+            self.previous = Some((start, self.sent, self.delivered));
+            self.start = Some(now);
+            self.sent = 0;
+            self.delivered = 0;
+        }
+    }
+    fn rates(&self, now: Timestamp) -> (Option<u64>, Option<u64>) {
+        let Some(start) = self.start else {
+            return (None, None);
+        };
+        let (base, sent, delivered) = self
+            .previous
+            .filter(|(t, _, _)| now.saturating_sub(*t) < 2_000_000)
+            .unwrap_or((start, 0, 0));
+        let elapsed = now.saturating_sub(base);
+        let rate = |bytes: u64| {
+            if elapsed == 0 || bytes == 0 {
+                return None;
+            }
+            let bps = u128::from(bytes) * 8_000_000 / u128::from(elapsed);
+            Some(if elapsed >= 2_000_000 {
+                0
+            } else {
+                u64::try_from(bps).unwrap_or(u64::MAX)
+            })
+        };
+        (
+            rate(self.sent.saturating_add(sent)),
+            rate(self.delivered.saturating_add(delivered)),
+        )
+    }
+}
+
 /// Browser WebTransport state machine with a fixed bulk stream pool.
 pub type WebTransportWebCore = BrowserCore<false>;
 /// Browser WebSocket state machine with a single ordered stream.
@@ -463,7 +509,11 @@ pub struct BrowserCore<const WS: bool> {
     outbound_commands: VecDeque<WorkerCommand>,
     pending_events: BoundedEventQueue,
     visibility: VisibilityResilienceController,
-    rtt: RttSmoother,
+    rtt: RttEstimator,
+    min_rtt_us: Option<u64>,
+    goodput: Goodput,
+    host_now: Option<Timestamp>,
+    client_events: Vec<TransportEvent>,
     tx_bytes: u64,
     rx_bytes: u64,
     application_drops: u64,
@@ -598,7 +648,11 @@ impl<const WS: bool> BrowserCore<WS> {
             limits,
             outbound_commands: VecDeque::from([command]),
             pending_events: BoundedEventQueue::new(max_pending_events, max_pending_events, 2),
-            rtt: RttSmoother::default(),
+            rtt: RttEstimator::default(),
+            min_rtt_us: None,
+            goodput: Goodput::default(),
+            host_now: None,
+            client_events: Vec::new(),
             tx_bytes: 0,
             rx_bytes: 0,
             application_drops: 0,
@@ -621,8 +675,33 @@ impl<const WS: bool> BrowserCore<WS> {
         self.negotiated_bulk_streams
     }
 
+    fn observe_time(&mut self, now: Timestamp) {
+        if self.host_now.is_none() && self.visibility.is_hidden() {
+            self.visibility.hidden_since = Some(now);
+        }
+        let now = self.host_now.map_or(now, |prior| prior.max(now));
+        self.host_now = Some(now);
+        if self.lifecycle == SessionLifecycle::Connected {
+            self.goodput.advance(now);
+        }
+    }
+
+    pub(crate) fn notify_page_visibility(&mut self, visible: bool) {
+        let next = if visible {
+            PageVisibility::Visible
+        } else {
+            PageVisibility::Hidden
+        };
+        self.apply_visibility(next, self.host_now.unwrap_or(Timestamp::ZERO));
+    }
+
     /// Updates browser tab visibility and enqueues [`WorkerCommand::SetVisibility`] when changed.
     pub fn set_visibility(&mut self, visibility: PageVisibility, now: Timestamp) {
+        self.observe_time(now);
+        self.apply_visibility(visibility, now);
+    }
+
+    fn apply_visibility(&mut self, visibility: PageVisibility, now: Timestamp) {
         if self.visibility.set_visibility(visibility, now)
             && !matches!(self.lifecycle, SessionLifecycle::Closed)
         {
@@ -674,6 +753,7 @@ impl<const WS: bool> BrowserCore<WS> {
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<Option<OutboundMessage>, RejectedMessage> {
+        self.observe_time(now);
         if self.lifecycle != SessionLifecycle::Connected || session != self.session_id {
             return Err(RejectedMessage {
                 message,
@@ -702,6 +782,7 @@ impl<const WS: bool> BrowserCore<WS> {
     /// Records a message handed off to the Worker (credits freed upon `WorkerEvent::TxAck`;
     /// `tx_bytes` is accumulated ONLY when `TxAck { delivered: true, .. }` confirms transmission).
     pub fn record_dispatched(&mut self, lane: Lane, bytes: usize) {
+        self.goodput.sent = self.goodput.sent.saturating_add(bytes as u64);
         self.in_flight_sends = self.in_flight_sends.saturating_add(1);
         if let Some(dst) = self.lanes.get_mut(lane.index()) {
             dst.queued_messages = dst.queued_messages.saturating_add(1);
@@ -715,8 +796,12 @@ impl<const WS: bool> BrowserCore<WS> {
     /// session was already closed (in which case callers must NOT post acks back to a terminated
     /// worker).
     pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
-        // Once closed/cancelled, ignore ALL stale in-flight worker events so a terminated session
-        // can NEVER resurrect or emit duplicate `Disconnected` events.
+        self.observe_time(now);
+        self.process_worker_event(event, now)
+    }
+
+    // Wasm callbacks have no host timestamp. Only explicit host calls advance the clock.
+    pub(crate) fn process_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
             return false;
         }
@@ -735,6 +820,9 @@ impl<const WS: bool> BrowserCore<WS> {
                     return true;
                 }
                 self.lifecycle = SessionLifecycle::Connected;
+                if let Some(host_now) = self.host_now {
+                    self.goodput.advance(host_now);
+                }
                 let effective_max_rel = max_reliable_message.min(self.limits.max_reliable_message);
 
                 let max_unreliable_payload = if WS {
@@ -779,9 +867,10 @@ impl<const WS: bool> BrowserCore<WS> {
                 if !self.visibility.is_hidden() && rtt_us < 5_000_000 {
                     let sample = self
                         .rtt
-                        .smoothed_us()
+                        .srtt_us()
                         .map_or(rtt_us, |old| rtt_us.min((old * 8).max(250_000)));
                     self.rtt.observe(sample);
+                    self.min_rtt_us = Some(self.min_rtt_us.map_or(sample, |min| min.min(sample)));
                 }
             }
             WorkerEvent::PayloadLimitsChanged {
@@ -815,6 +904,7 @@ impl<const WS: bool> BrowserCore<WS> {
                     dst.queued_bytes = dst.queued_bytes.saturating_sub(bytes);
                 }
                 if delivered {
+                    self.goodput.delivered = self.goodput.delivered.saturating_add(bytes as u64);
                     self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
                 }
             }
@@ -915,6 +1005,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
+        self.observe_time(now);
         let start = events.len();
         let outcome = self.pending_events.drain_with_budget(budget, events);
         let mut drained_reliable = 0usize;
@@ -970,21 +1061,30 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
             return None;
         }
         // Zero Double-ARQ: the browser handles reliability natively.
+        let (estimated_bandwidth_bps, acked_bandwidth_bps) = self.goodput.rates(now);
         Some(TransportTelemetry {
             sampled_at: now,
-            smoothed_rtt_us: self.rtt.smoothed_us(),
-            jitter_us: None,
+            smoothed_rtt_us: self.rtt.srtt_us(),
+            jitter_us: self.rtt.jitter_us(),
+            queue_delay_us: self
+                .rtt
+                .srtt_us()
+                .zip(self.min_rtt_us)
+                .map(|(rtt, min)| rtt.saturating_sub(min)),
+            estimated_bandwidth_bps,
+            acked_bandwidth_bps,
             packet_loss_ppm: None,
             max_consecutive_lost_run: 0,
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
             application_drops: self.application_drops,
             lanes: self.lanes,
-            ..TransportTelemetry::default()
         })
     }
 
-    fn flush(&mut self, _: Timestamp) {}
+    fn flush(&mut self, now: Timestamp) {
+        self.observe_time(now);
+    }
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         if session != self.session_id || matches!(self.lifecycle, SessionLifecycle::Closed) {
@@ -993,6 +1093,8 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         self.fail_closed(reason);
     }
 }
+
+browser_client!(BrowserCore);
 
 #[cfg(test)]
 mod tests {

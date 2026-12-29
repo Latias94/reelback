@@ -47,6 +47,7 @@ pub type WebSocketWebDriver = BrowserDriver<true>;
 pub struct BrowserDriver<const WS: bool> {
     core: Rc<RefCell<BrowserCore<WS>>>,
     worker: Worker,
+    client_events: Vec<TransportEvent>,
     blob_url: Option<String>,
     disconnect_posted: bool,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
@@ -133,7 +134,7 @@ impl<const WS: bool> BrowserDriver<WS> {
                     _ => None,
                 };
                 let mut state = core_rx.borrow_mut();
-                let handled = state.push_worker_event(parsed, Timestamp::ZERO);
+                let handled = state.process_worker_event(parsed, Timestamp::ZERO);
                 if handled
                     && let Some(ack) = ack
                     && worker_rx.post_message(&JsValue::from_str(ack)).is_err()
@@ -171,6 +172,7 @@ impl<const WS: bool> BrowserDriver<WS> {
             core,
             worker,
             blob_url,
+            client_events: Vec::new(),
             disconnect_posted: false,
             _on_message: on_message,
             _on_error: on_error,
@@ -195,6 +197,11 @@ impl<const WS: bool> BrowserDriver<WS> {
     /// Returns `true` once after resuming from a throttled background tab to trigger `HardResync`.
     pub fn take_foreground_resync_needed(&mut self) -> bool {
         self.core.borrow_mut().take_foreground_resync_needed()
+    }
+
+    fn notify_page_visibility(&mut self, visible: bool) {
+        self.core.borrow_mut().notify_page_visibility(visible);
+        let _ = self.pump_commands();
     }
 
     fn pump_commands(&mut self) -> Result<(), WebTransportWebError> {
@@ -555,3 +562,5 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
         _ => None,
     }
 }
+
+browser_client!(BrowserDriver);

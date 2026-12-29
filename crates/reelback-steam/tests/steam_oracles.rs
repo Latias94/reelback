@@ -67,6 +67,9 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
 
     let status = GnsQuickStatus {
         ping_ms: Some(32),
+        jitter_us: Some(350),
+        send_rate_bytes_per_sec: Some(42_000),
+        queue_time_us: Some(725),
         packet_loss_ppm: Some(500),
         pending_reliable_bytes: 128,
         pending_unreliable_bytes: 0,
@@ -95,8 +98,8 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
     )));
 
     // 2. Good Steam ticket connects with symmetrically negotiated limits (64 KiB rel, 1000 B fast)
-    // and native GNS ConfigureConnectionLanes (2 native GNS lanes).
-    assert_eq!(srv_backend.configured_lanes(srv_handle).len(), 2);
+    // and native GNS ConfigureConnectionLanes (4 native GNS lanes).
+    assert_eq!(srv_backend.configured_lanes(srv_handle).len(), 4);
     let (cli_sid, cli_caps, cli_limits) = cli_evs
         .iter()
         .find_map(|ev| match ev {
@@ -191,12 +194,16 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
     let tel = good_cli.telemetry(cli_sid, now).unwrap();
     assert_eq!(tel.smoothed_rtt_us, Some(32_000));
     assert_eq!(tel.packet_loss_ppm, Some(500));
-    // Verify connection-wide `pending_reliable_bytes` is not double-counted across Bulk + Ordered.
-    assert_eq!(tel.lanes[Lane::ReliableBulk.index()].unacked_bytes, None);
+    // Native pending totals count unsent bytes once, across the whole connection.
+    assert_eq!(tel.lanes[Lane::ReliableOrdered.index()].queued_bytes, 128);
     assert_eq!(
-        tel.lanes[Lane::ReliableOrdered.index()].unacked_bytes,
-        Some(128)
+        tel.lanes
+            .iter()
+            .map(|lane| lane.queued_bytes)
+            .sum::<usize>(),
+        128
     );
+    assert!(tel.lanes.iter().all(|lane| lane.unacked_bytes.is_none()));
     for lane in &tel.lanes {
         assert_eq!(lane.software_retransmits, 0);
     }
@@ -331,7 +338,7 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
     let mut srv_evs = Vec::new();
 
     // Client connects and sends HandshakeReq; server validates, enqueues HandshakeOk AND
-    // immediately sends a ReliableBulk message on GNS Lane 1!
+    // immediately sends a ReliableBulk message on GNS Lane 3!
     let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
     let _ = srv.poll(now, &mut srv_evs, PollBudget::default());
     let srv_sid = srv_evs
@@ -348,7 +355,7 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
     )
     .unwrap();
 
-    // Deliberately reorder client's inbox so Lane 1 Bulk arrives BEFORE Lane 0 HandshakeOk (P1-10)!
+    // Deliberately reorder client's inbox so Lane 3 Bulk arrives BEFORE Lane 0 HandshakeOk (P1-10)!
     cli_backend.swap_first_two_inbox_frames();
     cli_evs.clear();
     let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
@@ -946,13 +953,13 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
             flags: GnsSendFlags,
             payload: &[u8],
         ) -> Result<(), GnsSendError> {
-            assert_eq!((h.0, flags.0, lane), (7, 8, 1));
+            assert_eq!((h.0, flags.0, lane), (7, 8, 3));
             assert_eq!(payload, b"hello");
             Err(GnsSendError::BufferFull)
         }
         fn receive_message(&mut self, h: GnsConnHandle) -> Option<(u16, Vec<u8>)> {
             assert_eq!(h.0, 7);
-            Some((1, b"reply".to_vec()))
+            Some((3, b"reply".to_vec()))
         }
         fn configure_lanes(
             &mut self,
@@ -960,6 +967,7 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
             lanes: &[GnsLaneSpec],
         ) -> Result<(), GnsSendError> {
             assert_eq!(h.0, 7);
+            assert_eq!(lanes.len(), 4);
             assert_eq!(lanes[0].weight, 10);
             self.configured = true;
             Ok(())
@@ -967,6 +975,9 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
         fn quick_status(&self, _: GnsConnHandle) -> Option<GnsQuickStatus> {
             Some(GnsQuickStatus {
                 ping_ms: Some(25),
+                jitter_us: Some(350),
+                send_rate_bytes_per_sec: Some(42_000),
+                queue_time_us: Some(725),
                 packet_loss_ppm: Some(125000),
                 pending_reliable_bytes: 12,
                 pending_unreliable_bytes: 0,
@@ -997,26 +1008,29 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
     backend
         .configure_lanes(
             h,
-            &[GnsLaneSpec {
-                lane_idx: 0,
-                priority: 0,
+            &[0, 1, 2, 3].map(|lane_idx| GnsLaneSpec {
+                lane_idx,
+                priority: i32::from(lane_idx),
                 weight: 10,
-            }],
+            }),
         )
         .unwrap();
     assert!(backend.api_mut().configured);
     assert_eq!(
-        backend.send_message(h, 1, GnsSendFlags::RELIABLE, b"hello"),
+        backend.send_message(h, 3, GnsSendFlags::RELIABLE, b"hello"),
         Err(GnsSendError::BufferFull)
     );
     backend.poll_events(&mut events, 1);
     assert!(
-        matches!(events.last(),Some(GnsInboundFrame::Message{gns_lane:1,payload,..}) if payload==b"reply")
+        matches!(events.last(),Some(GnsInboundFrame::Message{gns_lane:3,payload,..}) if payload==b"reply")
     );
     assert_eq!(
         backend.quick_status(h),
         Some(GnsQuickStatus {
             ping_ms: Some(25),
+            jitter_us: Some(350),
+            send_rate_bytes_per_sec: Some(42_000),
+            queue_time_us: Some(725),
             packet_loss_ppm: Some(125000),
             pending_reliable_bytes: 12,
             pending_unreliable_bytes: 0,
@@ -1463,4 +1477,192 @@ mod callbacks {
         assert_eq!(api.attempts, 2);
         assert_eq!(api.close, Some((403, false, 0)));
     }
+}
+
+#[test]
+fn deferred_ticket_and_independent_native_streams() {
+    use reelback_core::{ClientTransport, ClientTransportEvent, ServerTransport};
+    use reelback_steam::{GnsClientDriver, GnsSendFlags};
+    for accept in [false, true] {
+        let net = MockGnsNetwork::new();
+        let sb = net.create_backend();
+        let cb = net.create_backend();
+        let status = GnsQuickStatus {
+            ping_ms: Some(12),
+            jitter_us: Some(50),
+            packet_loss_ppm: Some(30),
+            send_rate_bytes_per_sec: Some(125_000),
+            queue_time_us: Some(700),
+            pending_unreliable_bytes: 32769,
+            ..Default::default()
+        };
+        let (sh, ch) = net.connect(&sb, &cb, status);
+        let mut driver =
+            GnsTransportDriver::new_server_deferred_auth(sb.clone(), Default::default()).unwrap();
+        let server: &mut dyn ServerTransport = &mut driver;
+        let mut facade = GnsClientDriver::new(cb.clone(), Default::default(), vec![42]).unwrap();
+        let client: &mut dyn ClientTransport = &mut facade;
+        let now = Timestamp::ZERO;
+        let budget = PollBudget::default();
+        let mut ce = Vec::new();
+        let mut se = Vec::new();
+        let _ = client.poll_client(now, &mut ce, budget);
+        let _ = server.poll(now, &mut se, budget);
+        let mut requests = Vec::new();
+        server.poll_auth_requests(&mut requests);
+        server.poll_auth_requests(&mut requests);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(&*requests[0].payload, &[42]);
+        assert!(se.is_empty());
+        assert_eq!(server.active_session_count(), 0);
+        server.complete_auth(
+            requests[0].id,
+            if accept { Ok(PeerId(33)) } else { Err(409) },
+        );
+        server.complete_auth(requests[0].id, Ok(PeerId(999)));
+        let _ = server.poll(now, &mut se, budget);
+        let _ = client.poll_client(now, &mut ce, budget);
+        if !accept {
+            assert!(matches!(
+                ce.as_slice(),
+                [ClientTransportEvent::Disconnected {
+                    reason: DisconnectReason::AuthRejected(409)
+                }]
+            ));
+            assert_eq!(server.active_session_count(), 0);
+            continue;
+        }
+        assert!(matches!(
+            ce.as_slice(),
+            [ClientTransportEvent::Connected { .. }]
+        ));
+        assert_eq!(server.active_session_count(), 1);
+        assert_eq!(server.peer_id(se[0].session_id()), Some(PeerId(33)));
+        let specs = cb.configured_lanes(ch);
+        assert_eq!(
+            specs.iter().map(|s| s.lane_idx).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert!(specs[0].priority < specs[1].priority && specs[3].weight < specs[2].weight);
+        sb.pause_lane(sh, 0, true);
+        se.clear();
+        for lane in [
+            Lane::ReliableOrdered,
+            Lane::ReliableOrderedGameplay,
+            Lane::ReliableUnordered,
+            Lane::ReliableBulk,
+            Lane::UnreliableLatest,
+            Lane::UnreliableFast,
+        ] {
+            client
+                .try_send(
+                    OutboundMessage {
+                        lane,
+                        payload: vec![lane as u8].into(),
+                        deadline: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            if lane == Lane::ReliableOrdered {
+                assert_eq!(cb.last_flags(ch, 0), Some(GnsSendFlags::RELIABLE_NO_NAGLE));
+            }
+        }
+        for (idx, flags) in [
+            (0, GnsSendFlags::UNRELIABLE_NO_DELAY),
+            (1, GnsSendFlags::RELIABLE_NO_NAGLE),
+            (2, GnsSendFlags::RELIABLE_NO_NAGLE),
+            (3, GnsSendFlags::RELIABLE),
+        ] {
+            assert_eq!(cb.last_flags(ch, idx), Some(flags));
+        }
+        let _ = server.poll(now, &mut se, budget);
+        let lanes = |events: &[TransportEvent]| {
+            events
+                .iter()
+                .filter_map(|e| {
+                    if let TransportEvent::Message(m) = e {
+                        Some(m.lane)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lanes(&se),
+            [
+                Lane::ReliableOrderedGameplay,
+                Lane::ReliableUnordered,
+                Lane::ReliableBulk
+            ]
+        );
+        sb.pause_lane(sh, 0, false);
+        se.clear();
+        let _ = server.poll(now, &mut se, budget);
+        assert_eq!(lanes(&se), [Lane::ReliableOrdered, Lane::UnreliableFast]);
+        let t = client.telemetry(now).unwrap();
+        assert_eq!(t.application_drops, 1);
+        assert_eq!(t.estimated_bandwidth_bps, Some(1_000_000));
+        assert_eq!(t.queue_delay_us, Some(700));
+        assert_eq!(t.jitter_us, Some(50));
+        assert_eq!(t.packet_loss_ppm, Some(30));
+        assert!(t.lanes.iter().all(|l| l.software_retransmits == 0));
+        cb.set_status(
+            ch,
+            GnsQuickStatus {
+                ping_ms: Some(17),
+                queue_time_us: None,
+                pending_unreliable_bytes: 32768,
+                ..status
+            },
+        );
+        assert_eq!(client.telemetry(now).unwrap().queue_delay_us, Some(5000));
+        client
+            .try_send(OutboundMessage::fast_snapshot(vec![1], None), now)
+            .unwrap();
+        se.clear();
+        let _ = server.poll(now, &mut se, budget);
+        assert_eq!(lanes(&se), [Lane::UnreliableLatest]);
+    }
+}
+
+#[test]
+fn expired_ticket_cannot_authenticate_another_connection() {
+    use reelback_core::{ClientTransport, ServerTransport};
+    let net = MockGnsNetwork::new();
+    let sb = net.create_backend();
+    let cb = net.create_backend();
+    let mut server =
+        GnsTransportDriver::new_server_deferred_auth(sb.clone(), Default::default()).unwrap();
+    let mut client =
+        reelback_steam::GnsClientDriver::new(cb.clone(), Default::default(), vec![1]).unwrap();
+    let mut requests = vec![];
+    let mut events = vec![];
+    for i in 0..2 {
+        let now = Timestamp::from_millis(i * 10_000);
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        net.connect(&sb, &cb, Default::default());
+        let _ = client.poll_client(now, &mut vec![], PollBudget::default());
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        server.poll_auth_requests(&mut requests);
+    }
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].id, requests[1].id);
+    server.complete_auth(requests[0].id, Ok(PeerId(6)));
+    assert_eq!(server.active_session_count(), 0);
+    server.complete_auth(requests[1].id, Ok(PeerId(7)));
+    assert_eq!(server.active_session_count(), 1);
+    let _ = server.poll(
+        Timestamp::from_millis(10_001),
+        &mut events,
+        PollBudget::default(),
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Connected {
+            peer_id: Some(PeerId(7)),
+            ..
+        }]
+    ));
 }
