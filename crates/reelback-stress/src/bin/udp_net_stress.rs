@@ -106,7 +106,14 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
             if let TransportEvent::Message(msg) = ev {
                 match msg.lane {
                     Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => continue,
-                    Lane::UnreliableFast | Lane::UnreliableLatest => {
+                    Lane::UnreliableFast => {
+                        let _ = udp_srv.try_send(
+                            msg.session,
+                            OutboundMessage::fast_input(msg.payload.clone(), None),
+                            now(),
+                        );
+                    }
+                    Lane::UnreliableLatest => {
                         let _ = udp_srv.try_send(
                             msg.session,
                             OutboundMessage::fast_snapshot(msg.payload.clone(), None),
@@ -352,7 +359,7 @@ fn run_fairness(
             for ev in &evs {
                 if let ClientTransportEvent::Message { lane, payload, .. } = ev {
                     match lane {
-                        Lane::UnreliableLatest if payload.len() == 16 => {
+                        Lane::UnreliableFast if payload.len() == 16 => {
                             let sent_us = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                             let rtt_ms =
                                 (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
@@ -588,7 +595,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
         for ev in &evs {
             if let ClientTransportEvent::Message { lane, payload, .. } = ev {
                 match lane {
-                    Lane::UnreliableLatest if payload.len() == 16 => {
+                    Lane::UnreliableFast if payload.len() == 16 => {
                         let sent_us = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                         let rtt_ms = (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
                         fast_rtts_ms.push(rtt_ms);
@@ -813,7 +820,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         for ev in &evs {
             if let ClientTransportEvent::Message { lane, payload, .. } = ev {
                 match lane {
-                    Lane::UnreliableLatest if migrated => post_fast_rx += 1,
+                    Lane::UnreliableFast if migrated => post_fast_rx += 1,
                     Lane::ReliableOrdered => {
                         if payload.len() == 12 && &payload[..4] == b"BDON" {
                             let len =
@@ -913,7 +920,9 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                     }
                 }
                 ClientTransportEvent::Message { lane, payload, .. } => match lane {
-                    Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => continue,
+                    Lane::ReliableOrderedGameplay
+                    | Lane::ReliableUnordered
+                    | Lane::UnreliableLatest => continue,
                     Lane::ReliableBulk => {
                         let elapsed = requested.expect("unsolicited bulk").elapsed();
                         assert_eq!(payload.len(), BULK, "wrong bulk length");
@@ -935,7 +944,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                         );
                         ordered += 1;
                     }
-                    Lane::UnreliableFast | Lane::UnreliableLatest => {
+                    Lane::UnreliableFast => {
                         let seq = u32::from_le_bytes(
                             payload.as_slice().try_into().expect("invalid probe"),
                         );

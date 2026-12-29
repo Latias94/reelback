@@ -23,7 +23,9 @@ use reelback_core::{
     Timestamp, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
 };
 use reelback_simnet::SplitMix64;
-use reelback_steam::{GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork};
+use reelback_steam::{
+    GnsClientDriver, GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork,
+};
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
 use reelback_trace::{TraceRecorder, TraceSseServer, frame_to_json};
 use reelback_udp::{
@@ -91,23 +93,20 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                 ..Default::default()
             };
             let (_, cli_h) = net.connect(&srv_backend, &b, status);
-            let drv = GnsTransportDriver::new_client(
+            let drv = GnsClientDriver::new(
                 b.clone(),
                 GnsConfig::default(),
                 format!("GNS-OK:peer-{c}").into_bytes(),
             )
             .unwrap();
-            clients.push((drv, b, cli_h, Option::<SessionId>::None, true));
+            clients.push((drv, b, cli_h, false, true));
         }
         for c in 0..3u32 {
             let b = net.create_backend();
             let _ = net.connect(&srv_backend, &b, GnsQuickStatus::default());
-            let drv = GnsTransportDriver::new_client(
-                b,
-                GnsConfig::default(),
-                format!("FORGED:{c}").into_bytes(),
-            )
-            .unwrap();
+            let drv =
+                GnsClientDriver::new(b, GnsConfig::default(), format!("FORGED:{c}").into_bytes())
+                    .unwrap();
             bad_clients.push((drv, false));
         }
 
@@ -124,13 +123,12 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
 
             for (bad, rejected) in &mut bad_clients {
                 cli_evs.clear();
-                let _ = bad.poll(now, &mut cli_evs, PollBudget::default());
+                let _ = bad.poll_client(now, &mut cli_evs, PollBudget::default());
                 if cli_evs.iter().any(|e| {
                     matches!(
                         e,
-                        TransportEvent::Disconnected {
+                        ClientTransportEvent::Disconnected {
                             reason: DisconnectReason::AuthRejected(403),
-                            ..
                         }
                     )
                 }) {
@@ -138,18 +136,18 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                 }
             }
 
-            for (idx, (cli, backend, handle, sid_opt, alive)) in clients.iter_mut().enumerate() {
+            for (idx, (cli, backend, handle, connected, alive)) in clients.iter_mut().enumerate() {
                 if !*alive {
                     continue;
                 }
                 cli_evs.clear();
-                let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
+                let _ = cli.poll_client(now, &mut cli_evs, PollBudget::default());
                 for ev in cli_evs.drain(..) {
-                    if let TransportEvent::Connected { session, .. } = ev {
-                        *sid_opt = Some(session);
+                    if matches!(ev, ClientTransportEvent::Connected { .. }) {
+                        *connected = true;
                     }
                 }
-                if let Some(sid) = *sid_opt {
+                if *connected {
                     if step == 15 && idx == 0 {
                         // Dynamic MTU shrink mid-run.
                         backend.set_status(
@@ -168,17 +166,16 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                             contiguous_through: Some(BeforeFrame(step)),
                             selective_bitmap: 0b1011,
                         };
-                        let _ = cli.try_send(sid, ack.into_fast_message().unwrap(), now);
+                        let _ = cli.try_send(ack.into_fast_message().unwrap(), now);
                     }
                     if step % 5 == 0 {
                         let _ = cli.try_send(
-                            sid,
                             OutboundMessage::reliable_ordered(vec![idx as u8, step as u8]),
                             now,
                         );
                     }
                     if step == 25 && idx == 5 {
-                        cli.disconnect(sid, DisconnectReason::LocalClose(0));
+                        cli.disconnect(DisconnectReason::LocalClose(0));
                         *alive = false;
                     }
                 }

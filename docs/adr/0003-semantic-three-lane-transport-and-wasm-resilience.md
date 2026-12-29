@@ -1,7 +1,7 @@
 # ADR-0003: Semantic Three-Lane Transport, Zero Double-ARQ, and Browser Wasm32 Resilience
 
-- **Status**: Accepted
-- **Date**: 2026-12-25
+- **Status**: Accepted (Amended in Wave B for Six-Lane Transport, Split Client/Server Traits & Telemetry Separation)
+- **Date**: 2026-12-25 (Amended 2026-12-29)
 
 ## Context & Decision Drivers
 - Merging all game traffic into opaque datagrams below a generic reliable layer causes double-ARQ
@@ -13,37 +13,47 @@
   `wss://` TCP fallback where redundant rollback inputs trigger congestion meltdown.
 
 ## Decision Outcome
-1. **Semantic Message Boundary (`TransportDriver` + `TransportMux`)**:
-   - Drivers exchange typed messages across three lanes: `Lane::UnreliableFast (0)` (unordered
-     datagrams allowing out-of-order input gap filling—never `UnreliableSequenced`),
-     `Lane::ReliableBulk (1)` (unordered-permitted reliable transfers), and `Lane::ReliableOrdered (2)`
-     (strictly ordered lightweight structural/control updates).
-   - `try_send(session, msg, now) -> Result<(), RejectedMessage>` returns message ownership on backpressure
-     (`WouldBlock`, `TooLarge`, `NotConnected`), preventing silent reliable drops.
+1. **Semantic Message Boundary (`TransportDriver`, `ClientTransport`, `ServerTransport`, `TransportMux`)**:
+   - Drivers exchange zero-copy `Payload` (`Arc<[u8]>`) messages across six semantic lanes:
+     - `Lane::UnreliableFast (0)`: unordered non-sheddable datagrams for inputs and ACKs (never `UnreliableSequenced`; backpressured rather than silently dropped on `ReliableFallback`).
+     - `Lane::UnreliableLatest (1)`: unordered replaceable snapshots eligible for latest-wins coalescing and shedding under backpressure without starving `UnreliableFast`.
+     - `Lane::ReliableUnordered (2)`: reliable unordered interactive messages (independent of ordered streams and large bulk transfers).
+     - `Lane::ReliableBulk (3)`: reliable unordered-permitted large transfers (e.g. `BulkTransferManager` / `BulkReassembler` chunked checkpoints with wire cancellation and atomic MTU shrink).
+     - `Lane::ReliableOrdered (4)`: strictly ordered structural/control updates (handshake, spawn/despawn, schema/scope fences).
+     - `Lane::ReliableOrderedGameplay (5)`: strictly ordered gameplay RPCs/events isolated from structural and bulk Head-of-Line blocking.
+   - Single-endpoint clients implement sessionless `ClientTransport` (with `notify_visibility` / `take_resync_needed` and `ClientAsDriver` / `TransportMux::mount_client` bridging), while servers implement `TransportDriver` + `ServerTransport` (including non-blocking 2-phase deferred auth `poll_auth_requests` / `complete_auth`).
+   - `try_send(..., msg, now) -> Result<(), RejectedMessage>` returns message ownership on backpressure
+     (`WouldBlock`, `TooLarge`, `NotConnected`, `Closed`, `UnsupportedLane`), preventing silent reliable drops.
    - Drivers expose dynamic `PayloadLimits` (`max_unreliable_payload`, `max_reliable_message`,
      `preferred_bulk_chunk`, `revision`), `TransportCapabilities` (including `UnreliableCapability`
-     and per-lane `ReliabilityOwner::{None, Native, Software}`), and `TransportTelemetry` (including
-     `max_consecutive_lost_run` alongside RTT/jitter/loss).
-   - `TransportMux` maps heterogeneous drivers into unified `PeerId` and generational `SessionId`.
+     and 6-lane `ReliabilityOwner::{None, Native, Software}`), `DisconnectReason` (distinguishing
+     retryable `ServerFull` from terminal `AuthRejected(u16)` via `is_retryable()`), and
+     `TransportTelemetry` strictly separating congestion-controller link capacity
+     (`estimated_bandwidth_bps`) from observed receiver-confirmed throughput
+     (`acked_bandwidth_bps` via `#![no_std]` `GoodputEstimator`).
+   - `TransportMux` maps heterogeneous drivers into unified `PeerId` and generational `SessionId`,
+     and `FallbackTransportDriver` implements RFC 8305 Happy Eyeballs staggered racing + backoff.
 2. **Zero Double-ARQ, ACK Purity & Lazy Fragment Pools**:
    - Smart backends (WebTransport/QUIC, Steam GNS, WebRTC SCTP) have `software_retransmit_count == 0`.
-   - `InputAck`, `StateAck`, and `BaselineMissing` travel exclusively on `Lane::UnreliableFast` (or
-     packet headers), never `Lane::ReliableOrdered`.
-   - Software fragment reassembly (for UDP/SimNet/multi-part snapshots) uses lazy per-chunk storage
-     with tight per-message (`<= 256 KiB`), per-peer (`<= 1 MiB`), and global caps—never pre-allocating
-     the declared total size upon receiving the first fragment.
+   - `InputAck`, `StateAck`, `BaselineMissing`, and piggybacked `0x55` state+ACK packets travel
+     exclusively on `Lane::UnreliableFast` (never `Lane::UnreliableLatest` or `Lane::ReliableOrdered`).
+   - Software fragment reassembly (UDP and `BulkReassembler`) uses strictly lazy storage with
+     tight per-message, per-peer, and global caps—never pre-allocating declared total sizes upon
+     receiving the first fragment.
 3. **Browser WebTransport & Fallback Rules (M2 Drivers)**:
-   - `Lane::ReliableBulk` over WebTransport uses a fixed pool of **2–4 long-lived multiplexed
-     streams** (`BulkHigh`/`BulkLow`), never dynamically opening a stream per transfer or entity
-     (avoiding Safari WebKit `#317084`).
+   - `Lane::ReliableBulk` and reliable lanes over WebTransport use a fixed pool of **long-lived
+     multiplexed streams** (`Ordered`, `Gameplay`, `Unordered`, `Bulk`), never dynamically opening
+     a stream per transfer or entity (avoiding Safari WebKit `#317084`).
    - Self-signed WebTransport dev/LAN identities use `SelfSignedIdentityBuilder` with
      `not_before = now - 1h` and total validity `10..=13 days`, plus `allowPooling: false`; public
      servers needing `wss://` fallback use a domain with a valid ACME CA certificate.
    - Browser I/O and keepalive pumps run in a **zero-COOP/COEP pure-JS Dedicated Web Worker** using
-     `Transferable` `ArrayBuffer` `postMessage`, switching to keepalive/latest-shadow mode when
-     hidden and triggering `HardResync` on foreground return.
-   - On `ReliableFallback` (`wss://`), input redundancy drops to `1`, and `bufferedAmount` pressure
-     drops stale `Lane::UnreliableFast` state snapshots only (preserving inputs and `Lane 2`).
+     `Transferable` `ArrayBuffer` `postMessage`, preserving `UnreliableFast` delivery while hidden,
+     coalescing `UnreliableLatest`, and triggering `HardResync` on foreground return even with zero
+     main-thread polls during background suspension.
+   - On `ReliableFallback` (`wss://`), input redundancy drops to `1`, and `ws_backpressure_bytes`
+     sheds stale `Lane::UnreliableLatest` snapshots only (preserving `UnreliableFast` inputs and
+     reliable lanes across a 6-lane fair scheduler).
 
 ## Consequences & Trade-offs
 - **Gains**: Native QUIC/GNS/SCTP scheduling with zero double-ARQ, deterministic virtual-time

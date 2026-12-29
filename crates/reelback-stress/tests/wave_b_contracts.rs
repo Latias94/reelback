@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 // `ClientTransport`, AND `ServerTransport` into scope simultaneously!).
 use reelback::prelude::*;
 use reelback_core::{OutboundMessage, TransportEvent};
+use reelback_simnet::{LinkProfile, SimNetwork};
 use reelback_steam::{GnsClientDriver, GnsConfig, MockGnsNetwork};
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
 use reelback_udp::{
@@ -31,20 +32,6 @@ use reelback_webtransport_web::{
 };
 use reelback_wire::{ComponentSchema, FieldDesc, FieldKind, SchemaTable, ViewMask};
 use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
-
-fn exercise_client_unqualified<C: ClientTransport>(client: &mut C, now: Timestamp) {
-    let mut events = Vec::new();
-    let _ = client.poll_client(now, &mut events, PollBudget::default());
-    let _ = client.capabilities();
-    let _ = client.payload_limits();
-    let _ = client.telemetry(now);
-    let _ = client.try_send(OutboundMessage::fast_input(vec![1], None), now);
-    client.flush(now);
-    client.notify_visibility(false, now);
-    client.notify_visibility(true, now);
-    let _ = client.take_resync_needed();
-    client.disconnect(DisconnectReason::LocalClose(0));
-}
 
 #[test]
 fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
@@ -183,19 +170,40 @@ fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
     wt_cli.flush(now);
     wt_cli.disconnect(DisconnectReason::LocalClose(0));
 
-    // 5. WebRtcClientDriver, GnsClientDriver, WebTransportWebCore, WebSocketWebCore.
+    // 5. WebRtcClientDriver, GnsClientDriver, WebTransportWebCore, WebSocketWebCore —
+    //    call every ClientTransport method directly on concrete types (never generic `C`) so
+    //    any E0034 method ambiguity under `use reelback::prelude::*;` is caught at compile time!
     let mut rtc_cli = WebRtcClientDriver::new(
         WebRtcConfig::default(),
         SocketAddr::from(([127, 0, 0, 1], 45_001)),
         Vec::new(),
     )
     .unwrap();
-    exercise_client_unqualified(&mut rtc_cli, now);
+    let mut ev_buf = Vec::new();
+    let _ = rtc_cli.poll_client(now, &mut ev_buf, PollBudget::default());
+    let _ = rtc_cli.capabilities();
+    let _ = rtc_cli.payload_limits();
+    let _ = rtc_cli.telemetry(now);
+    let _ = rtc_cli.try_send(OutboundMessage::fast_input(vec![1], None), now);
+    rtc_cli.flush(now);
+    rtc_cli.notify_visibility(false, now);
+    rtc_cli.notify_visibility(true, now);
+    let _ = rtc_cli.take_resync_needed();
+    rtc_cli.disconnect(DisconnectReason::LocalClose(0));
 
     let gns_net = MockGnsNetwork::new();
     let mut gns_cli =
         GnsClientDriver::new(gns_net.create_backend(), GnsConfig::default(), Vec::new()).unwrap();
-    exercise_client_unqualified(&mut gns_cli, now);
+    let _ = gns_cli.poll_client(now, &mut ev_buf, PollBudget::default());
+    let _ = gns_cli.capabilities();
+    let _ = gns_cli.payload_limits();
+    let _ = gns_cli.telemetry(now);
+    let _ = gns_cli.try_send(OutboundMessage::fast_input(vec![1], None), now);
+    gns_cli.flush(now);
+    gns_cli.notify_visibility(false, now);
+    gns_cli.notify_visibility(true, now);
+    let _ = gns_cli.take_resync_needed();
+    gns_cli.disconnect(DisconnectReason::LocalClose(0));
 
     let mut wt_web = WebTransportWebCore::connect(
         "https://example.test".into(),
@@ -411,13 +419,41 @@ fn live_anti_priority_inversion_and_ws_reliable_fallback_admission() {
     let ws_sid = ws_sid.expect("WS server connected");
     assert!(ws_cli_connected);
 
-    // Hold server with zero budget while pacing 24 `UnreliableLatest` snapshots across TCP so
-    // the server's 4-slot inbound queue genuinely saturates and sheds stale snapshots.
+    // Hold server with zero budget while sending `UnreliableLatest` snapshots across TCP.
+    // Wait until each snapshot is handed off from the client's `LatestSnapshotSlot` to TCP before
+    // submitting the next one so the stream genuinely saturates the server's 4-slot inbound queue
+    // (instead of coalescing locally on the client) and deterministically proves server shedding!
+    let mut sent_to_tcp = 0usize;
     for i in 0..24u8 {
         ws_cli
             .try_send(OutboundMessage::fast_snapshot(vec![i; 64], None), now())
             .unwrap();
         ws_cli.flush(now());
+        sent_to_tcp += 1;
+        let handoff_deadline = Instant::now() + Duration::from_secs(2);
+        while ws_cli
+            .telemetry(now())
+            .is_some_and(|t| t.lanes[Lane::UnreliableLatest.index()].queued_messages > 0)
+            && Instant::now() < handoff_deadline
+        {
+            let _ = ws_srv.poll(
+                now(),
+                &mut s_evs,
+                PollBudget {
+                    max_events: 0,
+                    max_bytes: 0,
+                },
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if ws_srv.telemetry(ws_sid, now()).unwrap().application_drops > 0 && sent_to_tcp >= 12 {
+            break;
+        }
+    }
+    let drop_deadline = Instant::now() + Duration::from_secs(4);
+    while ws_srv.telemetry(ws_sid, now()).unwrap().application_drops == 0
+        && Instant::now() < drop_deadline
+    {
         let _ = ws_srv.poll(
             now(),
             &mut s_evs,
@@ -428,6 +464,10 @@ fn live_anti_priority_inversion_and_ws_reliable_fallback_admission() {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(
+        ws_srv.telemetry(ws_sid, now()).unwrap().application_drops > 0,
+        "WS server must deterministically observe UnreliableLatest shedding while paused"
+    );
     ws_cli
         .try_send(
             OutboundMessage::reliable_ordered(b"ws-marker".to_vec()),
@@ -435,17 +475,6 @@ fn live_anti_priority_inversion_and_ws_reliable_fallback_admission() {
         )
         .unwrap();
     ws_cli.flush(now());
-    for _ in 0..10 {
-        let _ = ws_srv.poll(
-            now(),
-            &mut s_evs,
-            PollBudget {
-                max_events: 0,
-                max_bytes: 0,
-            },
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
     let mut saw_marker = false;
     let mut latest_rx = 0usize;
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -465,14 +494,14 @@ fn live_anti_priority_inversion_and_ws_reliable_fallback_admission() {
     }
     assert!(saw_marker);
     assert!(
-        latest_rx < 24,
-        "WS ReliableFallback must shed stale UnreliableLatest snapshots under saturation (got {latest_rx}/24)"
+        latest_rx < sent_to_tcp,
+        "WS ReliableFallback must shed stale UnreliableLatest snapshots under saturation (got {latest_rx}/{sent_to_tcp})"
     );
     let srv_drops = ws_srv.telemetry(ws_sid, now()).unwrap().application_drops;
     let cli_drops = ws_cli.telemetry(now()).unwrap().application_drops;
     assert!(
-        srv_drops + cli_drops >= (24 - latest_rx) as u64 && srv_drops > 0,
-        "shedding UnreliableLatest must account application_drops on server (srv={srv_drops}, cli={cli_drops}, rx={latest_rx})"
+        srv_drops + cli_drops >= (sent_to_tcp - latest_rx) as u64 && srv_drops > 0,
+        "shedding UnreliableLatest must account application_drops on server (srv={srv_drops}, cli={cli_drops}, rx={latest_rx}, sent={sent_to_tcp})"
     );
 
     // Now send 16 `UnreliableFast` inputs while holding server with zero budget -> MUST NOT drop ANY!
@@ -900,6 +929,13 @@ fn live_telemetry_non_none_and_server_room_egress_adapts() {
                 "{name} driver must report non-None estimated_bandwidth_bps (got {tel:?})"
             );
         }
+        // Clean loopback MUST NEVER suffer phantom 50%/100% loss telemetry!
+        if let Some(loss) = tel.packet_loss_ppm {
+            assert!(
+                loss <= 10_000,
+                "{name} driver reported phantom loss on clean loopback: {loss} ppm ({tel:?})"
+            );
+        }
     }
     let status = server.egress_status();
     assert!(
@@ -907,6 +943,137 @@ fn live_telemetry_non_none_and_server_room_egress_adapts() {
         "wan_tuned ServerRoom must compute active per-peer egress budget (got {status:?})"
     );
     for (sid, _) in server.in_game_peers() {
-        assert!(server.peer_telemetry(sid, now()).is_some());
+        let s_tel = server
+            .peer_telemetry(sid, now())
+            .expect("server peer telemetry");
+        if let Some(loss) = s_tel.packet_loss_ppm {
+            assert!(
+                loss <= 10_000,
+                "server reported phantom loss on clean loopback for {sid:?}: {loss} ppm ({s_tel:?})"
+            );
+        }
     }
+}
+
+#[test]
+fn server_room_egress_adapts_downward_under_lower_bandwidth_capacity() {
+    static FIELDS: [FieldDesc; 1] =
+        [
+            FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1000 })
+                .with_view(ViewMask::PUBLIC),
+        ];
+    let schema = ComponentSchema::new("Unit", 1, &FIELDS).unwrap();
+    let comp = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+
+    let run_with_bw = |bw_bytes_per_sec: u64| -> (usize, usize) {
+        let net = SimNetwork::new(77);
+        let srv_drv = net.create_endpoint();
+        let cli_drv = net.create_endpoint();
+        let mut profile = LinkProfile::lan();
+        profile.jitter_us = 0;
+        profile.one_way_latency_us = 10_000;
+        profile.bandwidth_bytes_per_sec = Some(bw_bytes_per_sec);
+        let (_sa, sb) = net
+            .try_connect_pair(&srv_drv, &cli_drv, profile, profile)
+            .unwrap();
+
+        let mut cfg = ServerRoomConfig::wan_tuned(EgressBudgetConfig {
+            max_room_egress_bps: 10_000_000,
+            max_peer_egress_bps: 0,
+            nominal_tick_hz: 60,
+            min_peer_datagram_bytes: 64,
+            per_packet_overhead_bytes: 0,
+            respect_peer_telemetry: true,
+        });
+        cfg.max_datagram_bytes = 1200;
+        let mut server = ServerRoom::new(schemas.clone(), cfg);
+        server.mount_driver(srv_drv);
+        let mut client = ClientRoom::new(
+            SingleSessionClient::new(cli_drv, sb),
+            schemas.clone(),
+            ClientRoomConfig::default(),
+        );
+
+        // Bring client into PeerStage::InGame so ServerRoom actively budgets egress for it.
+        let mut now = Timestamp::from_millis(10);
+        let mut s_evs = Vec::new();
+        let mut c_evs = Vec::new();
+        for _ in 0..8 {
+            let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+            let _ = client.poll(now, PollBudget::default(), &mut c_evs);
+            if client.is_connected() && client.stage() == PeerStage::Loading {
+                let _ = client.signal_in_game();
+            }
+            client.driver_mut().flush(now);
+            now = now.saturating_add_micros(20_000);
+            if server.in_game_peer_count() == 1 {
+                break;
+            }
+        }
+        assert_eq!(server.in_game_peer_count(), 1);
+
+        // Populate 24 distinct entities and broadcast 30 ticks (0.5s at 60 Hz) to observe sustained
+        // token-bucket budgeting, throttling, and total emitted bytes under link capacity.
+        let entities: Vec<EntityKey> = (1..=24u64)
+            .map(|id| EntityKey::try_from_raw(id, 0).unwrap())
+            .collect();
+        let mut total_packets = 0usize;
+        for step in 1..=30u64 {
+            now = now.saturating_add_micros(16_667);
+            let ct = CompletedTick(step);
+            for (idx, &e) in entities.iter().enumerate() {
+                server
+                    .upsert_component(e, comp, ct, &[(idx as u32 + step as u32) % 1000], false)
+                    .unwrap();
+            }
+            total_packets += server
+                .broadcast_tick(
+                    ct,
+                    now,
+                    |_, _, vis, cands| {
+                        for &e in &entities {
+                            vis.push((e, ViewMask::PUBLIC));
+                            cands.push(PriorityCandidate {
+                                entity: e,
+                                component: comp,
+                                view: ViewMask::PUBLIC,
+                                base_relevance: 1200,
+                                spawn_gen: 0,
+                            });
+                        }
+                    },
+                    &mut NoopTelemetrySink,
+                )
+                .unwrap();
+            let _ = client.poll(now, PollBudget::default(), &mut c_evs);
+            client.driver_mut().flush(now);
+            let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+        }
+        let bytes_sent = server
+            .in_game_peers()
+            .next()
+            .and_then(|(sid, _)| server.peer_telemetry(sid, now))
+            .map(|t| t.tx_bytes as usize)
+            .unwrap_or(0);
+        assert!(
+            total_packets >= 1,
+            "expected state batches to be transmitted at bw={bw_bytes_per_sec} B/s"
+        );
+        (server.egress_status().active_peer_budget_bytes, bytes_sent)
+    };
+
+    // High-capacity 120 KB/s link vs constrained 12 KB/s link at 60 Hz:
+    // `ServerRoom` MUST scale its per-peer egress budget and emitted bytes strictly downward!
+    let (high_budget, high_sent) = run_with_bw(120_000);
+    let (low_budget, low_sent) = run_with_bw(12_000);
+    assert!(
+        high_budget > low_budget * 4,
+        "ServerRoom egress budget did not adapt downward: high={high_budget} low={low_budget}"
+    );
+    assert!(
+        high_sent > low_sent,
+        "ServerRoom emitted bytes did not adapt downward: high_sent={high_sent} low_sent={low_sent} low_budget={low_budget}"
+    );
 }

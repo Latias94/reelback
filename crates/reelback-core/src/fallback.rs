@@ -423,6 +423,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
     fn enter_backoff_or_stop(&mut self, now: Timestamp, emit_terminal: bool) {
         if self.policy.max_cycles.is_some_and(|max| self.cycle >= max) {
             self.stop_terminal(
+                FallbackStopReason::Exhausted,
                 self.last_failure.unwrap_or(DisconnectReason::TimedOut),
                 emit_terminal,
             );
@@ -432,6 +433,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         self.cycle = self.cycle.saturating_add(1);
         if until <= now {
             self.stop_terminal(
+                FallbackStopReason::Exhausted,
                 self.last_failure.unwrap_or(DisconnectReason::TimedOut),
                 emit_terminal,
             );
@@ -440,15 +442,23 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         }
     }
 
-    fn stop_terminal(&mut self, reason: DisconnectReason, emit_disconnect: bool) {
-        self.pending_resync = false;
-        self.force_sequential_cycle = false;
-        let stop = match reason {
+    const fn stop_reason_for_non_retryable(reason: DisconnectReason) -> FallbackStopReason {
+        match reason {
             DisconnectReason::AuthRejected(code) => FallbackStopReason::AuthRejected(code),
             DisconnectReason::LocalClose(_) => FallbackStopReason::LocalCancelled,
             DisconnectReason::RemoteClose(code) => FallbackStopReason::RemoteClosed(code),
             _ => FallbackStopReason::Exhausted,
-        };
+        }
+    }
+
+    fn stop_terminal(
+        &mut self,
+        stop: FallbackStopReason,
+        reason: DisconnectReason,
+        emit_disconnect: bool,
+    ) {
+        self.pending_resync = false;
+        self.force_sequential_cycle = false;
         if let Racing { attempts, .. } = &mut self.state {
             for attempt in attempts.iter_mut() {
                 attempt.driver.disconnect(DisconnectReason::LocalClose(0));
@@ -615,7 +625,11 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                         Err(reason) => {
                             self.last_failure = Some(reason);
                             if !reason.is_retryable() {
-                                self.stop_terminal(reason, true);
+                                self.stop_terminal(
+                                    Self::stop_reason_for_non_retryable(reason),
+                                    reason,
+                                    true,
+                                );
                             } else if index + 1 < self.candidates.len() {
                                 self.state = Idle {
                                     next_index: index + 1,
@@ -759,7 +773,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     for mut a in attempts {
                         a.driver.disconnect(DisconnectReason::LocalClose(0));
                     }
-                    self.stop_terminal(reason, true);
+                    self.stop_terminal(Self::stop_reason_for_non_retryable(reason), reason, true);
                     return None;
                 }
 
@@ -879,7 +893,11 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                             for mut a in attempts {
                                 a.driver.disconnect(DisconnectReason::LocalClose(0));
                             }
-                            self.stop_terminal(reason, true);
+                            self.stop_terminal(
+                                Self::stop_reason_for_non_retryable(reason),
+                                reason,
+                                true,
+                            );
                             return None;
                         }
                         // RFC 8305 §5: synchronous candidate failure must immediately try the next

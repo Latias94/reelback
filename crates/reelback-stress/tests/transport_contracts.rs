@@ -784,7 +784,12 @@ fn fallback_reject_and_timeout_retire_pending_sessions() {
         } else {
             assert_eq!(f.stop_reason(), Some(FallbackStopReason::Exhausted));
             assert_eq!(f.last_failure(), Some(DisconnectReason::TimedOut));
-            assert!(events.is_empty());
+            assert_eq!(
+                events,
+                vec![ClientTransportEvent::Disconnected {
+                    reason: DisconnectReason::TimedOut,
+                }]
+            );
         }
         // A single-slot server must accept a new peer even after a cancelled dial.
         let replacement = s.connect_local_client(vec![1]);
@@ -837,6 +842,15 @@ fn fallback_never_reuses_external_session_ids() {
         for &old in &ids {
             assert_ne!(old, external);
             assert!(f.capabilities(old).is_none());
+            assert_eq!(
+                f.try_send(old, OutboundMessage::fast_input(vec![1], None), now)
+                    .unwrap_err()
+                    .error,
+                SendError::NotConnected
+            );
+            // Disconnecting a retired generational handle MUST be a no-op on the live session.
+            f.disconnect(old, DisconnectReason::LocalClose(99));
+            assert!(f.capabilities(external).is_some());
         }
         ids.push(external);
         s.disconnect(inner, DisconnectReason::LocalClose(7));
