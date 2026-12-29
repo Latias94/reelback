@@ -12,7 +12,33 @@ pub(super) enum Shape {
 }
 
 impl Shape {
-    pub(super) fn parse(ty: &Type) -> syn::Result<(Self, &Type)> {
+    pub(super) fn for_codec<'a>(
+        ty: &'a Type,
+        kind: &ParsedFieldKind,
+    ) -> syn::Result<(Self, &'a Type)> {
+        let (shape, inner) = Self::parse(ty)?;
+        let (n, primitive) = match kind {
+            ParsedFieldKind::Quat => (4, "f32"),
+            ParsedFieldKind::FixedVec { len, .. } => (*len, "f32"),
+            ParsedFieldKind::DyadicVec { len, .. } => (*len, "f64"),
+            _ => return Ok((shape, inner)),
+        };
+        if !matches!(shape, Self::Array(len) if len == n)
+            || !matches!(inner, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == primitive))
+        {
+            return Err(syn::Error::new_spanned(
+                ty,
+                format!("expected [{primitive}; {n}] for this codec"),
+            ));
+        }
+        if matches!(kind, ParsedFieldKind::Quat) {
+            Ok((Self::Scalar, ty))
+        } else {
+            Ok((shape, inner))
+        }
+    }
+
+    fn parse(ty: &Type) -> syn::Result<(Self, &Type)> {
         if let Type::Array(array) = ty {
             let invalid = || {
                 syn::Error::new_spanned(
@@ -115,6 +141,10 @@ impl ParsedField<'_> {
             ParsedFieldKind::EnumU32 { tag: Some(tag), .. } => quote!(.with_semantic_tag(#tag)),
             ParsedFieldKind::EnumU32 { .. } => {
                 quote!(.with_semantic_tag(<#ty as #wire::ReplicatedEnum>::TAG))
+            }
+            ParsedFieldKind::FixedVec { min, max, .. } => {
+                let tag = format!("fixed.v1:{:08x}:{:08x}", min.to_bits(), max.to_bits());
+                quote!(.with_semantic_tag(#tag))
             }
             _ => TokenStream::new(),
         };

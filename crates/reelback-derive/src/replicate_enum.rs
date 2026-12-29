@@ -29,7 +29,11 @@ pub(super) fn expand(ast: &DeriveInput) -> syn::Result<TokenStream> {
             }
         })?;
     }
-    let wire = super::attr::crate_path(&ast.attrs, |m| Err(m.error("expected crate_path")))?;
+    let wire =
+        super::attr::crate_path(
+            &ast.attrs,
+            |m| Err(m.error("expected crate_path or facade")),
+        )?;
     let count = data.variants.len();
     if !(1..=65535).contains(&count) {
         return Err(syn::Error::new_spanned(
