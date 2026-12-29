@@ -555,7 +555,8 @@ pub struct ServerRoom {
 impl ServerRoom {
     /// Creates an authoritative server room for `schemas` governed by `config`.
     #[must_use]
-    pub fn new(schemas: SchemaTable, config: ServerRoomConfig) -> Self {
+    pub fn new(schemas: SchemaTable, mut config: ServerRoomConfig) -> Self {
+        config.input_buffer = config.input_buffer.normalized();
         let max_words = schemas
             .schemas()
             .iter()
