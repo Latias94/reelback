@@ -64,7 +64,7 @@ pub(super) async fn run_active_session(
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: EventSender,
     rt: Handle,
-) {
+) -> (DisconnectReason, bool) {
     let mut limits =
         current_payload_limits(&conn, max_reliable_message, config.preferred_bulk_chunk, 1);
     limits.max_unreliable_payload = limits
@@ -300,11 +300,14 @@ pub(super) async fn run_active_session(
     // Wait for local disconnect, driver shutdown (`watch`), channel drop (`None`), or remote close.
     let connection_close =
         || async { map_connection_error(conn.closed().await, accept_auth_reject) };
-    let disconnect_reason = tokio::select! {
+    let (disconnect_reason, local_initiated) = tokio::select! {
         biased;
-        reason = local_close(&mut close_rx, &mut shutdown_rx) => reason,
-        reason = &mut ordered => resolve_lane_exit(reason,connection_close()).await,
-        reason = &mut receive => resolve_sibling_exit(reason, &mut ordered, connection_close()).await,
+        reason = local_close(&mut close_rx, &mut shutdown_rx) => (reason, true),
+        reason = &mut ordered => (resolve_lane_exit(reason, connection_close()).await, false),
+        reason = &mut receive => (
+            resolve_sibling_exit(reason, &mut ordered, connection_close()).await,
+            false,
+        ),
         done = tx_task.join_next() => {
             let reason = match done {
                 Some(Ok((reason, streams))) => {
@@ -314,12 +317,15 @@ pub(super) async fn run_active_session(
                 _ => DisconnectReason::TransportFault(reelback_core::TransportFaultKind::IoError),
             };
             if let Ok(explicit) = close_rx.try_recv() {
-                explicit
+                (explicit, true)
             } else {
-                resolve_sibling_exit(reason, &mut ordered, connection_close()).await
+                (
+                    resolve_sibling_exit(reason, &mut ordered, connection_close()).await,
+                    false,
+                )
             }
         },
-        reason = connection_close() => reason,
+        reason = connection_close() => (reason, false),
     };
 
     match disconnect_reason {
@@ -354,6 +360,7 @@ pub(super) async fn run_active_session(
     event_tx
         .finish_session(session_permit, session_id, disconnect_reason)
         .await;
+    (disconnect_reason, local_initiated)
 }
 
 // Slot zero gets the whole Unordered budget. Each Bulk slot can absorb a

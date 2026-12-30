@@ -165,7 +165,7 @@ pub(super) async fn run_server_session(
     // Release handshake permit now that the authenticated session permit is held.
     drop(handshake);
 
-    run_active_session(
+    let _ = run_active_session(
         ready,
         conn,
         conn_guard,
@@ -226,6 +226,79 @@ fn client_response(
     Ok(response)
 }
 
+/// Upstream `wtransport 0.7.2` (`BiagioFesta/wtransport#331`) reads HTTP/3 control-stream
+/// `SETTINGS` frames with a non-cancel-safe `Frame::read_async` inside `Worker::run_impl`'s
+/// `tokio::select!`. Under CPU contention, a split `SETTINGS` frame can be cancelled mid-read
+/// and abort initial `endpoint.connect()` with an HTTP/3 framing/settings error before any
+/// Reelback stream or `AuthHook` payload is ever sent.
+///
+/// Retrying strictly on those pre-session H3 control-stream errors—inside the same cumulative
+/// `handshake_timeout_ms` deadline and respecting `shutdown_rx`—never replays `auth_payload`
+/// and never masks TLS, certificate-pinning, unreachable-host, or `SessionRejected` failures.
+const MAX_H3_SETUP_RETRIES: usize = 2;
+
+fn is_transient_h3_close(code: u64, reason: &[u8]) -> bool {
+    const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+    const H3_FRAME_ERROR: u64 = 0x0106;
+    const H3_EXCESSIVE_LOAD: u64 = 0x0107;
+    const H3_SETTINGS_ERROR: u64 = 0x0109;
+    const H3_MISSING_SETTINGS: u64 = 0x010a;
+
+    reason.is_empty()
+        && matches!(
+            code,
+            H3_FRAME_UNEXPECTED
+                | H3_FRAME_ERROR
+                | H3_EXCESSIVE_LOAD
+                | H3_SETTINGS_ERROR
+                | H3_MISSING_SETTINGS
+        )
+}
+
+fn is_transient_h3_setup_error(err: &wtransport::error::ConnectingError) -> bool {
+    use wtransport::error::{ConnectingError, ConnectionError};
+    match err {
+        ConnectingError::ConnectionError(ConnectionError::LocalH3Error(_)) => true,
+        ConnectingError::ConnectionError(ConnectionError::ApplicationClosed(close)) => {
+            is_transient_h3_close(close.code().into_inner(), close.reason())
+        }
+        _ => false,
+    }
+}
+
+async fn connect_with_h3_setup_retry(
+    endpoint: &Endpoint<wtransport::endpoint::endpoint_side::Client>,
+    url: &str,
+    deadline: tokio::time::Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Connection, reelback_driver_tokio::HandshakeStepError> {
+    for attempt in 0..=MAX_H3_SETUP_RETRIES {
+        match run_until_deadline_or_shutdown(deadline, shutdown_rx, endpoint.connect(url)).await? {
+            Ok(conn) => return Ok(conn),
+            Err(err) if attempt < MAX_H3_SETUP_RETRIES && is_transient_h3_setup_error(&err) => {
+                continue;
+            }
+            Err(_) => return Err(reelback_driver_tokio::HandshakeStepError::Io),
+        }
+    }
+    Err(reelback_driver_tokio::HandshakeStepError::Io)
+}
+
+fn close_drain_budget(reason: DisconnectReason, local_initiated: bool) -> Duration {
+    if local_initiated {
+        Duration::from_secs(1)
+    } else if matches!(
+        reason,
+        DisconnectReason::AuthRejected(_) | DisconnectReason::ServerFull
+    ) {
+        // Flush the client's close ack so the server exits `REJECT_PEER_WAIT` promptly
+        // without holding a closed client endpoint alive for a full 1s draining window.
+        Duration::from_millis(100)
+    } else {
+        Duration::ZERO
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_client_session(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Client>,
@@ -238,7 +311,8 @@ pub(super) async fn run_client_session(
     rt: Handle,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(config.handshake_timeout_ms);
-    let conn = match handshake_io(deadline, &mut shutdown_rx, endpoint.connect(&url)).await {
+    let conn = match connect_with_h3_setup_retry(&endpoint, &url, deadline, &mut shutdown_rx).await
+    {
         Ok(c) => Arc::new(c),
         Err(error) => {
             report_handshake_error(
@@ -441,7 +515,7 @@ pub(super) async fn run_client_session(
     else {
         return;
     };
-    run_active_session(
+    let (reason, local_initiated) = run_active_session(
         ready,
         conn,
         conn_guard,
@@ -458,8 +532,57 @@ pub(super) async fn run_client_session(
         rt,
     )
     .await;
-    // Keep the client endpoint alive while QUIC transmits the application close.
-    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    // Keep the client endpoint alive only while QUIC still needs to flush our close.
+    let drain_budget = close_drain_budget(reason, local_initiated);
+    if !drain_budget.is_zero() {
+        let _ = tokio::time::timeout(drain_budget, endpoint.wait_idle()).await;
+    }
+}
+
+#[test]
+fn h3_setup_retry_filter_is_narrow_and_drain_budget_skips_remote_closes() {
+    use wtransport::error::{ConnectingError, ConnectionError};
+
+    for code in [0x0105, 0x0106, 0x0107, 0x0109, 0x010a] {
+        assert!(is_transient_h3_close(code, b""));
+        assert!(!is_transient_h3_close(code, b"AUTH:403"));
+    }
+    for code in [0, 403, 409, 0x0100, 0x0104, 0x010b, 0x010e] {
+        assert!(!is_transient_h3_close(code, b""));
+    }
+    assert!(!is_transient_h3_setup_error(
+        &ConnectingError::SessionRejected
+    ));
+    assert!(!is_transient_h3_setup_error(
+        &ConnectingError::ConnectionError(ConnectionError::TimedOut)
+    ));
+    assert!(!is_transient_h3_setup_error(
+        &ConnectingError::ConnectionError(ConnectionError::LocallyClosed)
+    ));
+    assert_eq!(
+        close_drain_budget(DisconnectReason::LocalClose(42), true),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        close_drain_budget(DisconnectReason::auth_rejected(409), true),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        close_drain_budget(DisconnectReason::auth_rejected(409), false),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        close_drain_budget(DisconnectReason::ServerFull, false),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        close_drain_budget(DisconnectReason::RemoteClose(0), false),
+        Duration::ZERO
+    );
+    assert_eq!(
+        close_drain_budget(DisconnectReason::TimedOut, false),
+        Duration::ZERO
+    );
 }
 
 #[test]

@@ -42,6 +42,15 @@ impl AuthHook for TokenAuth {
     }
 }
 
+fn poll_pause(spins: &mut u32) {
+    if *spins < 4 {
+        *spins += 1;
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn poll_until<D: TransportDriver>(
     driver: &mut D,
     timeout: Duration,
@@ -49,6 +58,7 @@ fn poll_until<D: TransportDriver>(
 ) -> Option<TransportEvent> {
     let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
+    let mut spins = 0u32;
     while Instant::now() < deadline {
         events.clear();
         let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
@@ -57,7 +67,7 @@ fn poll_until<D: TransportDriver>(
                 return Some(ev);
             }
         }
-        std::thread::yield_now();
+        poll_pause(&mut spins);
     }
     None
 }
@@ -69,6 +79,7 @@ fn poll_client_until<C: ClientTransport>(
 ) -> Option<ClientTransportEvent> {
     let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
+    let mut spins = 0u32;
     while Instant::now() < deadline {
         events.clear();
         let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
@@ -77,7 +88,7 @@ fn poll_client_until<C: ClientTransport>(
                 return Some(ev);
             }
         }
-        std::thread::yield_now();
+        poll_pause(&mut spins);
     }
     None
 }

@@ -34,6 +34,15 @@ impl AuthHook for TokenAuthHook {
     }
 }
 
+fn poll_pause(spins: &mut u32) {
+    if *spins < 4 {
+        *spins += 1;
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn poll_until<D: TransportDriver>(
     driver: &mut D,
     timeout: Duration,
@@ -41,6 +50,7 @@ fn poll_until<D: TransportDriver>(
 ) -> Option<TransportEvent> {
     let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
+    let mut spins = 0u32;
     while Instant::now() < deadline {
         events.clear();
         let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
@@ -49,7 +59,7 @@ fn poll_until<D: TransportDriver>(
                 return Some(ev);
             }
         }
-        std::thread::yield_now();
+        poll_pause(&mut spins);
     }
     None
 }
@@ -61,6 +71,7 @@ fn poll_client_until<C: ClientTransport>(
 ) -> Option<ClientTransportEvent> {
     let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
+    let mut spins = 0u32;
     while Instant::now() < deadline {
         events.clear();
         let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
@@ -69,9 +80,41 @@ fn poll_client_until<C: ClientTransport>(
                 return Some(ev);
             }
         }
-        std::thread::yield_now();
+        poll_pause(&mut spins);
     }
     None
+}
+
+fn expect_client_connected<C: ClientTransport>(
+    driver: &mut C,
+    timeout: Duration,
+    context: &str,
+) -> ClientTransportEvent {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut events = Vec::new();
+    let mut spins = 0u32;
+    while Instant::now() < deadline {
+        events.clear();
+        let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
+        for ev in events.drain(..) {
+            match ev {
+                ClientTransportEvent::Connected { .. } => return ev,
+                ClientTransportEvent::Disconnected { reason } => {
+                    panic!(
+                        "client disconnected before Connected ({context}) after {:?}: {reason:?}",
+                        started.elapsed()
+                    );
+                }
+                _ => {}
+            }
+        }
+        poll_pause(&mut spins);
+    }
+    panic!(
+        "client timed out waiting for Connected ({context}) after {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -223,6 +266,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let mut received_ord = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut evs = Vec::new();
+    let mut spins = 0u32;
     while received_ord.len() < 24 && Instant::now() < deadline {
         evs.clear();
         let _ = client.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -233,7 +277,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
                 received_ord.push(u32::from_le_bytes(payload.as_slice().try_into().unwrap()));
             }
         }
-        std::thread::yield_now();
+        poll_pause(&mut spins);
     }
     let expected_ord: Vec<u32> = (0..24u32).collect();
     assert_eq!(received_ord, expected_ord);
@@ -266,6 +310,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
 
     let mut received_bulk: Vec<Vec<u8>> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut bulk_spins = 0u32;
     while received_bulk.len() < 3 && Instant::now() < deadline {
         evs.clear();
         let _ = client.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -276,7 +321,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
                 received_bulk.push(payload.into_vec());
             }
         }
-        std::thread::yield_now();
+        poll_pause(&mut bulk_spins);
     }
     assert_eq!(received_bulk.len(), 3);
     assert!(received_bulk.contains(&small_bulk));
@@ -744,7 +789,7 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
         }
     ));
     // Polling again across yields (and after server observes teardown) must never resurrect.
-    let _ = poll_until(&mut server, Duration::from_secs(3), |ev| {
+    let _ = poll_until(&mut server, Duration::from_millis(250), |ev| {
         matches!(ev, TransportEvent::Disconnected { .. })
     });
     for _ in 0..32 {
@@ -801,11 +846,10 @@ fn check_active_closes(cases: &[(bool, DisconnectReason, DisconnectReason)], ite
                 rt.handle(),
             )
             .unwrap();
-            assert!(
-                poll_client_until(&mut client, Duration::from_secs(5), |ev| {
-                    matches!(ev, ClientTransportEvent::Connected { .. })
-                })
-                .is_some()
+            expect_client_connected(
+                &mut client,
+                Duration::from_secs(5),
+                &format!("iteration={iteration}, from_server={from_server}, sent={sent:?}"),
             );
             let sid = connected(&mut server);
             let timeout = Duration::from_secs(5);
@@ -832,6 +876,19 @@ fn check_active_closes(cases: &[(bool, DisconnectReason, DisconnectReason)], ite
                     observed,
                     Some(ClientTransportEvent::Disconnected { reason: expected }),
                     "iteration {iteration}, from_server={from_server}, sent={sent:?}"
+                );
+                let server_observed = poll_until(
+                    &mut server,
+                    timeout,
+                    |ev| matches!(ev, TransportEvent::Disconnected { session, .. } if *session == sid),
+                );
+                assert_eq!(
+                    server_observed,
+                    Some(TransportEvent::Disconnected {
+                        session: sid,
+                        reason: sent
+                    }),
+                    "server teardown iteration {iteration}, sent={sent:?}"
                 );
             } else {
                 client.disconnect(sent);
