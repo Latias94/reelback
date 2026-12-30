@@ -1,3 +1,4 @@
+use super::desync::{DesyncBisectState, DesyncResponderState};
 use crate::{BeforeFrame, CompletedTick, FastAckMessage, Timestamp};
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -5,106 +6,6 @@ use alloc::{
 };
 pub(super) const MAX_EARLY_PACKETS: usize = 32;
 const MTU_TIMEOUT_US: u64 = 250_000;
-pub(super) const MAX_DESYNC_BISECT_ROUNDS: u8 = 12;
-pub(super) const MAX_DESYNC_PROBE_RETRIES: u8 = 6;
-pub(super) const DESYNC_PROBE_MIN_RETRY_US: u64 = 100_000;
-pub(super) const DESYNC_PROBE_MAX_RETRY_US: u64 = 2_000_000;
-pub(super) const DESYNC_RELIABLE_TIMEOUT_US: u64 = 5_000_000;
-pub(super) const DESYNC_REPLY_RETRY_COOLDOWN_US: u64 = 50_000;
-pub(super) const DESYNC_REPLY_BURST: u16 = 32;
-pub(super) const DESYNC_REPLY_REFILL_US: u64 = 250_000;
-
-pub(super) struct DesyncBisectState {
-    pub basis_token: u64,
-    pub detected_tick: CompletedTick,
-    pub detected_local_digest: [u8; 32],
-    pub detected_remote_digest: [u8; 32],
-    /// Highest tick proven matching on this `basis_token` (`None` if none known yet).
-    pub last_matched: Option<CompletedTick>,
-    /// Lower search floor advanced when remote evicted older ticks (distinct from `last_matched`).
-    pub probe_floor: Option<CompletedTick>,
-    /// Lowest tick proven diverging on this `basis_token` (starts at `detected_tick`).
-    pub first_divergent: CompletedTick,
-    pub first_divergent_local_digest: [u8; 32],
-    pub first_divergent_remote_digest: [u8; 32],
-    pub first_divergent_stage: Option<u8>,
-    pub stage_probe_sent: bool,
-    pub probe_id: u32,
-    pub rounds_completed: u8,
-    pub retries_in_round: u8,
-    pub last_sent_at: Option<Timestamp>,
-    pub awaiting_reply: bool,
-    /// Snapshotted `(tick, local_cumulative_prefix)` pairs sent in the active round so RTT-window
-    /// eviction under `DetectAndReport` never drops valid replies.
-    pub active_probes: Vec<(CompletedTick, [u8; 32])>,
-    pub active_probe_wants_stages: bool,
-}
-
-impl DesyncBisectState {
-    #[inline]
-    pub fn search_lower_bound(&self) -> Option<CompletedTick> {
-        match (self.last_matched, self.probe_floor) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct DesyncResponderState {
-    pub basis_token: Option<u64>,
-    pub last_probe_id: Option<u32>,
-    pub last_reply_at: Option<Timestamp>,
-    pub last_refill_at: Option<Timestamp>,
-    pub tokens: u16,
-}
-
-impl DesyncResponderState {
-    pub fn allow_reply(&mut self, basis: u64, probe_id: u32, now: Timestamp) -> bool {
-        if self.basis_token != Some(basis) {
-            self.basis_token = Some(basis);
-            self.last_probe_id = None;
-            self.last_reply_at = None;
-            self.last_refill_at = Some(now);
-            self.tokens = DESYNC_REPLY_BURST;
-        }
-        if let Some(last_refill) = self.last_refill_at {
-            let elapsed = now.saturating_sub(last_refill);
-            let gained = elapsed / DESYNC_REPLY_REFILL_US;
-            if gained > 0 {
-                let add = gained.min(u64::from(DESYNC_REPLY_BURST)) as u16;
-                self.tokens = self.tokens.saturating_add(add).min(DESYNC_REPLY_BURST);
-                self.last_refill_at = Some(
-                    last_refill
-                        .saturating_add_micros(gained.saturating_mul(DESYNC_REPLY_REFILL_US)),
-                );
-            }
-        } else {
-            self.last_refill_at = Some(now);
-            self.tokens = DESYNC_REPLY_BURST;
-        }
-        if self.tokens == 0 {
-            return false;
-        }
-        let is_new_probe = self.last_probe_id.is_none_or(|prev| probe_id > prev);
-        if !is_new_probe
-            && self
-                .last_reply_at
-                .is_some_and(|at| now.saturating_sub(at) < DESYNC_REPLY_RETRY_COOLDOWN_US)
-        {
-            return false;
-        }
-        self.tokens -= 1;
-        self.last_probe_id = Some(
-            self.last_probe_id
-                .map_or(probe_id, |prev| prev.max(probe_id)),
-        );
-        self.last_reply_at = Some(now);
-        true
-    }
-}
 #[derive(Default)]
 pub(super) struct EncodedInputRing {
     slots: VecDeque<(BeforeFrame, Vec<u8>)>,
@@ -171,6 +72,7 @@ pub(super) struct ArenaPeer<I> {
     pub last_digest: Option<CompletedTick>,
     pub last_matched_digest: Option<(u64, CompletedTick)>,
     pub desync_localized_basis: Option<u64>,
+    pub next_desync_probe_id: u32,
     pub bisect: Option<DesyncBisectState>,
     pub desync_responder: DesyncResponderState,
     pub samples: BTreeMap<CompletedTick, super::wire::DigestPacket>,
@@ -253,6 +155,9 @@ impl<I> ArenaPeer<I> {
         self.last_digest = None;
         self.last_matched_digest = None;
         self.desync_localized_basis = None;
+        if !same {
+            self.next_desync_probe_id = 0;
+        }
         self.bisect = None;
         self.desync_responder = DesyncResponderState::default();
         self.ingress.retain(|i| {

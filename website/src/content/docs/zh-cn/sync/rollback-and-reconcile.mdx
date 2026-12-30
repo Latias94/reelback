@@ -9,7 +9,9 @@ description: 明确回滚历史的归属，配置摘要采样间隔，避免微�
 
 回放前，`execute_reconcile` 会在环形缓冲区外保存 `pre_plan_rescue` 救援快照。若宿主在回放中途执行失败，Reelback 会恢复快照并返回 `RollbackAbort`。若恢复也失败，会话进入 `SessionStatus::Poisoned`，防止从只回放了一半的世界继续模拟。
 
-面向音频、VFX 与取证宿主，`RollbackBackend` 还提供四个可选且永不失败的平衡生命周期钩子：`on_transaction_begin(RollbackTransaction)`、`on_transaction_committed(RollbackCommit)`、`on_transaction_aborted(txn, disposition)` 与 `on_frontier_committed(CompletedTick)`，严格配对覆盖 `Reconcile`、`LiveAdvance`、`CheckpointInstall` 与 `TemporaryCheckpointExport`（在 `BaryxSimDriver` 上以只读 `&Dim::World` + `&mut E` 透传）。当 `execute_advance` 出现“回滚纠正已提交但随后最新 live 步失败”的半成功态时，两个事务各自独立配对通知，且 `on_frontier_committed` 必在 `on_transaction_committed` 之后触发。
+面向音频、VFX 与取证协调器，外部 `TelemetrySink` 提供四个可选且永不失败的平衡生命周期钩子：`on_transaction_begin(RollbackTransaction)`、`on_transaction_committed(RollbackCommit)`、`on_transaction_aborted(txn, disposition)` 与 `on_frontier_committed(CompletedTick)`，严格配对覆盖 `Reconcile`、`LiveAdvance`、`CheckpointInstall` 与 `TemporaryCheckpointExport`。将钩子放在外部 `TelemetrySink` 上可确保 `RollbackBackend` 与 `BaryxSimDriver` 保持 100% 纯确定性、不污染快照。当 `execute_advance` 出现“回滚纠正已提交但随后最新 live 步失败”的半成功态时，两个事务各自独立配对通知，且 `on_frontier_committed` 必在 `on_transaction_committed` 之后触发。
+
+若需要零延迟的预测态音效与特效，可将 `StepContext::emit` 搭配 `SpeculativeEffectReconciler` 自动对回滚前后的预测事件做增量 Diff，输出 `Predicted` / `Replaced` / `Canceled` / `Confirmed`（未变事件静默复用，零重播抖动）：仅有单一表现层消费者时调用 `sync_and_prune_effects`；存在多消费者或还需通过 `drain_confirmed_effects` 处理不可逆玩法后果时，务必**先**对所有呈现器调用 `sync_speculative_effects`，**最后**统一调用 `drain_confirmed_effects` 或 `prune_confirmed_effects`。
 
 录制回放与查找关键帧的可运行示例见[宿主引擎接入指南](/reelback/zh-cn/recipes/host-best-practices/#录制并验证回放)。
 

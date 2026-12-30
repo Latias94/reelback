@@ -181,9 +181,9 @@ pub mod prelude {
         ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport, ClientTransportEvent,
         CompletedBulkTransfer, CompletedTick, ComposedInterest, CoverageError, CoverageRule,
         CutAssembler, CutToken, DeferredReason, DeliveryDependency, DesyncReport, DisconnectReason,
-        DiscontinuityPolicy, DivergenceInterval, DriverKey, EgressBudgetConfig, EgressBudgetStatus,
-        EntityBindings, EntityKey, EntityTarget, EventAudience, ExitReason, GameplayEvent,
-        GoodputEstimator, InMemoryClientDriver, InMemoryConfig, InMemoryConnector,
+        DiscontinuityPolicy, DivergenceInterval, DriverKey, EffectSyncError, EgressBudgetConfig,
+        EgressBudgetStatus, EntityBindings, EntityKey, EntityTarget, EventAudience, ExitReason,
+        GameplayEvent, GoodputEstimator, InMemoryClientDriver, InMemoryConfig, InMemoryConnector,
         InMemoryServerDriver, InputAckPolicy, InputPacingAdvice, InterestFilter, InterestRoomId,
         InterpConfig, InterpOutput, InterpTransformSample, Interpolatable, Lane, LifecycleStamp,
         MembershipSlot, NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, OutboundMessage,
@@ -200,10 +200,10 @@ pub mod prelude {
         ServerTimeline, ServerTransport, SessionId, SessionMembership, SettledFrame,
         SettledRollupCheckpoint, SingleSessionClient, SmoothingAction, SpawnLayout, SpawnLayoutId,
         SpawnLayoutRegistry, SpectatorAdvanceOutcome, SpectatorConfig, SpectatorError,
-        SpectatorSession, StageDigestEntry, StaticRoomInterest, TeamVisibility, Timestamp,
-        TrafficClass, TransportCapabilities, TransportDriver, TransportEvent, TransportFaultKind,
-        TransportMux, TransportTelemetry, decode_tagged_bulk, encode_bulk_cancel_frame,
-        encode_tagged_bulk,
+        SpectatorSession, SpeculativeEffectEvent, SpeculativeEffectReconciler, StageDigestEntry,
+        StaticRoomInterest, TeamVisibility, TelemetryEvent, TelemetrySink, Timestamp, TrafficClass,
+        TransportCapabilities, TransportDriver, TransportEvent, TransportFaultKind, TransportMux,
+        TransportTelemetry, decode_tagged_bulk, encode_bulk_cancel_frame, encode_tagged_bulk,
     };
     #[cfg(feature = "relay")]
     pub use reelback_relay::{

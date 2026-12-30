@@ -236,8 +236,9 @@ pub mod low_level {
     };
     pub use crate::rollback::{
         AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, DEFAULT_ROLLUP_CAPACITY,
-        DEFAULT_ROLLUP_STRIDE, DivergenceInterval, InputQueue, MAX_FORENSICS_STAGES,
-        RollupDivergence, SettledPrefixEntry, SettledPrefixLog, SettledRollupCheckpoint,
+        DEFAULT_ROLLUP_STRIDE, DivergenceInterval, EffectSyncError, InputQueue,
+        MAX_FORENSICS_STAGES, RollupDivergence, SettledPrefixEntry, SettledPrefixLog,
+        SettledRollupCheckpoint, SpeculativeEffectEvent, SpeculativeEffectReconciler,
     };
     pub use crate::timeline::VerificationFrontier;
     pub use crate::transport::FastAckMessage;

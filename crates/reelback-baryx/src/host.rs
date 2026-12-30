@@ -4,10 +4,9 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use baryx_foundation::binary::BinaryLimits;
 use baryx_foundation::{error::PhysicsError, id::BodyId};
 use reelback_core::{
-    AbortDisposition, BeforeFrame, CompletedTick, DeterminismDiagnostics, EntityKey,
-    NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint, QuarantineTable,
-    ReconcileKinematics, ReconcileThresholds, RollbackBackend, RollbackCommit, RollbackTransaction,
-    StageDigestEntry, StepContext,
+    BeforeFrame, CompletedTick, DeterminismDiagnostics, EntityKey, NonDestructiveOutcome,
+    NonDestructiveReconcile, PortableCheckpoint, QuarantineTable, ReconcileKinematics,
+    ReconcileThresholds, RollbackBackend, StageDigestEntry, StepContext,
 };
 use verim::fp_guard::DeterministicFpGuard;
 
@@ -196,55 +195,6 @@ pub trait BaryxSimDriver<Dim: BaryxDim, E = ()> {
         _registry: &mut Dim::ConstraintRegistry,
     ) -> Result<(), PhysicsError> {
         Ok(())
-    }
-
-    /// Optional hook invoked when a rollback, live-advance, checkpoint-install, or temporary
-    /// checkpoint-export transaction begins after pre-plan rescue capture succeeds.
-    ///
-    /// Receives read-only `&Dim::World` so side-channel audio/VFX/forensics state in `extra`
-    /// cannot mutate physics state outside the deterministic step.
-    ///
-    /// **Snapshot discipline**: Side-channel fields mutated inside `on_transaction_*` /
-    /// `on_frontier_committed` MUST be excluded from [`RollbackState::capture_into`],
-    /// [`RollbackState::restore`], and [`RollbackState::digest`] so rollback or temporary export
-    /// restores never overwrite hook state or perturb cross-peer digests.
-    #[inline]
-    fn on_transaction_begin(&self, _world: &Dim::World, _extra: &mut E, _txn: RollbackTransaction) {
-    }
-
-    /// Optional hook invoked strictly after a transaction commits and `reelback-core` publishes
-    /// its snapshots, predictions, digests, and effects (strictly before
-    /// [`Self::on_frontier_committed`] if the frontier also advanced).
-    #[inline]
-    fn on_transaction_committed(
-        &self,
-        _world: &Dim::World,
-        _extra: &mut E,
-        _commit: RollbackCommit,
-    ) {
-    }
-
-    /// Optional hook invoked when an active transaction aborts (strictly after off-ring rescue
-    /// restores pre-plan state or fails closed to `Poisoned`).
-    #[inline]
-    fn on_transaction_aborted(
-        &self,
-        _world: &Dim::World,
-        _extra: &mut E,
-        _txn: RollbackTransaction,
-        _disposition: AbortDisposition,
-    ) {
-    }
-
-    /// Optional hook invoked whenever the irreversible committed simulation frontier strictly
-    /// advances (always strictly after [`Self::on_transaction_committed`] when both occur).
-    #[inline]
-    fn on_frontier_committed(
-        &self,
-        _world: &Dim::World,
-        _extra: &mut E,
-        _committed: CompletedTick,
-    ) {
     }
 }
 
@@ -1338,31 +1288,12 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> RollbackBackend
         self.driver.step_world(&mut step, frame, dt, inputs, ctx)?;
         verify_step_index(before.wrapping_add(1), self.world.step_index())?;
         self.world.stages(&mut self.adapter.meta.cached_stages);
+        ctx.record_stage_entries(&self.adapter.meta.cached_stages);
         Ok(())
     }
 
     fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
         self.adapter.state_digest(self.world, self.extra)
-    }
-
-    fn on_transaction_begin(&mut self, txn: RollbackTransaction) {
-        self.driver
-            .on_transaction_begin(self.world, self.extra, txn);
-    }
-
-    fn on_transaction_committed(&mut self, commit: RollbackCommit) {
-        self.driver
-            .on_transaction_committed(self.world, self.extra, commit);
-    }
-
-    fn on_transaction_aborted(&mut self, txn: RollbackTransaction, disposition: AbortDisposition) {
-        self.driver
-            .on_transaction_aborted(self.world, self.extra, txn, disposition);
-    }
-
-    fn on_frontier_committed(&mut self, committed: CompletedTick) {
-        self.driver
-            .on_frontier_committed(self.world, self.extra, committed);
     }
 }
 impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveReconcile
@@ -1468,26 +1399,6 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> RollbackBackend
     }
     fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
         self.adapter.state_digest(&self.world, &self.extra)
-    }
-
-    fn on_transaction_begin(&mut self, txn: RollbackTransaction) {
-        self.driver
-            .on_transaction_begin(&self.world, &mut self.extra, txn);
-    }
-
-    fn on_transaction_committed(&mut self, commit: RollbackCommit) {
-        self.driver
-            .on_transaction_committed(&self.world, &mut self.extra, commit);
-    }
-
-    fn on_transaction_aborted(&mut self, txn: RollbackTransaction, disposition: AbortDisposition) {
-        self.driver
-            .on_transaction_aborted(&self.world, &mut self.extra, txn, disposition);
-    }
-
-    fn on_frontier_committed(&mut self, committed: CompletedTick) {
-        self.driver
-            .on_frontier_committed(&self.world, &mut self.extra, committed);
     }
 }
 impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveReconcile

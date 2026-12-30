@@ -246,27 +246,48 @@ macro_rules! contracts {
             assert_eq!(h.extra().restores, 1);
         }
         #[test]
-        fn baryx_sim_driver_forwards_balanced_transaction_and_frontier_hooks() {
+        fn baryx_host_external_observer_hooks_and_automatic_stage_composition() {
             use reelback_core::{
-                CheckpointDelayPolicy, DeterministicSession, NoopTelemetrySink,
-                RepeatLastInputPredictor, RollbackConfig,
+                CheckpointDelayPolicy, DeterministicSession, RepeatLastInputPredictor,
+                RollbackConfig, TelemetryEvent, TelemetrySink,
             };
 
             #[derive(Debug, Clone, PartialEq, Eq)]
             enum HookLog {
-                Begin(RollbackTransaction, u64),
-                Committed(RollbackCommit, u64),
-                Aborted(RollbackTransaction, AbortDisposition, u64),
-                Frontier(CompletedTick, u64),
+                Begin(RollbackTransaction),
+                Committed(RollbackCommit),
+                Aborted(RollbackTransaction, AbortDisposition),
+                Frontier(CompletedTick),
             }
 
             #[derive(Default)]
-            struct ObservedExtra {
+            struct ObserverSink(Vec<HookLog>);
+            impl TelemetrySink for ObserverSink {
+                fn on_event(&mut self, _: TelemetryEvent) {}
+                fn on_transaction_begin(&mut self, txn: RollbackTransaction) {
+                    self.0.push(HookLog::Begin(txn));
+                }
+                fn on_transaction_committed(&mut self, commit: RollbackCommit) {
+                    self.0.push(HookLog::Committed(commit));
+                }
+                fn on_transaction_aborted(
+                    &mut self,
+                    txn: RollbackTransaction,
+                    disposition: AbortDisposition,
+                ) {
+                    self.0.push(HookLog::Aborted(txn, disposition));
+                }
+                fn on_frontier_committed(&mut self, committed: CompletedTick) {
+                    self.0.push(HookLog::Frontier(committed));
+                }
+            }
+
+            #[derive(Default)]
+            struct PureExtra {
                 counter: u8,
                 fail_step_at: Option<u64>,
-                logs: Vec<HookLog>,
             }
-            impl RollbackState for ObservedExtra {
+            impl RollbackState for PureExtra {
                 type Snapshot = u8;
                 fn capture_into(&self, slot: &mut Option<u8>) -> Result<(), BaryxError> {
                     *slot = Some(self.counter);
@@ -280,7 +301,7 @@ macro_rules! contracts {
                     [self.counter; 32]
                 }
             }
-            impl PortableState<$dim> for ObservedExtra {
+            impl PortableState<$dim> for PureExtra {
                 fn encode_portable(&self, _: &$world, out: &mut Vec<u8>) -> Result<(), BaryxError> {
                     out.push(self.counter);
                     Ok(())
@@ -294,17 +315,17 @@ macro_rules! contracts {
                 }
             }
 
-            struct HookDriver;
-            impl BaryxSimDriver<$dim, ObservedExtra> for HookDriver {
+            struct PureDriver;
+            impl BaryxSimDriver<$dim, PureExtra> for PureDriver {
                 type Input = u8;
                 type Effect = ();
                 fn step_world(
                     &self,
-                    step: &mut BaryxStep<'_, $dim, ObservedExtra>,
+                    step: &mut BaryxStep<'_, $dim, PureExtra>,
                     frame: BeforeFrame,
                     dt: f32,
                     inputs: &[u8],
-                    _: &mut StepContext<'_, ()>,
+                    ctx: &mut StepContext<'_, ()>,
                 ) -> Result<(), BaryxError> {
                     let (world, extra) = step.parts_mut();
                     if extra.fail_step_at == Some(frame.get()) {
@@ -313,85 +334,71 @@ macro_rules! contracts {
                     extra.counter = extra
                         .counter
                         .wrapping_add(inputs.iter().copied().sum::<u8>() + 1);
+                    // Compose a host gameplay stage (id 10) alongside Baryx's 6 physics stages!
+                    ctx.record_stage_digest(10, [extra.counter; 32]);
                     world.$step(dt).map_err(Into::into)
-                }
-                fn on_transaction_begin(
-                    &self,
-                    world: &$world,
-                    extra: &mut ObservedExtra,
-                    txn: RollbackTransaction,
-                ) {
-                    extra.logs.push(HookLog::Begin(txn, world.step_index()));
-                }
-                fn on_transaction_committed(
-                    &self,
-                    world: &$world,
-                    extra: &mut ObservedExtra,
-                    commit: RollbackCommit,
-                ) {
-                    extra
-                        .logs
-                        .push(HookLog::Committed(commit, world.step_index()));
-                }
-                fn on_transaction_aborted(
-                    &self,
-                    world: &$world,
-                    extra: &mut ObservedExtra,
-                    txn: RollbackTransaction,
-                    disposition: AbortDisposition,
-                ) {
-                    extra
-                        .logs
-                        .push(HookLog::Aborted(txn, disposition, world.step_index()));
-                }
-                fn on_frontier_committed(
-                    &self,
-                    world: &$world,
-                    extra: &mut ObservedExtra,
-                    committed: CompletedTick,
-                ) {
-                    extra
-                        .logs
-                        .push(HookLog::Frontier(committed, world.step_index()));
                 }
             }
 
-            let mut h = $host::with_extra(
-                $world::new(),
-                HookDriver,
-                ObservedExtra::default(),
-                1. / 60.,
-            );
+            let mut h =
+                $host::with_extra($world::new(), PureDriver, PureExtra::default(), 1. / 60.);
+            h.set_determinism_log_enabled(true).unwrap();
             let mut session =
                 DeterministicSession::new(RollbackConfig::new(2, 0, 8, 0), 0u8).unwrap();
             let pred = RepeatLastInputPredictor;
-            let mut sink = NoopTelemetrySink;
+            let mut sink = ObserverSink::default();
             session.initialize(&mut h, 11).unwrap();
 
-            // 1. Live advance (speculative) via owning BaryxHost.
+            // 1. Live advance (speculative) via owning BaryxHost: external observer receives
+            //    hooks AND StepContext automatically captures Baryx + custom gameplay stages!
             session.submit_local_input(1).unwrap();
             session.execute_advance(&mut h, &pred, &mut sink).unwrap();
             assert_eq!(
-                h.extra().logs,
+                sink.0,
                 vec![
-                    HookLog::Begin(
-                        RollbackTransaction::LiveAdvance {
-                            frame: BeforeFrame(0),
-                            pass: reelback_core::SimulationPass::Live,
-                        },
-                        0,
-                    ),
-                    HookLog::Committed(
-                        RollbackCommit::LiveAdvance {
-                            stepped_frame: BeforeFrame(0),
-                            pass: reelback_core::SimulationPass::Live,
-                            committed: None,
-                        },
-                        1,
-                    ),
+                    HookLog::Begin(RollbackTransaction::LiveAdvance {
+                        frame: BeforeFrame(0),
+                        pass: reelback_core::SimulationPass::Live,
+                    }),
+                    HookLog::Committed(RollbackCommit::LiveAdvance {
+                        stepped_frame: BeforeFrame(0),
+                        pass: reelback_core::SimulationPass::Live,
+                        committed: None,
+                    }),
                 ]
             );
-            h.extra_mut().logs.clear();
+            let stages = session
+                .stage_digests_at(CompletedTick(0))
+                .expect("BaryxHost must auto-record stages via StepContext");
+            assert!(
+                stages.len() >= 2,
+                "expected Baryx stages + custom gameplay stage 10"
+            );
+            assert!(
+                stages.iter().all(|s| s.step_index == 0),
+                "every composed Baryx + gameplay stage must share canonical CompletedTick(0) step_index: {stages:?}"
+            );
+            assert!(
+                stages
+                    .iter()
+                    .any(|s| s.stage_id == 10 && s.digest == [2; 32]),
+                "custom gameplay stage 10 must compose alongside Baryx physics stages"
+            );
+            // Verify first_divergent_stage works on composed Baryx + gameplay stages for BOTH
+            // physics stage divergence and gameplay stage divergence!
+            let mut altered_physics = stages.to_vec();
+            altered_physics[0].digest[0] ^= 0xFF;
+            assert_eq!(
+                reelback_core::first_divergent_stage(stages, &altered_physics),
+                Some(altered_physics[0].stage_id)
+            );
+            let mut altered_gameplay = stages.to_vec();
+            altered_gameplay.last_mut().unwrap().digest[0] ^= 0xFF;
+            assert_eq!(
+                reelback_core::first_divergent_stage(stages, &altered_gameplay),
+                Some(10)
+            );
+            sink.0.clear();
 
             // 2. TemporaryCheckpointExport while live (1) is ahead of confirmed (0) via BaryxBackendRef.
             let mut ckpt = Vec::new();
@@ -403,25 +410,19 @@ macro_rules! contracts {
             };
             assert_eq!(frame, BeforeFrame(0));
             assert_eq!(
-                h.extra().logs,
+                sink.0,
                 vec![
-                    HookLog::Begin(
-                        RollbackTransaction::TemporaryCheckpointExport {
-                            target_frame: BeforeFrame(0),
-                            return_frame: BeforeFrame(1),
-                        },
-                        1,
-                    ),
-                    HookLog::Committed(
-                        RollbackCommit::TemporaryCheckpointExport {
-                            target_frame: BeforeFrame(0),
-                            return_frame: BeforeFrame(1),
-                        },
-                        1,
-                    ),
+                    HookLog::Begin(RollbackTransaction::TemporaryCheckpointExport {
+                        target_frame: BeforeFrame(0),
+                        return_frame: BeforeFrame(1),
+                    }),
+                    HookLog::Committed(RollbackCommit::TemporaryCheckpointExport {
+                        target_frame: BeforeFrame(0),
+                        return_frame: BeforeFrame(1),
+                    }),
                 ]
             );
-            h.extra_mut().logs.clear();
+            sink.0.clear();
 
             // 3. Remote misprediction triggers Reconcile + FrontierCommitted via BaryxBackendRef.
             session.receive_remote_input(1, BeforeFrame(0), 5).unwrap();
@@ -432,32 +433,40 @@ macro_rules! contracts {
                     .unwrap();
             }
             assert_eq!(
-                h.extra().logs,
+                sink.0,
                 vec![
-                    HookLog::Begin(
-                        RollbackTransaction::Reconcile {
-                            restore_frame: BeforeFrame(0),
-                            end_frame: BeforeFrame(1),
-                            has_authoritative_patch: false,
-                        },
-                        1,
-                    ),
-                    HookLog::Committed(
-                        RollbackCommit::Reconcile {
-                            restore_frame: BeforeFrame(0),
-                            end_frame: BeforeFrame(1),
-                            replayed_steps: 1,
-                            has_authoritative_patch: false,
-                            committed: Some(CompletedTick(0)),
-                        },
-                        1,
-                    ),
-                    HookLog::Frontier(CompletedTick(0), 1),
+                    HookLog::Begin(RollbackTransaction::Reconcile {
+                        restore_frame: BeforeFrame(0),
+                        end_frame: BeforeFrame(1),
+                        has_authoritative_patch: false,
+                    }),
+                    HookLog::Committed(RollbackCommit::Reconcile {
+                        restore_frame: BeforeFrame(0),
+                        end_frame: BeforeFrame(1),
+                        replayed_steps: 1,
+                        has_authoritative_patch: false,
+                        committed: Some(CompletedTick(0)),
+                    }),
+                    HookLog::Frontier(CompletedTick(0)),
                 ]
             );
-            h.extra_mut().logs.clear();
+            // Settled stage 10 updated after replay (1 + 5 + 1 = 7)!
+            let settled_stages = session
+                .settled_log()
+                .stage_digests(CompletedTick(0))
+                .expect("settled stages must be recorded without *_diagnosed");
+            assert!(
+                settled_stages.iter().all(|s| s.step_index == 0),
+                "settled composed stages must keep canonical step_index == 0"
+            );
+            assert!(
+                settled_stages
+                    .iter()
+                    .any(|s| s.stage_id == 10 && s.digest == [7; 32])
+            );
+            sink.0.clear();
 
-            // 4. Aborted live advance fires Begin -> Aborted(RescuedToPrePlan) with world at step 1.
+            // 4. Aborted live advance fires Begin -> Aborted(RescuedToPrePlan).
             session.submit_local_input(2).unwrap();
             h.extra_mut().fail_step_at = Some(1);
             let abort = session
@@ -465,27 +474,23 @@ macro_rules! contracts {
                 .unwrap_err();
             assert_eq!(abort.disposition, AbortDisposition::RescuedToPrePlan);
             assert_eq!(
-                h.extra().logs,
+                sink.0,
                 vec![
-                    HookLog::Begin(
-                        RollbackTransaction::LiveAdvance {
-                            frame: BeforeFrame(1),
-                            pass: reelback_core::SimulationPass::Live,
-                        },
-                        1,
-                    ),
+                    HookLog::Begin(RollbackTransaction::LiveAdvance {
+                        frame: BeforeFrame(1),
+                        pass: reelback_core::SimulationPass::Live,
+                    }),
                     HookLog::Aborted(
                         RollbackTransaction::LiveAdvance {
                             frame: BeforeFrame(1),
                             pass: reelback_core::SimulationPass::Live,
                         },
                         AbortDisposition::RescuedToPrePlan,
-                        1,
                     ),
                 ]
             );
             h.extra_mut().fail_step_at = None;
-            h.extra_mut().logs.clear();
+            sink.0.clear();
 
             // 5. Fresh CheckpointInstall fires Begin -> Committed(CheckpointInstalled).
             session
@@ -498,17 +503,14 @@ macro_rules! contracts {
                 )
                 .unwrap();
             assert!(matches!(
-                h.extra().logs.as_slice(),
+                sink.0.as_slice(),
                 [
-                    HookLog::Begin(RollbackTransaction::CheckpointInstall, 1),
-                    HookLog::Committed(
-                        RollbackCommit::CheckpointInstalled {
-                            frame: BeforeFrame(0),
-                            basis: Some(_),
-                            same_timeline: false,
-                        },
-                        0,
-                    ),
+                    HookLog::Begin(RollbackTransaction::CheckpointInstall),
+                    HookLog::Committed(RollbackCommit::CheckpointInstalled {
+                        frame: BeforeFrame(0),
+                        basis: Some(_),
+                        same_timeline: false,
+                    }),
                 ]
             ));
             let _ = anchor;

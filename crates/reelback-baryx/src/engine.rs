@@ -150,13 +150,22 @@ macro_rules! impl_engine {
             }
             fn stages(&self, out: &mut Vec<StageDigestEntry>) {
                 out.clear();
-                out.extend(self.last_determinism_log().entries().iter().map(|entry| {
-                    StageDigestEntry {
-                        step_index: entry.step_index,
-                        stage_id: entry.stage as u8,
-                        digest: entry.digest,
-                    }
-                }));
+                let completed = self.step_index().checked_sub(1);
+                out.extend(
+                    self.last_determinism_log()
+                        .entries()
+                        .iter()
+                        .filter_map(|entry| {
+                            // Baryx 0.6 stamps `entry.step_index` with post-step `world.step_index()` (`F + 1`).
+                            // Normalize to Reelback's canonical `CompletedTick(F)` (`F`) and reject stale entries.
+                            let tick = entry.step_index.checked_sub(1)?;
+                            (Some(tick) == completed).then_some(StageDigestEntry {
+                                step_index: tick,
+                                stage_id: entry.stage as u8,
+                                digest: entry.digest,
+                            })
+                        }),
+                );
             }
             fn create(
                 &mut self,

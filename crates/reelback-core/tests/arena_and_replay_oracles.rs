@@ -57,6 +57,7 @@ impl RollbackBackend for World {
         assert_eq!(frame.0, self.frame);
         self.frame += 1;
         self.sum += inputs.iter().copied().map(u64::from).sum::<u64>();
+        ctx.record_stage_digest(4, if self.sum == 3 { [1; 32] } else { [2; 32] });
         if self.fail { Err("step") } else { Ok(()) }
     }
 
@@ -2122,8 +2123,8 @@ fn arena_reports_the_first_divergent_stage_and_emits_telemetry() {
     right.bind_peer_player(id, 0).unwrap();
     left.receive_remote_input(1, BeforeFrame(0), 2).unwrap();
     right.receive_remote_input(0, BeforeFrame(0), 1).unwrap();
-    left.advance_local_frame_diagnosed(&mut a, 1, now).unwrap();
-    right.advance_local_frame_diagnosed(&mut b, 2, now).unwrap();
+    left.advance_local_frame(&mut a, 1, now).unwrap();
+    right.advance_local_frame(&mut b, 2, now).unwrap();
     let mut events = vec![];
     let _ = left.poll(now, PollBudget::default(), &mut events);
     assert!(events.iter().any(|e|matches!(e,ArenaRoomEvent::DesyncDetected(report) if report.first_divergent_stage==Some(4))));

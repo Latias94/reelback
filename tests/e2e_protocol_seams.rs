@@ -373,7 +373,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     let start_frame = cli_sess
         .initialize(&mut cli_host, policy.match_seed)
         .unwrap();
-    cli_sess.set_required_scopes(&[scope_actor, scope_props]);
+    cli_sess.set_required_scopes(&[scope_actor, scope_props], &mut NoopTelemetrySink);
     let mut cli_epochs = ScopeEpochTracker::new();
     let mut cli_cuts = CutAssembler::new();
     let mut cli_slot_table: BTreeMap<SessionEntitySlot, EntityKey> = BTreeMap::new();
@@ -606,6 +606,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 scope,
                 m_tick,
                 reelback_core::AuthoritativeDigest::Corrected(d),
+                &mut NoopTelemetrySink,
             ));
             assert!(cli_cuts.confirm_applied(token));
         }

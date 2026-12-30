@@ -19,7 +19,7 @@ fn replay_steps_replace_stage_history_after_success_only() {
     );
     for _ in 0..2 {
         arena
-            .advance_local_frame_diagnosed(&mut world, 1, Timestamp::ZERO)
+            .advance_local_frame(&mut world, 1, Timestamp::ZERO)
             .unwrap();
     }
     assert_eq!(
@@ -28,7 +28,7 @@ fn replay_steps_replace_stage_history_after_success_only() {
     );
     arena.receive_remote_input(1, BeforeFrame(0), 2).unwrap();
     arena
-        .advance_local_frame_diagnosed(&mut world, 1, Timestamp::ZERO)
+        .advance_local_frame(&mut world, 1, Timestamp::ZERO)
         .unwrap();
     assert_eq!(arena.session().total_replay_steps(), 2);
     for (tick, d) in [(0, 1), (1, 2), (2, 2)] {
@@ -150,10 +150,14 @@ fn settled_frames_stream_chain_and_hot_join_without_gating_players() {
     let checkpoint = first.anchor().unwrap();
     let mut bad = checkpoint.clone();
     bad.state_digest = [0; 32];
-    assert!(spectator.attach_checkpoint(&mut mirror, &bad).is_err());
+    assert!(
+        spectator
+            .attach_checkpoint(&mut mirror, &bad, &mut sink)
+            .is_err()
+    );
     assert_eq!((mirror.frame, mirror.sum), (0, 0));
     spectator
-        .attach_checkpoint(&mut mirror, checkpoint)
+        .attach_checkpoint(&mut mirror, checkpoint, &mut sink)
         .unwrap();
     let mut n = 0;
     assert!(
@@ -201,7 +205,7 @@ fn settled_frames_stream_chain_and_hot_join_without_gating_players() {
     let mut broken = rows[0].clone();
     broken.state_digest = Some([0; 32]);
     spectator
-        .attach_checkpoint(&mut mirror, checkpoint)
+        .attach_checkpoint(&mut mirror, checkpoint, &mut sink)
         .unwrap();
     spectator.push_settled_frame(broken).unwrap();
     spectator.push_settled_frame(rows[1].clone()).unwrap();
@@ -236,7 +240,8 @@ fn authoritative_cut_captures_ratified_predictions_and_corrected_digests() {
     assert!(session.confirm_authoritative_reconciled(
         ScopeId::DEFAULT,
         tick,
-        AuthoritativeDigest::Corrected([9; 32])
+        AuthoritativeDigest::Corrected([9; 32]),
+        &mut NoopTelemetrySink,
     ));
     let rows = session.drain_settled_frames().collect::<Vec<_>>();
     assert_eq!(rows.len(), 2);
@@ -510,7 +515,9 @@ fn track_h2_settled_capacity_guard_and_spectator_hardening() {
         state_digest: mirror.state_digest().unwrap(),
         payload: cp_bytes,
     };
-    poisoned.attach_checkpoint(&mut bad_world, &anchor).unwrap();
+    poisoned
+        .attach_checkpoint(&mut bad_world, &anchor, &mut sink)
+        .unwrap();
     assert_eq!(poisoned.fault(), None);
     assert_eq!(poisoned.next_frame(), BeforeFrame(1));
     assert_eq!(bad_world.sum, mirror.sum);

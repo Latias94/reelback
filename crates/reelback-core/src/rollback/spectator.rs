@@ -264,6 +264,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
         &mut self,
         backend: &mut B,
         anchor: &CheckpointAnchor,
+        telemetry: &mut impl TelemetrySink,
     ) -> Result<(), SpectatorError<Err>>
     where
         B: RollbackBackend<Snapshot = S, Input = I, Effect = E, Error = Err>
@@ -289,7 +290,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
             }
             (Some(old), rescue)
         };
-        backend.on_transaction_begin(RollbackTransaction::CheckpointInstall);
+        telemetry.on_transaction_begin(RollbackTransaction::CheckpointInstall);
         let result = (|| {
             if backend
                 .decode_checkpoint(&anchor.payload)
@@ -311,6 +312,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                 false
             };
             backend.recycle_slot(&mut rescue);
+            telemetry.on_event(TelemetryEvent::RollbackAborted { rescued });
             let disposition = if rescued {
                 AbortDisposition::RescuedToPrePlan
             } else {
@@ -319,7 +321,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                     live_tick: backend.tick().ok(),
                 }
             };
-            backend.on_transaction_aborted(RollbackTransaction::CheckpointInstall, disposition);
+            telemetry.on_transaction_aborted(RollbackTransaction::CheckpointInstall, disposition);
             if !rescued {
                 return Err(SpectatorError::Poisoned);
             }
@@ -331,7 +333,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
         self.last_known_digest = Some((anchor.tick, anchor.state_digest));
         self.next = next;
         self.fault = None;
-        backend.on_transaction_committed(RollbackCommit::CheckpointInstalled {
+        telemetry.on_transaction_committed(RollbackCommit::CheckpointInstalled {
             frame: next,
             basis: None,
             same_timeline: false,
@@ -400,7 +402,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                 frame: stepped_frame,
                 pass: SimulationPass::Replay,
             };
-            backend.on_transaction_begin(txn);
+            telemetry.on_transaction_begin(txn);
             let result = (|| {
                 backend.step(
                     stepped_frame,
@@ -431,7 +433,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                         live_tick: backend.tick().ok(),
                     }
                 };
-                backend.on_transaction_aborted(txn, disposition);
+                telemetry.on_transaction_aborted(txn, disposition);
                 let fault = result?;
                 if rescued {
                     self.fault = fault;
@@ -445,12 +447,12 @@ impl<S, I, E> SpectatorSession<S, I, E> {
             self.queue.pop_front();
             self.next = next;
             steps += 1;
-            backend.on_transaction_committed(RollbackCommit::LiveAdvance {
+            telemetry.on_transaction_committed(RollbackCommit::LiveAdvance {
                 stepped_frame,
                 pass: SimulationPass::Replay,
                 committed: Some(row_tick),
             });
-            backend.on_frontier_committed(row_tick);
+            telemetry.on_frontier_committed(row_tick);
         }
         Ok(SpectatorAdvanceOutcome {
             steps,

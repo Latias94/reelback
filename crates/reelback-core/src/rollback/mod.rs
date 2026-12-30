@@ -19,8 +19,9 @@ use crate::timeline::{BeforeFrame, CompletedTick};
 pub use input_queue::{InputPredictor, InputQueue, PredictionContext, RepeatLastInputPredictor};
 pub use prefix_log::{
     AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, DEFAULT_ROLLUP_CAPACITY,
-    DEFAULT_ROLLUP_STRIDE, DivergenceInterval, MAX_FORENSICS_STAGES, RollupDivergence,
-    SettledPrefixEntry, SettledPrefixLog, SettledRollupCheckpoint,
+    DEFAULT_ROLLUP_STRIDE, DivergenceInterval, EffectSyncError, MAX_FORENSICS_STAGES,
+    RollupDivergence, SettledPrefixEntry, SettledPrefixLog, SettledRollupCheckpoint,
+    SpeculativeEffectEvent, SpeculativeEffectReconciler,
 };
 pub(crate) use ring::SnapshotRing;
 pub use session::{
@@ -431,13 +432,13 @@ pub enum DigestVerifyOutcome {
     MissingLocalEntry,
 }
 
-/// Transactional bracket delivered to [`RollbackBackend::on_transaction_begin`] and
-/// [`RollbackBackend::on_transaction_aborted`].
+/// Transactional bracket delivered to [`crate::TelemetrySink::on_transaction_begin`] and
+/// [`crate::TelemetrySink::on_transaction_aborted`].
 ///
 /// Every `on_transaction_begin` fires strictly after pre-flight validation and pre-plan rescue
 /// capture succeed (clean pre-mutation rejections never fire `begin` or `aborted`), and is paired
-/// with **exactly one** [`RollbackBackend::on_transaction_committed`] or
-/// [`RollbackBackend::on_transaction_aborted`] notification.
+/// with **exactly one** [`crate::TelemetrySink::on_transaction_committed`] or
+/// [`crate::TelemetrySink::on_transaction_aborted`] notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackTransaction {
     /// Restoring `restore_frame` (when `restore_frame < end_frame`) and replaying
@@ -473,7 +474,7 @@ pub enum RollbackTransaction {
     },
 }
 
-/// Committed outcome delivered to [`RollbackBackend::on_transaction_committed`] strictly after
+/// Committed outcome delivered to [`crate::TelemetrySink::on_transaction_committed`] strictly after
 /// every fallible operation in the transaction succeeded and `reelback-core` published its
 /// snapshots, predictions, digests, and effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,48 +561,6 @@ pub trait RollbackBackend {
 
     /// Computes a deterministic 256-bit state digest (`BLAKE3`) at the current host boundary.
     fn state_digest(&self) -> Result<[u8; 32], Self::Error>;
-
-    /// Optional infallible lifecycle hook fired when a rollback, live-advance, checkpoint-install,
-    /// or temporary checkpoint-export transaction begins strictly after pre-plan rescue capture
-    /// succeeds.
-    ///
-    /// Every call is strictly paired with exactly one [`Self::on_transaction_committed`] or
-    /// [`Self::on_transaction_aborted`].
-    ///
-    /// **Determinism & snapshot discipline**: Implementations MUST NOT mutate deterministic
-    /// simulation state that contributes to [`Self::state_digest`]. Any side-channel observer
-    /// state (audio/VFX/forensics) mutated inside these hooks MUST be excluded from
-    /// [`Self::capture`] / [`Self::restore`] so transaction rollbacks or temporary export restores
-    /// do not overwrite hook state.
-    #[inline]
-    fn on_transaction_begin(&mut self, _txn: RollbackTransaction) {}
-
-    /// Optional infallible lifecycle hook fired strictly after a transaction succeeds and
-    /// `reelback-core` publishes its snapshots, predictions, digests, and effects.
-    ///
-    /// When a transaction also advances the irreversible committed frontier, this hook fires
-    /// strictly before [`Self::on_frontier_committed`]. Implementations MUST NOT mutate
-    /// deterministic simulation state that contributes to [`Self::state_digest`].
-    #[inline]
-    fn on_transaction_committed(&mut self, _commit: RollbackCommit) {}
-
-    /// Optional infallible lifecycle hook fired when an active transaction aborts, strictly after
-    /// off-ring rescue either restores pre-plan state (`RescuedToPrePlan`) or fails closed into
-    /// `Poisoned` (`WorldMutated`).
-    #[inline]
-    fn on_transaction_aborted(
-        &mut self,
-        _txn: RollbackTransaction,
-        _disposition: AbortDisposition,
-    ) {
-    }
-
-    /// Optional infallible lifecycle hook fired whenever the session's irreversible committed
-    /// frontier strictly advances (including on `ReconcileOutcome::UpToDate` and after a same-epoch
-    /// forward checkpoint install). Always fires strictly after [`Self::on_transaction_committed`]
-    /// when both occur in the same operation.
-    #[inline]
-    fn on_frontier_committed(&mut self, _committed: CompletedTick) {}
 }
 
 /// Outcome returned by a Tier-3 [`NonDestructiveReconcile`] operation.
@@ -814,11 +773,63 @@ pub enum SimulationPass {
     /// Recomputing historical frames.
     Replay,
 }
-/// Transactional effect writer for a single step.
+/// Fixed-capacity per-step stage digest collector reused across simulation steps with zero heap
+/// allocations on non-diagnosed hot paths.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StepStageBuffer {
+    slots: [Option<StageDigestEntry>; MAX_FORENSICS_STAGES],
+    count: usize,
+}
+
+impl StepStageBuffer {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if self.count > 0 {
+            self.slots = [None; MAX_FORENSICS_STAGES];
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub(crate) fn record(&mut self, entry: StageDigestEntry) -> bool {
+        let Some(slot) = self.slots.get_mut(usize::from(entry.stage_id)) else {
+            return false;
+        };
+        if slot.is_none() {
+            self.count += 1;
+        }
+        *slot = Some(entry);
+        true
+    }
+
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<StageDigestEntry>) {
+        out.clear();
+        if self.count > 0 {
+            if out.capacity() < self.count {
+                out.reserve(self.count - out.capacity());
+            }
+            for slot in &mut self.slots {
+                if let Some(entry) = slot.take() {
+                    out.push(entry);
+                }
+            }
+            self.count = 0;
+        }
+    }
+}
+
+/// Transactional per-step effect and optional per-stage digest collector passed to
+/// [`RollbackBackend::step`].
 pub struct StepContext<'a, E> {
     pass: SimulationPass,
     frame: BeforeFrame,
     effects: &'a mut ConfirmedEffectQueue<E>,
+    stages: Option<&'a mut StepStageBuffer>,
 }
 impl<'a, E> StepContext<'a, E> {
     /// Construct a context for a standalone host step outside a rollback session.
@@ -831,6 +842,21 @@ impl<'a, E> StepContext<'a, E> {
             frame,
             pass,
             effects,
+            stages: None,
+        }
+    }
+
+    pub(crate) fn with_stages(
+        frame: BeforeFrame,
+        pass: SimulationPass,
+        effects: &'a mut ConfirmedEffectQueue<E>,
+        stages: Option<&'a mut StepStageBuffer>,
+    ) -> Self {
+        Self {
+            frame,
+            pass,
+            effects,
+            stages,
         }
     }
 
@@ -858,5 +884,54 @@ impl<'a, E> StepContext<'a, E> {
             },
             effect,
         );
+    }
+
+    /// Returns `true` when the owning session will sample digests on this tick and is accepting
+    /// per-stage digests via [`Self::record_stage_digest`] or [`Self::record_stage_entries`].
+    ///
+    /// Hosts can check this flag to skip expensive intermediate stage hashing on non-sampled ticks.
+    #[inline]
+    #[must_use]
+    pub const fn wants_stage_digests(&self) -> bool {
+        self.stages.is_some()
+    }
+
+    /// Records one deterministic pipeline stage digest (`stage_id < MAX_FORENSICS_STAGES`) for the
+    /// current step.
+    ///
+    /// Returns `true` when accepted, or `false` when stage sampling is inactive for this tick or
+    /// `stage_id >= MAX_FORENSICS_STAGES`. Duplicate `stage_id` writes within the same step keep
+    /// the last value and are stored in canonical ascending `stage_id` order.
+    #[inline]
+    pub fn record_stage_digest(&mut self, stage_id: u8, digest: [u8; 32]) -> bool {
+        let Some(buf) = self.stages.as_deref_mut() else {
+            return false;
+        };
+        buf.record(StageDigestEntry {
+            step_index: self.frame.get(),
+            stage_id,
+            digest,
+        })
+    }
+
+    /// Records a batch of pre-built [`StageDigestEntry`] values (for adapters such as `BaryxHost`
+    /// that forward engine determinism logs). No-op when stage sampling is inactive or `entries`
+    /// is empty; entries with `step_index != self.frame().get()` or
+    /// `stage_id >= MAX_FORENSICS_STAGES` are ignored so stale cached entries never overwrite
+    /// current-step digests.
+    #[inline]
+    pub fn record_stage_entries(&mut self, entries: &[StageDigestEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(buf) = self.stages.as_deref_mut() else {
+            return;
+        };
+        let expected = self.frame.get();
+        for &entry in entries {
+            if entry.step_index == expected {
+                let _ = buf.record(entry);
+            }
+        }
     }
 }

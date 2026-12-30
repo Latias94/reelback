@@ -1,5 +1,6 @@
 //! Mode A rollback over the fast lane. Every header identifies the *sender's*
 //! player slot. Bind transport sessions explicitly before accepting peer data.
+mod desync;
 mod peer;
 mod room;
 mod sync;

@@ -120,11 +120,12 @@ mod dim2d;
 /// `BaryxHost2d/3d`.
 pub use reelback_core;
 pub use reelback_core::{
-    AbortDisposition, BeforeFrame, CompletedTick, DeterminismDiagnostics, EntityKey,
-    NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, PeerId, PortableCheckpoint,
-    QuarantineEntry, QuarantineTable, ReconcileKinematics, ReconcileSample, ReconcileThresholds,
-    ReconcileZone, RollbackBackend, RollbackCommit, RollbackTransaction, StageDigestEntry,
-    StepContext,
+    AbortDisposition, BeforeFrame, CompletedTick, DeterminismDiagnostics, EffectSyncError,
+    EntityKey, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, PeerId,
+    PortableCheckpoint, QuarantineEntry, QuarantineTable, ReconcileKinematics, ReconcileSample,
+    ReconcileThresholds, ReconcileZone, RollbackBackend, RollbackCommit, RollbackTransaction,
+    SpeculativeEffectEvent, SpeculativeEffectReconciler, StageDigestEntry, StepContext,
+    TelemetryEvent, TelemetrySink,
 };
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use reelback_core::{LagCompBackend, LagCompHit, LagCompQuery, LagCompRay};

@@ -522,7 +522,8 @@ fn codex_p0_mode_b_requires_authoritative_cut() {
     assert!(!session.confirm_authoritative_reconciled(
         ScopeId::DEFAULT,
         CompletedTick(0),
-        reelback_core::AuthoritativeDigest::Corrected([4; 32])
+        reelback_core::AuthoritativeDigest::Corrected([4; 32]),
+        &mut NoopTelemetrySink,
     ));
     session.submit_local_input(42).unwrap();
     let out = session
@@ -544,6 +545,7 @@ fn codex_p0_mode_b_requires_authoritative_cut() {
         ScopeId::DEFAULT,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
     session.close(&mut backend);
@@ -1645,7 +1647,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let s_a = ScopeId(1);
     let s_b = ScopeId(2);
-    session.set_required_scopes(&[s_a, s_b]);
+    session.set_required_scopes(&[s_a, s_b], &mut NoopTelemetrySink);
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -1661,6 +1663,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         s_a,
         CompletedTick(2),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut sink,
     ));
     assert_eq!(session.frontier().committed(), None); // Scope B hasn't reconciled yet!
 
@@ -1670,6 +1673,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         s_b,
         CompletedTick(1),
         reelback_core::AuthoritativeDigest::Corrected(custom_digest),
+        &mut sink,
     ));
     assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
     assert_eq!(
@@ -1825,7 +1829,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     let mut mb_sess: AuthoritativeSession<ToySnap, i32, reelback_core::SimulationPass> =
         AuthoritativeSession::new(mb_cfg, 0).unwrap();
     mb_sess.initialize(&mut mb_host, 0xDEAD_BEEF).unwrap();
-    mb_sess.set_required_scopes(&[s_a, s_b]);
+    mb_sess.set_required_scopes(&[s_a, s_b], &mut sink);
     mb_sess.submit_local_input(1).unwrap();
     mb_sess
         .execute_advance(&mut mb_host, &pred, &mut sink)
@@ -1835,6 +1839,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         s_a,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut sink,
     ));
     assert!(matches!(
         mb_sess.receive_remote_input(1, BeforeFrame(0), 77),
@@ -1843,7 +1848,8 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     assert!(!mb_sess.confirm_authoritative_reconciled(
         s_a,
         CompletedTick(0),
-        reelback_core::AuthoritativeDigest::Corrected([55; 32])
+        reelback_core::AuthoritativeDigest::Corrected([55; 32]),
+        &mut sink,
     ));
     mb_sess
         .execute_reconcile(&mut mb_host, &pred, &mut sink)
@@ -1853,18 +1859,21 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         s_b,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut sink,
     ));
     assert_eq!(mb_sess.frontier().committed(), None);
     assert!(!mb_sess.confirm_authoritative_reconciled(
         s_a,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut sink,
     ));
     assert!(mb_sess.record_authoritative_cut(s_a, CompletedTick(0)));
     assert!(mb_sess.confirm_authoritative_reconciled(
         s_a,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut sink,
     ));
     assert_eq!(mb_sess.frontier().committed(), Some(CompletedTick(0)));
 
@@ -1883,11 +1892,13 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
             s_a,
             t,
             reelback_core::AuthoritativeDigest::Unchanged,
+            &mut sink,
         ));
         assert!(mb_sess.confirm_authoritative_reconciled(
             s_b,
             t,
             reelback_core::AuthoritativeDigest::Unchanged,
+            &mut sink,
         ));
     }
     assert_eq!(mb_sess.frontier().committed(), Some(CompletedTick(24)));
@@ -2264,7 +2275,8 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
     assert!(session.confirm_authoritative_reconciled(
         ScopeId::DEFAULT,
         CompletedTick(1),
-        AuthoritativeDigest::Corrected([17; 32])
+        AuthoritativeDigest::Corrected([17; 32]),
+        &mut NoopTelemetrySink,
     ));
     assert_eq!(
         session.settled_log().latest().unwrap().state_digest,
@@ -2274,7 +2286,8 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
     assert!(session.confirm_authoritative_reconciled(
         ScopeId::DEFAULT,
         CompletedTick(2),
-        AuthoritativeDigest::Unchanged
+        AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     assert_eq!(
         session.settled_log().latest().unwrap().state_digest,
@@ -2479,7 +2492,7 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
     let (a, b) = (ScopeId(1), ScopeId(2));
     let mut host = ToyBackend::new();
     let mut session = authoritative_session(&mut host, 1);
-    session.set_required_scopes(&[a, b]);
+    session.set_required_scopes(&[a, b], &mut NoopTelemetrySink);
     for _ in 0..4 {
         session.submit_local_input(0).unwrap();
         session
@@ -2552,6 +2565,7 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
         a,
         CompletedTick(2),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     let with_b = host.state;
     apply(&mut session, &mut host, a, 2).unwrap();
@@ -2569,7 +2583,7 @@ fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
     let (a, b) = (ScopeId(1), ScopeId(2));
     let mut host = ToyBackend::new();
     let mut session = authoritative_session(&mut host, 2);
-    session.set_required_scopes(&[a, b]);
+    session.set_required_scopes(&[a, b], &mut NoopTelemetrySink);
     for _ in 0..3 {
         session.submit_local_input(0).unwrap();
         session
@@ -2767,6 +2781,7 @@ fn authoritative_effect_edits_publish_only_on_success() {
                 ScopeId::DEFAULT,
                 CompletedTick(0),
                 reelback_core::AuthoritativeDigest::Unchanged,
+                &mut NoopTelemetrySink,
             ));
         }
         assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
@@ -3095,6 +3110,7 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
         ScopeId::DEFAULT,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     let delivered = session.drain_confirmed_effects().collect::<Vec<_>>();
     assert!(
@@ -3313,7 +3329,7 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
         .unwrap();
     s.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let (a, b) = (ScopeId(8), ScopeId(9));
-    s.set_required_scopes(&[a, b]);
+    s.set_required_scopes(&[a, b], &mut NoopTelemetrySink);
     let mut sink = NoopTelemetrySink;
     for _ in 0..5 {
         s.submit_local_input(0).unwrap();
@@ -3342,6 +3358,7 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
             scope,
             CompletedTick(tick),
             reelback_core::AuthoritativeDigest::Unchanged,
+            &mut sink,
         ));
         assert_eq!(s.frontier().committed(), committed);
     }
@@ -3777,7 +3794,8 @@ fn mode_b_requires_prediction_and_ignores_pre_checkpoint_cuts() {
     assert!(!session.confirm_authoritative_reconciled(
         scope,
         CompletedTick(99),
-        reelback_core::AuthoritativeDigest::Unchanged
+        reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     session.submit_local_input(1).unwrap();
     assert!(matches!(
@@ -3789,7 +3807,8 @@ fn mode_b_requires_prediction_and_ignores_pre_checkpoint_cuts() {
     assert!(session.confirm_authoritative_reconciled(
         scope,
         CompletedTick(100),
-        reelback_core::AuthoritativeDigest::Unchanged
+        reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
 }
 
@@ -3798,7 +3817,7 @@ fn scope_changes_preserve_watermarks_and_gate_new_commits() {
     let mut host = ToyBackend::new();
     let mut session = authoritative_session(&mut host, 1);
     let (a, b) = (ScopeId(1), ScopeId(2));
-    session.set_required_scopes(&[a]);
+    session.set_required_scopes(&[a], &mut NoopTelemetrySink);
     for _ in 0..2 {
         session.submit_local_input(1).unwrap();
         session
@@ -3809,10 +3828,11 @@ fn scope_changes_preserve_watermarks_and_gate_new_commits() {
     assert!(session.confirm_authoritative_reconciled(
         a,
         CompletedTick(0),
-        reelback_core::AuthoritativeDigest::Unchanged
+        reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     let frontier = session.frontier();
-    session.set_required_scopes(&[a, b]);
+    session.set_required_scopes(&[a, b], &mut NoopTelemetrySink);
     assert_eq!(session.frontier(), frontier);
     assert_eq!(
         session.effective_mode_b_materialized(),
@@ -3822,14 +3842,16 @@ fn scope_changes_preserve_watermarks_and_gate_new_commits() {
     assert!(session.confirm_authoritative_reconciled(
         a,
         CompletedTick(1),
-        reelback_core::AuthoritativeDigest::Unchanged
+        reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
     assert!(session.record_authoritative_cut(b, CompletedTick(1)));
     assert!(session.confirm_authoritative_reconciled(
         b,
         CompletedTick(1),
-        reelback_core::AuthoritativeDigest::Unchanged
+        reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
 }
@@ -3932,7 +3954,8 @@ fn authoritative_prefix_wakes_before_suffix_replay_but_cannot_commit() {
     assert!(s.confirm_authoritative_reconciled(
         scope,
         tick,
-        reelback_core::AuthoritativeDigest::Unchanged
+        reelback_core::AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
     ));
     assert_eq!(s.frontier().reconciled(), Some(tick));
     assert_eq!(s.status(), SessionStatus::Running);

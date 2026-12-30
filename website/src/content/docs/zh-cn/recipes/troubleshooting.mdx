@@ -23,7 +23,7 @@ description: 排查模式不兼容、远端缺少状态、基线反复丢失及�
 
 ## 如何定位模式 A 的跨架构分歧？
 
-1. 设置 `RollbackConfig::digest_interval = NonZeroU32::new(1)` 逐帧检查（或设为 `8` 每八帧采样）；若后端实现三级 `DeterminismDiagnostics`（如 `reelback-baryx`），使用 `advance_local_frame_diagnosed` / `execute_advance_diagnosed` 步进。
+1. 设置 `RollbackConfig::digest_interval = NonZeroU32::new(1)` 逐帧检查（或设为 `8` 每八帧采样）。在 `RollbackBackend::step` 中检查 `ctx.wants_stage_digests()` 并通过 `StepContext::record_stage_digest` / `record_stage_entries` 写入子系统阶段摘要（`BaryxHost` 开启 `DeterminismLog` 后会自动写入 Baryx 6 阶段摘要，并可与自定义玩法阶段拼合，常规 `advance_local_frame` / `execute_advance` 即自动采集）。
 2. 在 `ArenaRoom` 中，只要相邻帧摘要已匹配，`ArenaRoomEvent::DesyncDetected` 即可零额外 RTT 直接给出 `last_matched_tick` 与 `first_divergent_tick`；若中间摘要丢包或按多帧抽样，`ArenaRoom` 会自动在 `Lane::UnreliableFast` 上运行有界 16 路在线二分（即使已触发 `DesyncPolicy::Halt` 或 `TriggerResync`），收口后发射 `ArenaRoomEvent::DesyncLocalized` 并给出精确的 `last_matched_tick`、`first_divergent_tick` 与 `first_divergent_stage`。
 3. 针对独立会话或数万帧长对局（36,000+ 帧），`SettledPrefixLog` 默认按 64 帧步长、1024 槽保留紧凑 `SettledRollupCheckpoint` 与顺序敏感分阶段 XOR 累计值：交换双方 `iter_rollups()`（附加 `current_rollup()` 闭合尾窗）并调用 `locate_rollup_divergence` 即可亚毫秒下钻到窗口与具体子系统，或调用 `locate_divergence` / `locate_first_divergence` 定位精确前缀分歧区间。
 

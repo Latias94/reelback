@@ -41,8 +41,10 @@ inputs and app messages when `ClientRoomEvent::InGameConfirmed` changes the stag
 ## Pinpointing Mode A Desyncs Across Architectures
 
 1. Enable `RollbackConfig::digest_interval = NonZeroU32::new(1)` for exact single-frame coverage (or `8` for
-   sampled coverage every 8th tick) and step via `advance_local_frame_diagnosed` /
-   `execute_advance_diagnosed` when your backend implements Tier-3 `DeterminismDiagnostics` (`reelback-baryx`).
+   sampled coverage every 8th tick). Inside `RollbackBackend::step`, check `ctx.wants_stage_digests()`
+   and record subsystem hashes via `StepContext::record_stage_digest` / `record_stage_entries`
+   (`BaryxHost` forwards Baryx's 6 physics stages automatically and composes with custom gameplay
+   stages during normal `advance_local_frame` / `execute_advance` calls).
 2. Inside `ArenaRoom`, adjacent matched ticks prove `DesyncReport::first_divergent_tick` and
    `last_matched_tick` with zero extra RTTs inside `ArenaRoomEvent::DesyncDetected`. When
    intermediate digests were dropped or sampled coarsely, `ArenaRoom` automatically runs bounded

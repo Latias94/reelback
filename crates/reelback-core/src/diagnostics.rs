@@ -5,6 +5,7 @@ use alloc::collections::BTreeMap;
 use reelback_wire::{ComponentId, FieldBitStats, StateEncoding};
 
 use crate::identity::PeerId;
+use crate::rollback::{AbortDisposition, RollbackCommit, RollbackTransaction};
 use crate::timeline::{BeforeFrame, CompletedTick};
 use crate::transport::Lane;
 
@@ -83,10 +84,51 @@ pub enum TelemetryEvent {
     },
 }
 
-/// Zero-cost observability hook (default [`NoopTelemetrySink`] inlines away completely).
+/// Zero-cost observability & rollback lifecycle hook (default [`NoopTelemetrySink`] inlines away
+/// completely).
+///
+/// Transaction and frontier callbacks live here—outside [`crate::RollbackBackend`]—so simulation
+/// worlds stay 100% deterministic while external presentation, audio, VFX, and forensics
+/// coordinators observe exact atomic rollback brackets without contaminating snapshots or digests.
 pub trait TelemetrySink {
     /// Records one structured telemetry event.
     fn on_event(&mut self, event: TelemetryEvent);
+
+    /// Optional infallible lifecycle hook fired when a rollback, live-advance, checkpoint-install,
+    /// or temporary checkpoint-export transaction begins strictly after pre-plan rescue capture
+    /// succeeds.
+    ///
+    /// Clean pre-mutation rejections never fire `on_transaction_begin` or
+    /// `on_transaction_aborted`. Every `on_transaction_begin` call is strictly paired with exactly
+    /// one [`Self::on_transaction_committed`] or [`Self::on_transaction_aborted`].
+    #[inline]
+    fn on_transaction_begin(&mut self, _txn: RollbackTransaction) {}
+
+    /// Optional infallible lifecycle hook fired strictly after a transaction succeeds and
+    /// `reelback-core` publishes its snapshots, predictions, digests, and effects.
+    ///
+    /// When a transaction also advances the irreversible committed frontier, this hook fires
+    /// strictly before [`Self::on_frontier_committed`].
+    #[inline]
+    fn on_transaction_committed(&mut self, _commit: RollbackCommit) {}
+
+    /// Optional infallible lifecycle hook fired when an active transaction aborts, strictly after
+    /// off-ring rescue either restores pre-plan state (`RescuedToPrePlan`) or fails closed into
+    /// `Poisoned` (`WorldMutated`).
+    #[inline]
+    fn on_transaction_aborted(
+        &mut self,
+        _txn: RollbackTransaction,
+        _disposition: AbortDisposition,
+    ) {
+    }
+
+    /// Optional infallible lifecycle hook fired whenever the session's irreversible committed
+    /// frontier strictly advances (including on `ReconcileOutcome::UpToDate` and after a same-epoch
+    /// forward checkpoint install). Always fires strictly after [`Self::on_transaction_committed`]
+    /// when both occur in the same operation.
+    #[inline]
+    fn on_frontier_committed(&mut self, _committed: CompletedTick) {}
 }
 
 /// Zero-sized no-op sink compiled away in release builds.

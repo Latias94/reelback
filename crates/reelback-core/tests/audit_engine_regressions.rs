@@ -387,7 +387,7 @@ fn removing_a_scope_cannot_wake_prediction_on_a_pending_rollback() {
     let mut session = AuthoritativeSession::new(RollbackConfig::new(2, 0, 2, 0), 0).unwrap();
     session.initialize(&mut host, 42).unwrap();
     let (a, b) = (ScopeId(1), ScopeId(2));
-    session.set_required_scopes(&[a, b]);
+    session.set_required_scopes(&[a, b], &mut NoopTelemetrySink);
     for _ in 0..3 {
         session.submit_local_input(0).unwrap();
         session
@@ -397,10 +397,15 @@ fn removing_a_scope_cannot_wake_prediction_on_a_pending_rollback() {
     assert_eq!(session.status(), SessionStatus::WaitingForInputs);
     let tick = CompletedTick(1);
     assert!(session.record_authoritative_cut(a, tick));
-    assert!(session.confirm_authoritative_reconciled(a, tick, AuthoritativeDigest::Unchanged));
+    assert!(session.confirm_authoritative_reconciled(
+        a,
+        tick,
+        AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
+    ));
     session.receive_remote_input(1, BeforeFrame(0), 1).unwrap();
     assert_eq!(session.pending_rollback_frame(), Some(BeforeFrame(0)));
-    session.set_required_scopes(&[a]);
+    session.set_required_scopes(&[a], &mut NoopTelemetrySink);
     assert_eq!(session.status(), SessionStatus::WaitingForInputs);
     assert_eq!(session.effective_mode_b_reconciled(), None);
     session
@@ -409,7 +414,12 @@ fn removing_a_scope_cannot_wake_prediction_on_a_pending_rollback() {
     assert_eq!(session.pending_rollback_frame(), None);
     assert_eq!(session.effective_mode_b_reconciled(), None);
     assert!(session.record_authoritative_cut(a, tick));
-    assert!(session.confirm_authoritative_reconciled(a, tick, AuthoritativeDigest::Unchanged));
+    assert!(session.confirm_authoritative_reconciled(
+        a,
+        tick,
+        AuthoritativeDigest::Unchanged,
+        &mut NoopTelemetrySink,
+    ));
     assert_eq!(session.effective_mode_b_reconciled(), Some(tick));
     assert_eq!(session.status(), SessionStatus::Running);
 }
@@ -788,4 +798,122 @@ fn reliable_checkpoint_drains_blocked_tail_before_crossing_gap() {
     left.advance_local_frame(&mut a, 3, Timestamp::ZERO)
         .unwrap();
     assert_eq!(received(&mut right), [10]);
+}
+
+#[test]
+fn warmed_diagnosed_step_with_stage_digests_allocates_nothing() {
+    #[derive(Default)]
+    struct DiagnosedZeroAllocWorld(u64);
+    impl RollbackBackend for DiagnosedZeroAllocWorld {
+        type Snapshot = u64;
+        type Effect = ();
+        type Input = u32;
+        type Error = ();
+        fn tick(&self) -> Result<BeforeFrame, ()> {
+            Ok(BeforeFrame(self.0))
+        }
+        fn capture(&mut self, slot: &mut Option<u64>) -> Result<(), ()> {
+            *slot = Some(self.0);
+            Ok(())
+        }
+        fn restore(&mut self, snap: &u64) -> Result<(), ()> {
+            self.0 = *snap;
+            Ok(())
+        }
+        fn step(
+            &mut self,
+            frame: BeforeFrame,
+            inputs: &[u32],
+            ctx: &mut StepContext<'_, ()>,
+        ) -> Result<(), ()> {
+            let b = (frame.get() as u8).wrapping_add(inputs[0] as u8);
+            for stage_id in 0..6u8 {
+                ctx.record_stage_digest(stage_id, [b.wrapping_add(stage_id); 32]);
+            }
+            self.0 += 1;
+            Ok(())
+        }
+        fn state_digest(&self) -> Result<[u8; 32], ()> {
+            Ok([self.0 as u8; 32])
+        }
+    }
+
+    let mut cfg = RollbackConfig::new(1, 0, 4, 0);
+    cfg.settled_log_capacity = 16;
+    let mut session: DeterministicSession<u64, u32, ()> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    // Disable periodic rollup VecDeque growth so steady-state stage Vec recycling is isolated.
+    session.set_forensics_rollup_config(0, 0);
+    let mut world = DiagnosedZeroAllocWorld::default();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+    session.initialize(&mut world, 7).unwrap();
+
+    // Warm past settled_log_capacity (16) so both the VecDeque and recycled stage Vec pool are full.
+    for i in 0..24u32 {
+        session.submit_local_input(i).unwrap();
+        session
+            .execute_advance(&mut world, &pred, &mut sink)
+            .unwrap();
+    }
+    assert_eq!(
+        session
+            .settled_log()
+            .stage_digests(CompletedTick(23))
+            .map(<[_]>::len),
+        Some(6)
+    );
+
+    let allocs = allocations::measure(|| {
+        for i in 24..40u32 {
+            session.submit_local_input(i).unwrap();
+            session
+                .execute_advance(&mut world, &pred, &mut sink)
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "warmed 6-stage diagnosed stepping must reuse recycled stage buffers with zero heap allocations"
+    );
+
+    // Also verify repeated 2-player full-window (16-tick) speculative rollback + confirm cycles
+    // reuse recycled stage buffers with zero steady-state allocations!
+    let mut cfg2 = RollbackConfig::new(2, 0, 16, 0);
+    cfg2.settled_log_capacity = 32;
+    let mut s2: DeterministicSession<u64, u32, ()> = DeterministicSession::new(cfg2, 0).unwrap();
+    s2.set_forensics_rollup_config(0, 0);
+    let mut w2 = DiagnosedZeroAllocWorld::default();
+    s2.initialize(&mut w2, 99).unwrap();
+
+    let mut next_frame = 0u64;
+    let mut run_full_window_cycle = |sess: &mut DeterministicSession<u64, u32, ()>,
+                                     w: &mut DiagnosedZeroAllocWorld,
+                                     start: &mut u64| {
+        let base = *start;
+        for i in 0..16u64 {
+            sess.submit_local_input((base + i) as u32).unwrap();
+            sess.execute_advance(w, &pred, &mut sink).unwrap();
+        }
+        // Trigger a full 16-tick rollback from `base` and confirm the whole window.
+        for i in 0..16u64 {
+            sess.receive_remote_input(1, BeforeFrame(base + i), ((base + i) as u32) + 1)
+                .unwrap();
+        }
+        sess.execute_reconcile(w, &pred, &mut sink).unwrap();
+        *start += 16;
+    };
+    // Warm up 3 full cycles (48 ticks > settled_log_capacity 32) so pool & VecDeques are warmed.
+    for _ in 0..3 {
+        run_full_window_cycle(&mut s2, &mut w2, &mut next_frame);
+    }
+    let deep_allocs = allocations::measure(|| {
+        for _ in 0..2 {
+            run_full_window_cycle(&mut s2, &mut w2, &mut next_frame);
+        }
+    });
+    assert_eq!(
+        deep_allocs, 0,
+        "repeated full-window (16-tick) diagnosed rollback cycles must allocate zero heap bytes"
+    );
 }

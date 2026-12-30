@@ -164,11 +164,10 @@ impl<V> FrameRing<V> {
             .filter(|(tag, _)| *tag == k)
             .map(|(_, v)| v)
     }
-    pub fn insert(&mut self, k: u64, v: V) {
+    pub fn insert(&mut self, k: u64, v: V) -> Option<V> {
         let i = self.index(k);
-        if let Some(slot) = self.0.get_mut(i) {
-            *slot = Some((k, v));
-        }
+        let slot = self.0.get_mut(i)?;
+        slot.replace((k, v)).map(|(_, old)| old)
     }
     pub fn remove(&mut self, k: u64) -> Option<V> {
         let i = self.index(k);
@@ -182,6 +181,13 @@ impl<V> FrameRing<V> {
     pub fn clear(&mut self) {
         self.0.fill_with(|| None);
     }
+    pub fn clear_with(&mut self, mut recycle: impl FnMut(V)) {
+        for slot in &mut self.0 {
+            if let Some((_, v)) = slot.take() {
+                recycle(v);
+            }
+        }
+    }
     pub fn retain_from(&mut self, k: u64) {
         for slot in &mut self.0 {
             if slot.as_ref().is_some_and(|(tag, _)| *tag < k) {
@@ -189,10 +195,12 @@ impl<V> FrameRing<V> {
             }
         }
     }
-    pub fn clear_from(&mut self, k: u64) {
+    pub fn clear_from_with(&mut self, k: u64, mut recycle: impl FnMut(V)) {
         for slot in &mut self.0 {
-            if slot.as_ref().is_some_and(|(tag, _)| *tag >= k) {
-                *slot = None;
+            if slot.as_ref().is_some_and(|(tag, _)| *tag >= k)
+                && let Some((_, v)) = slot.take()
+            {
+                recycle(v);
             }
         }
     }

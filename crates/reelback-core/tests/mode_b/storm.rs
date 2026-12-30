@@ -60,7 +60,7 @@ fn projectile_storm_merges_two_corrections_and_retries_failed_host_application()
     let scopes = [ScopeId(1), ScopeId(2)];
     let mut host = ToyBackend::new();
     let mut session = authoritative_session(&mut host, 1);
-    session.set_required_scopes(&scopes);
+    session.set_required_scopes(&scopes, &mut NoopTelemetrySink);
     let mut predicted = PredictedClientRoom::new(client, session, AuthorityCoverage::default());
     let mut telemetry = RecordingSink { events: vec![] };
     let mut events = vec![];
@@ -453,7 +453,7 @@ fn coverage_checks_each_entity_and_projection_intersects_permissions() {
 fn duplicate_second_scope_aborts_before_rescue_or_effect_changes() {
     let mut host = ToyBackend::new();
     let mut session = authoritative_session(&mut host, 1);
-    session.set_required_scopes(&[ScopeId(1), ScopeId(2)]);
+    session.set_required_scopes(&[ScopeId(1), ScopeId(2)], &mut NoopTelemetrySink);
     for _ in 0..3 {
         session.submit_local_input(0).unwrap();
         session
@@ -691,7 +691,8 @@ fn reconcile(
 fn earlier_scope_replay_preserves_complete_newer_cut_and_reports_lost_patch() {
     let (_server, mut p, mut h) = prediction_room(1);
     let (a, b) = (ScopeId(1), ScopeId(2));
-    p.session_mut().set_required_scopes(&[a, b]);
+    p.session_mut()
+        .set_required_scopes(&[a, b], &mut NoopTelemetrySink);
     queue_cut(&mut p, a, 3);
     assert_eq!(reconcile(&mut p, &mut h).reconciled_cuts, 1);
     queue_cut(&mut p, b, 3);

@@ -11,6 +11,34 @@ enum HookEvent {
     Frontier(CompletedTick),
 }
 
+#[derive(Default)]
+struct HookSink {
+    hooks: Vec<HookEvent>,
+    telemetry: Vec<TelemetryEvent>,
+}
+
+impl TelemetrySink for HookSink {
+    fn on_event(&mut self, event: TelemetryEvent) {
+        self.telemetry.push(event);
+    }
+
+    fn on_transaction_begin(&mut self, txn: RollbackTransaction) {
+        self.hooks.push(HookEvent::Begin(txn));
+    }
+
+    fn on_transaction_committed(&mut self, commit: RollbackCommit) {
+        self.hooks.push(HookEvent::Committed(commit));
+    }
+
+    fn on_transaction_aborted(&mut self, txn: RollbackTransaction, disposition: AbortDisposition) {
+        self.hooks.push(HookEvent::Aborted(txn, disposition));
+    }
+
+    fn on_frontier_committed(&mut self, committed: CompletedTick) {
+        self.hooks.push(HookEvent::Frontier(committed));
+    }
+}
+
 #[derive(Clone, Default)]
 struct HookedBackend {
     frame: u64,
@@ -21,7 +49,7 @@ struct HookedBackend {
     fail_decode: bool,
     stages: Vec<StageDigestEntry>,
     stage_fault: Option<(u64, u8)>,
-    hooks: Vec<HookEvent>,
+    wants_stages_observations: Vec<(BeforeFrame, bool)>,
 }
 
 impl HookedBackend {
@@ -108,6 +136,9 @@ impl RollbackBackend for HookedBackend {
         };
         self.sum = post_fault_sum;
         self.stages = self.make_stages(frame.0, pre_fault_sum, post_fault_sum);
+        self.wants_stages_observations
+            .push((frame, ctx.wants_stage_digests()));
+        ctx.record_stage_entries(&self.stages);
         if self.fail_on_step == Some(frame.0) {
             Err("step")
         } else {
@@ -120,22 +151,6 @@ impl RollbackBackend for HookedBackend {
         h.update(&self.frame.to_le_bytes());
         h.update(&self.sum.to_le_bytes());
         Ok(*h.finalize().as_bytes())
-    }
-
-    fn on_transaction_begin(&mut self, txn: RollbackTransaction) {
-        self.hooks.push(HookEvent::Begin(txn));
-    }
-
-    fn on_transaction_committed(&mut self, commit: RollbackCommit) {
-        self.hooks.push(HookEvent::Committed(commit));
-    }
-
-    fn on_transaction_aborted(&mut self, txn: RollbackTransaction, disposition: AbortDisposition) {
-        self.hooks.push(HookEvent::Aborted(txn, disposition));
-    }
-
-    fn on_frontier_committed(&mut self, committed: CompletedTick) {
-        self.hooks.push(HookEvent::Frontier(committed));
     }
 }
 
@@ -265,14 +280,14 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         DeterministicSession::new(cfg, 0).unwrap();
     let mut b = HookedBackend::default();
     let pred = RepeatLastInputPredictor;
-    let mut sink = NoopTelemetrySink;
+    let mut sink = HookSink::default();
 
     // 1. Clean pre-mutation rejection before initialize fires zero hooks.
     assert!(session.execute_advance(&mut b, &pred, &mut sink).is_err());
-    assert!(b.hooks.is_empty());
+    assert!(sink.hooks.is_empty());
 
     session.initialize(&mut b, 7).unwrap();
-    assert!(b.hooks.is_empty());
+    assert!(sink.hooks.is_empty());
 
     // 2. Clean pre-mutation capture failure fires zero begin/abort hooks.
     session.submit_local_input(10).unwrap();
@@ -281,15 +296,13 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         .execute_advance(&mut b, &pred, &mut sink)
         .unwrap_err();
     assert_eq!(cap_abort.disposition, AbortDisposition::CleanPreMutation);
-    assert!(b.hooks.is_empty());
+    assert!(sink.hooks.is_empty());
     b.fail_capture = false;
 
     // 3. Normal speculative advance (remote 1 not confirmed yet -> no frontier advance).
-    session
-        .execute_advance_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
     assert_eq!(
-        b.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::LiveAdvance {
                 frame: BeforeFrame(0),
@@ -302,28 +315,24 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
             }),
         ]
     );
-    b.hooks.clear();
+    sink.hooks.clear();
 
     // 4. Advance frame 1 speculatively too, then inject remote confirmation for frame 0 matching
     //    prediction -> UpToDate reconcile advances frontier WITHOUT starting a replay transaction!
     session.submit_local_input(20).unwrap();
-    session
-        .execute_advance_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
-    b.hooks.clear();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    sink.hooks.clear();
 
     session.receive_remote_input(1, BeforeFrame(0), 0).unwrap();
-    let rec = session
-        .execute_reconcile_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
+    let rec = session.execute_reconcile(&mut b, &pred, &mut sink).unwrap();
     assert_eq!(
         rec,
         ReconcileOutcome::UpToDate {
             committed: Some(CompletedTick(0))
         }
     );
-    assert_eq!(b.hooks, vec![HookEvent::Frontier(CompletedTick(0))]);
-    b.hooks.clear();
+    assert_eq!(sink.hooks, vec![HookEvent::Frontier(CompletedTick(0))]);
+    sink.hooks.clear();
 
     // 5. TemporaryCheckpointExport while live (frame 2) is ahead of confirmed (frame 1):
     //    fires explicit TemporaryCheckpointExport bracket!
@@ -333,7 +342,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         .unwrap();
     assert_eq!(ckpt_frame, BeforeFrame(1));
     assert_eq!(
-        b.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::TemporaryCheckpointExport {
                 target_frame: BeforeFrame(1),
@@ -345,7 +354,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
             }),
         ]
     );
-    b.hooks.clear();
+    sink.hooks.clear();
 
     // 6. Half-success execute_advance: remote misprediction at frame 1 commits Reconcile
     //    (and advances frontier to tick 1), then live advance at frame 2 FAILS and rescues!
@@ -353,7 +362,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
     session.submit_local_input(30).unwrap();
     b.fail_on_step = Some(2);
     let half_abort = session
-        .execute_advance_diagnosed(&mut b, &pred, &mut sink)
+        .execute_advance(&mut b, &pred, &mut sink)
         .unwrap_err();
     assert_eq!(
         half_abort.reconciled_before_abort,
@@ -364,9 +373,9 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         })
     );
     assert_eq!(half_abort.disposition, AbortDisposition::RescuedToPrePlan);
-    assert_strictly_balanced_brackets(&b.hooks);
+    assert_strictly_balanced_brackets(&sink.hooks);
     assert_eq!(
-        b.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::Reconcile {
                 restore_frame: BeforeFrame(1),
@@ -395,7 +404,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         ]
     );
     b.fail_on_step = None;
-    b.hooks.clear();
+    sink.hooks.clear();
 
     // 7. CheckpointInstall abort rescues cleanly and notifies Aborted.
     b.fail_decode = true;
@@ -413,7 +422,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         AbortDisposition::RescuedToPrePlan
     );
     assert_eq!(
-        b.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::CheckpointInstall),
             HookEvent::Aborted(
@@ -423,14 +432,12 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         ]
     );
     b.fail_decode = false;
-    b.hooks.clear();
+    sink.hooks.clear();
 
     // 8. Rescue failure during TemporaryCheckpointExport transitions to Poisoned and reports WorldMutated,
     //    followed by successful recovery via CheckpointInstall.
-    session
-        .execute_advance_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
-    b.hooks.clear();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    sink.hooks.clear();
     b.fail_restore = true;
     let mut tmp = Vec::new();
     let export_poison = session
@@ -442,9 +449,9 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         AbortDisposition::WorldMutated { .. }
     ));
     assert_eq!(session.status(), SessionStatus::Poisoned);
-    assert_strictly_balanced_brackets(&b.hooks);
+    assert_strictly_balanced_brackets(&sink.hooks);
     assert!(matches!(
-        b.hooks.as_slice(),
+        sink.hooks.as_slice(),
         [
             HookEvent::Begin(RollbackTransaction::TemporaryCheckpointExport { .. }),
             HookEvent::Aborted(
@@ -454,7 +461,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
         ]
     ));
     b.fail_restore = false;
-    b.hooks.clear();
+    sink.hooks.clear();
 
     // Recover from Poisoned with a fresh checkpoint (new basis -> same_timeline: false).
     let recovered = session
@@ -469,7 +476,7 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
     assert_eq!(recovered, BeforeFrame(1));
     assert_eq!(session.status(), SessionStatus::Running);
     assert!(matches!(
-        b.hooks.as_slice(),
+        sink.hooks.as_slice(),
         [
             HookEvent::Begin(RollbackTransaction::CheckpointInstall),
             HookEvent::Committed(RollbackCommit::CheckpointInstalled {
@@ -484,18 +491,19 @@ fn rollback_transaction_hooks_strict_bracket_and_half_success() {
     let mut s2: DeterministicSession<_, u32, SimulationPass> =
         DeterministicSession::new(cfg, 0).unwrap();
     let mut b2 = HookedBackend::default();
+    let mut sink2 = HookSink::default();
     s2.initialize(&mut b2, 7).unwrap();
     s2.apply_portable_checkpoint(
         &mut b2,
         &ckpt_bytes,
         Some(ckpt_anchor),
         CheckpointDelayPolicy::SeedWithDefault,
-        &mut sink,
+        &mut sink2,
     )
     .unwrap();
-    assert_strictly_balanced_brackets(&b2.hooks);
+    assert_strictly_balanced_brackets(&sink2.hooks);
     assert_eq!(
-        b2.hooks,
+        sink2.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::CheckpointInstall),
             HookEvent::Committed(RollbackCommit::CheckpointInstalled {
@@ -516,47 +524,42 @@ fn mode_b_authoritative_session_hooks_and_notified_frontier_watermark() {
         AuthoritativeSession::new(cfg, 0).unwrap();
     let mut b = HookedBackend::default();
     let pred = RepeatLastInputPredictor;
-    let mut sink = NoopTelemetrySink;
+    let mut sink = HookSink::default();
     session.initialize(&mut b, 99).unwrap();
 
     // Advance 3 speculative ticks.
     for i in 0..3u32 {
         session.submit_local_input(i).unwrap();
-        session
-            .execute_advance_diagnosed(&mut b, &pred, &mut sink)
-            .unwrap();
+        session.execute_advance(&mut b, &pred, &mut sink).unwrap();
     }
-    b.hooks.clear();
+    sink.hooks.clear();
 
-    // Confirm tick 0 WITHOUT passing &mut b; then next UpToDate reconcile must flush Frontier(0)
-    // once and never double-fire on a subsequent reconcile.
+    // Confirm tick 0 directly -> synchronously notifies Frontier(0) right inside
+    // confirm_authoritative_reconciled, and subsequent UpToDate reconcile does NOT double-fire.
     assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
     assert!(session.confirm_authoritative_reconciled(
         ScopeId::DEFAULT,
         CompletedTick(0),
         AuthoritativeDigest::Unchanged,
+        &mut sink,
     ));
     assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
-    session
-        .execute_reconcile_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
-    assert_eq!(b.hooks, vec![HookEvent::Frontier(CompletedTick(0))]);
-    b.hooks.clear();
+    assert_eq!(sink.hooks, vec![HookEvent::Frontier(CompletedTick(0))]);
+    sink.hooks.clear();
 
-    session
-        .execute_reconcile_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
-    assert!(b.hooks.is_empty());
+    session.execute_reconcile(&mut b, &pred, &mut sink).unwrap();
+    assert!(sink.hooks.is_empty());
 
-    // Authoritative patch on tick 1 replays frame 2 and commits tick 1 atomically with stage capture.
+    // Authoritative patch on tick 1 replays frame 2 and commits tick 1 atomically.
+    // Tick 1 was server-patched (not locally stepped), so pre-patch stages at tick 1 are cleared
+    // while replayed tick 2 captures fresh stages automatically via StepContext.
     session
-        .execute_authoritative_reconcile_diagnosed(
+        .execute_authoritative_reconcile(
             &mut b,
             ScopeId::DEFAULT,
             CompletedTick(1),
             |_tick, backend| {
                 backend.sum = backend.sum.wrapping_add(1000);
-                backend.stages = backend.make_stages(1, backend.sum, backend.sum);
                 Ok(())
             },
             EffectReconcile::Keep,
@@ -564,9 +567,9 @@ fn mode_b_authoritative_session_hooks_and_notified_frontier_watermark() {
             &mut sink,
         )
         .unwrap();
-    assert_strictly_balanced_brackets(&b.hooks);
+    assert_strictly_balanced_brackets(&sink.hooks);
     assert_eq!(
-        b.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::Reconcile {
                 restore_frame: BeforeFrame(2),
@@ -583,12 +586,8 @@ fn mode_b_authoritative_session_hooks_and_notified_frontier_watermark() {
             HookEvent::Frontier(CompletedTick(1)),
         ]
     );
-    assert!(
-        session
-            .settled_log()
-            .stage_digests(CompletedTick(1))
-            .is_some()
-    );
+    assert_eq!(session.settled_log().stage_digests(CompletedTick(1)), None);
+    assert!(session.stage_digests_at(CompletedTick(2)).is_some());
 }
 
 #[test]
@@ -618,7 +617,7 @@ fn spectator_session_hooks_bracket_checkpoint_and_replay_steps() {
     let mut spectator: SpectatorSession<_, u32, SimulationPass> =
         SpectatorSession::try_new(SpectatorConfig::default(), BeforeFrame(0)).unwrap();
     let mut obs = HookedBackend::default();
-    let mut sink = NoopTelemetrySink;
+    let mut sink = HookSink::default();
 
     // Push 2 valid frames + 1 corrupted digest frame.
     spectator.push_settled_frame(frames[0].clone()).unwrap();
@@ -633,9 +632,9 @@ fn spectator_session_hooks_bracket_checkpoint_and_replay_steps() {
         out.fault,
         Some(SpectatorError::DigestMismatch(CompletedTick(2)))
     );
-    assert_strictly_balanced_brackets(&obs.hooks);
+    assert_strictly_balanced_brackets(&sink.hooks);
     assert_eq!(
-        obs.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::LiveAdvance {
                 frame: BeforeFrame(0),
@@ -670,7 +669,7 @@ fn spectator_session_hooks_bracket_checkpoint_and_replay_steps() {
             ),
         ]
     );
-    obs.hooks.clear();
+    sink.hooks.clear();
 
     // Checkpoint attach with wrong digest aborts cleanly; valid checkpoint commits cleanly.
     let mut ckpt_at_3 = Vec::new();
@@ -681,11 +680,11 @@ fn spectator_session_hooks_bracket_checkpoint_and_replay_steps() {
         payload: ckpt_at_3.clone(),
     };
     assert_eq!(
-        spectator.attach_checkpoint(&mut obs, &bad_anchor),
+        spectator.attach_checkpoint(&mut obs, &bad_anchor, &mut sink),
         Err(SpectatorError::DigestMismatch(CompletedTick(2)))
     );
     assert_eq!(
-        obs.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::CheckpointInstall),
             HookEvent::Aborted(
@@ -694,16 +693,18 @@ fn spectator_session_hooks_bracket_checkpoint_and_replay_steps() {
             ),
         ]
     );
-    obs.hooks.clear();
+    sink.hooks.clear();
 
     let good_anchor = reelback_core::ReplayCheckpointAnchor {
         tick: CompletedTick(2),
         state_digest: truth.state_digest().unwrap(),
         payload: ckpt_at_3,
     };
-    spectator.attach_checkpoint(&mut obs, &good_anchor).unwrap();
+    spectator
+        .attach_checkpoint(&mut obs, &good_anchor, &mut sink)
+        .unwrap();
     assert_eq!(
-        obs.hooks,
+        sink.hooks,
         vec![
             HookEvent::Begin(RollbackTransaction::CheckpointInstall),
             HookEvent::Committed(RollbackCommit::CheckpointInstalled {
@@ -967,6 +968,9 @@ struct FilterDriver<D> {
     mtu_cap: Option<usize>,
     drop_digest_ticks: Option<(u64, u64)>,
     drop_next_probes: usize,
+    would_block_next_probes: usize,
+    would_block_next_replies: usize,
+    reliable_fallback: bool,
     sent_probes: usize,
     sent_replies: usize,
 }
@@ -978,6 +982,9 @@ impl<D> FilterDriver<D> {
             mtu_cap: None,
             drop_digest_ticks: None,
             drop_next_probes: 0,
+            would_block_next_probes: 0,
+            would_block_next_replies: 0,
+            reliable_fallback: false,
             sent_probes: 0,
             sent_replies: 0,
         }
@@ -1035,6 +1042,13 @@ impl<D: TransportDriver> TransportDriver for FilterDriver<D> {
             }
         }
         if msg.payload.first() == Some(&WIRE_TAG_ARENA_DESYNC_PROBE) {
+            if self.would_block_next_probes > 0 {
+                self.would_block_next_probes -= 1;
+                return Err(RejectedMessage {
+                    message: msg,
+                    error: SendError::WouldBlock,
+                });
+            }
             self.sent_probes += 1;
             if self.drop_next_probes > 0 {
                 self.drop_next_probes -= 1;
@@ -1042,6 +1056,13 @@ impl<D: TransportDriver> TransportDriver for FilterDriver<D> {
             }
         }
         if msg.payload.first() == Some(&WIRE_TAG_ARENA_DESYNC_REPLY) {
+            if self.would_block_next_replies > 0 {
+                self.would_block_next_replies -= 1;
+                return Err(RejectedMessage {
+                    message: msg,
+                    error: SendError::WouldBlock,
+                });
+            }
             self.sent_replies += 1;
         }
         self.inner.try_send(session, msg, now)
@@ -1056,7 +1077,11 @@ impl<D: TransportDriver> TransportDriver for FilterDriver<D> {
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.inner.capabilities(session)
+        let mut caps = self.inner.capabilities(session)?;
+        if self.reliable_fallback {
+            caps.unreliable = UnreliableCapability::ReliableFallback;
+        }
+        Some(caps)
     }
 
     fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
@@ -1136,8 +1161,8 @@ fn arena_zero_rtt_exact_localization_at_unit_digest_interval() {
     let mut detected = None;
     for step in 0..8u64 {
         let now = Timestamp::from_millis(step * 16 + 16);
-        let _ = left.advance_local_frame_diagnosed(&mut a, step as u32, now);
-        let _ = right.advance_local_frame_diagnosed(&mut b, step as u32 + 10, now);
+        let _ = left.advance_local_frame(&mut a, step as u32, now);
+        let _ = right.advance_local_frame(&mut b, step as u32 + 10, now);
         let mut ev_a = Vec::new();
         let mut ev_b = Vec::new();
         let _ = left.poll(now, PollBudget::default(), &mut ev_a);
@@ -1183,10 +1208,10 @@ fn arena_online_16way_bisection_under_packet_loss_and_halt_policy() {
     for step in 0..24u64 {
         now = Timestamp::from_millis(step * 16 + 16);
         if left.session().status() == SessionStatus::Running {
-            let _ = left.advance_local_frame_diagnosed(&mut a, step as u32, now);
+            let _ = left.advance_local_frame(&mut a, step as u32, now);
         }
         if right.session().status() == SessionStatus::Running {
-            let _ = right.advance_local_frame_diagnosed(&mut b, step as u32 + 100, now);
+            let _ = right.advance_local_frame(&mut b, step as u32 + 100, now);
         }
         let mut ev_a = Vec::new();
         let mut ev_b = Vec::new();
@@ -1280,8 +1305,8 @@ fn arena_online_bisection_converges_on_tight_mtu_and_survives_probe_loss() {
 
     for step in 0..18u64 {
         now = Timestamp::from_millis(step * 16 + 16);
-        let _ = left.advance_local_frame_diagnosed(&mut a, step as u32, now);
-        let _ = right.advance_local_frame_diagnosed(&mut b, step as u32 + 5, now);
+        let _ = left.advance_local_frame(&mut a, step as u32, now);
+        let _ = right.advance_local_frame(&mut b, step as u32 + 5, now);
         let mut ev_a = Vec::new();
         let mut ev_b = Vec::new();
         let _ = left.poll(now, PollBudget::default(), &mut ev_a);
@@ -1333,8 +1358,8 @@ fn arena_desync_probe_anti_amplification_and_malformed_rejection() {
     // Step 4 settled ticks on both peers.
     for step in 0..5u64 {
         let now = Timestamp::from_millis(step * 16 + 16);
-        let _ = left.advance_local_frame_diagnosed(&mut a, step as u32, now);
-        let _ = right.advance_local_frame_diagnosed(&mut b, step as u32, now);
+        let _ = left.advance_local_frame(&mut a, step as u32, now);
+        let _ = right.advance_local_frame(&mut b, step as u32, now);
         let mut ev_a = Vec::new();
         let mut ev_b = Vec::new();
         let _ = left.poll(now, PollBudget::default(), &mut ev_a);
@@ -1519,10 +1544,10 @@ fn arena_evicted_rollup_gap_does_not_fabricate_first_divergent_tick_or_stage() {
     for step in 0..135u64 {
         now = Timestamp::from_millis(step * 16 + 16);
         if left.session().status() == SessionStatus::Running {
-            let _ = left.advance_local_frame_diagnosed(&mut a, step as u32, now);
+            let _ = left.advance_local_frame(&mut a, step as u32, now);
         }
         if right.session().status() == SessionStatus::Running {
-            let _ = right.advance_local_frame_diagnosed(&mut b, step as u32 + 1, now);
+            let _ = right.advance_local_frame(&mut b, step as u32 + 1, now);
         }
         ev_a.clear();
         ev_b.clear();
@@ -1596,9 +1621,7 @@ fn mode_b_corrected_digest_clears_stale_speculative_stages() {
     session.initialize(&mut b, 123).unwrap();
 
     session.submit_local_input(7).unwrap();
-    session
-        .execute_advance_diagnosed(&mut b, &pred, &mut sink)
-        .unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
     assert!(session.stage_digests_at(CompletedTick(0)).is_some());
 
     assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
@@ -1606,6 +1629,7 @@ fn mode_b_corrected_digest_clears_stale_speculative_stages() {
         ScopeId::DEFAULT,
         CompletedTick(0),
         AuthoritativeDigest::Corrected([0xAB; 32]),
+        &mut sink,
     ));
     // Pre-correction speculative stages MUST NOT leak into settled_log alongside the corrected digest!
     assert_eq!(session.settled_log().stage_digests(CompletedTick(0)), None);
@@ -1617,4 +1641,754 @@ fn mode_b_corrected_digest_clears_stale_speculative_stages() {
             .state_digest,
         [0xAB; 32]
     );
+}
+
+#[test]
+fn step_context_stage_digests_gating_canonical_order_and_abort_isolation() {
+    #[derive(Clone, Default)]
+    struct StageContextBackend {
+        frame: u64,
+        fail_at: Option<u64>,
+        saw_wants: Vec<(u64, bool)>,
+    }
+
+    impl RollbackBackend for StageContextBackend {
+        type Snapshot = u64;
+        type Effect = ();
+        type Input = u32;
+        type Error = &'static str;
+
+        fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+            Ok(BeforeFrame(self.frame))
+        }
+        fn capture(&mut self, slot: &mut Option<u64>) -> Result<(), Self::Error> {
+            *slot = Some(self.frame);
+            Ok(())
+        }
+        fn restore(&mut self, s: &u64) -> Result<(), Self::Error> {
+            self.frame = *s;
+            Ok(())
+        }
+        fn step(
+            &mut self,
+            frame: BeforeFrame,
+            _inputs: &[u32],
+            ctx: &mut StepContext<'_, ()>,
+        ) -> Result<(), Self::Error> {
+            self.saw_wants
+                .push((frame.get(), ctx.wants_stage_digests()));
+            // Out-of-order + duplicate + out-of-range (>= 16) writes:
+            let accepted_hi = ctx.record_stage_digest(16, [0xEE; 32]);
+            assert!(!accepted_hi);
+            let accepted_5 = ctx.record_stage_digest(5, [0x51; 32]);
+            let accepted_2 = ctx.record_stage_digest(2, [0x22; 32]);
+            let _ = ctx.record_stage_digest(5, [0x52; 32]); // last write wins
+            // Stale-frame batch entry (step_index != frame.get()) MUST be ignored and NEVER
+            // overwrite current-step stage 2!
+            let stale = [StageDigestEntry {
+                step_index: frame.get().wrapping_add(1),
+                stage_id: 2,
+                digest: [0x99; 32],
+            }];
+            ctx.record_stage_entries(&stale);
+            assert_eq!(accepted_5, ctx.wants_stage_digests());
+            assert_eq!(accepted_2, ctx.wants_stage_digests());
+            self.frame += 1;
+            if self.fail_at == Some(frame.get()) {
+                return Err("boom");
+            }
+            Ok(())
+        }
+        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+            Ok([self.frame as u8; 32])
+        }
+    }
+
+    let mut cfg = RollbackConfig::new(1, 0, 8, 0);
+    cfg.digest_interval = NonZeroU32::new(2); // samples ticks 0, 2, 4...
+    let mut session: DeterministicSession<_, u32, ()> = DeterministicSession::new(cfg, 0).unwrap();
+    let mut b = StageContextBackend::default();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+    session.initialize(&mut b, 42).unwrap();
+
+    // Tick 0 (sampled): wants_stage_digests() == true, canonical ascending [2, 5] with last-write-wins.
+    session.submit_local_input(1).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    let stages_0 = session.stage_digests_at(CompletedTick(0)).unwrap();
+    assert_eq!(stages_0.len(), 2);
+    assert_eq!(stages_0[0].stage_id, 2);
+    assert_eq!(stages_0[0].step_index, 0);
+    assert_eq!(stages_0[0].digest, [0x22; 32]);
+    assert_eq!(stages_0[1].stage_id, 5);
+    assert_eq!(stages_0[1].digest, [0x52; 32]);
+
+    // Tick 1 (not sampled because digest_interval = 2): wants_stage_digests() == false, no stages stored.
+    session.submit_local_input(2).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    assert_eq!(session.stage_digests_at(CompletedTick(1)), None);
+
+    // Tick 2 (sampled) fails mid-step -> stages must NOT leak into session!
+    b.fail_at = Some(2);
+    session.submit_local_input(3).unwrap();
+    assert!(session.execute_advance(&mut b, &pred, &mut sink).is_err());
+    assert_eq!(session.stage_digests_at(CompletedTick(2)), None);
+    assert_eq!(b.saw_wants, vec![(0, true), (1, false), (2, true)]);
+}
+
+#[test]
+fn speculative_effect_reconciler_full_snapnet_lifecycle_and_multi_presenter() {
+    use reelback_core::{
+        EffectId, EffectSyncError, SpeculativeEffectEvent, SpeculativeEffectReconciler,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum AudioCue {
+        Gunshot(u8),
+        HitSpark(u8),
+        EnemyShot(u8),
+    }
+
+    #[derive(Clone, Default)]
+    struct CueBackend {
+        frame: u64,
+        sum: u64,
+    }
+
+    impl RollbackBackend for CueBackend {
+        type Snapshot = (u64, u64);
+        type Effect = AudioCue;
+        type Input = u32;
+        type Error = &'static str;
+
+        fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+            Ok(BeforeFrame(self.frame))
+        }
+        fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+            *slot = Some((self.frame, self.sum));
+            Ok(())
+        }
+        fn restore(&mut self, s: &Self::Snapshot) -> Result<(), Self::Error> {
+            self.frame = s.0;
+            self.sum = s.1;
+            Ok(())
+        }
+        fn step(
+            &mut self,
+            _frame: BeforeFrame,
+            inputs: &[u32],
+            ctx: &mut StepContext<'_, AudioCue>,
+        ) -> Result<(), Self::Error> {
+            let p0 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+            let p1 = EntityKey::new(NetworkEntityId::new(2).unwrap(), 0);
+            let local = inputs[0];
+            let remote = inputs[1];
+            // Local gunfire: suppressed if remote == 99 (stunned), volume changes if remote == 50.
+            if local > 0 && remote != 99 {
+                let vol = if remote == 50 { 4 } else { 10 };
+                ctx.emit(p0, 0, AudioCue::Gunshot(vol));
+            }
+            if local >= 2 {
+                ctx.emit(p0, 1, AudioCue::HitSpark(local as u8));
+            }
+            // Remote shot discovered on replay/confirmation when remote == 77 or 99.
+            if remote == 77 || remote == 99 {
+                ctx.emit(p1, 0, AudioCue::EnemyShot(remote as u8));
+            }
+            self.frame += 1;
+            self.sum = self.sum.wrapping_add(u64::from(local + remote));
+            Ok(())
+        }
+        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+            Ok(*blake3::hash(&self.sum.to_le_bytes()).as_bytes())
+        }
+    }
+
+    impl PortableCheckpoint for CueBackend {
+        type Error = &'static str;
+        fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
+            out.extend_from_slice(&self.frame.to_le_bytes());
+            out.extend_from_slice(&self.sum.to_le_bytes());
+            Ok(BeforeFrame(self.frame))
+        }
+        fn decode_checkpoint(&mut self, bytes: &[u8]) -> Result<BeforeFrame, Self::Error> {
+            self.frame = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            self.sum = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            Ok(BeforeFrame(self.frame))
+        }
+    }
+
+    let p0 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    let p1 = EntityKey::new(NetworkEntityId::new(2).unwrap(), 0);
+    let id_of = |f, src, ord| EffectId {
+        frame: BeforeFrame(f),
+        source: src,
+        ordinal: ord,
+    };
+
+    let cfg = RollbackConfig::new(2, 0, 8, 0);
+    let mut session: DeterministicSession<_, u32, AudioCue> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    let mut b = CueBackend::default();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+    session.initialize(&mut b, 101).unwrap();
+
+    // Two independent presenters (audio + VFX) syncing read-only against the same session!
+    let mut audio = SpeculativeEffectReconciler::new();
+    let mut vfx = SpeculativeEffectReconciler::new();
+
+    // 1. Tick 0 live speculative step -> Predicted immediately with 0-frame latency.
+    session.submit_local_input(2).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    let mut audio_evs = Vec::new();
+    let mut vfx_evs = Vec::new();
+    session
+        .sync_speculative_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    session
+        .sync_speculative_effects(&mut vfx, |ev| vfx_evs.push(ev))
+        .unwrap();
+    assert_eq!(audio_evs, vfx_evs);
+    assert_eq!(
+        audio_evs,
+        vec![
+            SpeculativeEffectEvent::Predicted {
+                id: id_of(0, p0, 0),
+                effect: AudioCue::Gunshot(10),
+            },
+            SpeculativeEffectEvent::Predicted {
+                id: id_of(0, p0, 1),
+                effect: AudioCue::HitSpark(2),
+            },
+        ]
+    );
+    assert_eq!(audio.active_speculative_len(), 2);
+
+    // Repeating sync with no changes emits ZERO events (O(1) revision fast path).
+    audio_evs.clear();
+    session
+        .sync_speculative_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert!(audio_evs.is_empty());
+
+    // 2. Tick 1 live step (predicts Gunshot(10)), then Tick 1 gets mispredicted remote input 50
+    //    AND Tick 0 stays unconfirmed -> Tick 0 unchanged (silent reuse!), Tick 1 Replaced(10 -> 4).
+    session.submit_local_input(1).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_speculative_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![SpeculativeEffectEvent::Predicted {
+            id: id_of(1, p0, 0),
+            effect: AudioCue::Gunshot(10),
+        }]
+    );
+
+    // Remote input 50 at frame 1 alters Gunshot(10 -> 4) without confirming frame 0 yet.
+    session.receive_remote_input(1, BeforeFrame(1), 50).unwrap();
+    session.execute_reconcile(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_speculative_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![SpeculativeEffectEvent::Replaced {
+            id: id_of(1, p0, 0),
+            previous: AudioCue::Gunshot(10),
+            current: AudioCue::Gunshot(4),
+        }]
+    );
+
+    // 3. Remote input 99 at frame 0 (enemy stunned player & fired!) triggers rollback AND settles
+    //    BOTH tick 0 and tick 1:
+    //    - Tick 0 Gunshot(10) vanished -> Canceled BEFORE new EnemyShot(99) Confirmed(was_predicted: false)!
+    //    - Tick 0 HitSpark(2) unchanged -> Confirmed(was_predicted: true)!
+    //    - Tick 1 Gunshot(4) unchanged -> Confirmed(was_predicted: true)!
+    session.receive_remote_input(1, BeforeFrame(0), 99).unwrap();
+    session.execute_reconcile(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    vfx_evs.clear();
+    session
+        .sync_speculative_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![
+            SpeculativeEffectEvent::Canceled {
+                id: id_of(0, p0, 0),
+                previous: AudioCue::Gunshot(10),
+            },
+            SpeculativeEffectEvent::Confirmed {
+                id: id_of(0, p0, 1),
+                effect: AudioCue::HitSpark(2),
+                was_predicted: true,
+            },
+            SpeculativeEffectEvent::Confirmed {
+                id: id_of(0, p1, 0),
+                effect: AudioCue::EnemyShot(99),
+                was_predicted: false,
+            },
+            SpeculativeEffectEvent::Confirmed {
+                id: id_of(1, p0, 0),
+                effect: AudioCue::Gunshot(4),
+                was_predicted: true,
+            },
+        ]
+    );
+    assert_eq!(audio.active_speculative_len(), 0);
+    assert_eq!(audio.last_confirmed(), Some(CompletedTick(1)));
+
+    // Calling audio.sync again BEFORE prune_confirmed_effects MUST NOT double-emit Confirmed!
+    audio_evs.clear();
+    session
+        .sync_speculative_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert!(audio_evs.is_empty());
+
+    // Now test AlreadyDrained guard: prune before `vfx` synced -> vfx gets typed AlreadyDrained!
+    session.prune_confirmed_effects();
+    assert_eq!(
+        session.sync_speculative_effects(&mut vfx, |ev| vfx_evs.push(ev)),
+        Err(EffectSyncError::AlreadyDrained {
+            drained_through: CompletedTick(1),
+            reconciler_confirmed: None,
+        })
+    );
+
+    // 4. Multi-step catchup coalescing + single-presenter sync_and_prune_effects:
+    //    Predict tick 2 Gunshot(10), then immediately roll back & cancel it via remote=99 BEFORE syncing.
+    //    Presenter never sees Gunshot(10) predicted or canceled — only the final confirmed EnemyShot(99)!
+    session.submit_local_input(1).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    session.receive_remote_input(1, BeforeFrame(2), 99).unwrap();
+    session.execute_reconcile(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_and_prune_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![SpeculativeEffectEvent::Confirmed {
+            id: id_of(2, p1, 0),
+            effect: AudioCue::EnemyShot(99),
+            was_predicted: false,
+        }]
+    );
+    assert_eq!(session.effects().pending_len(), 0);
+
+    // 5. Same-tick Replaced + Confirmed on the exact tick it settles, then checkpoint epoch reset
+    //    cancels all active unconfirmed effects!
+    //    Confirm remote=0 on tick 3 so RepeatLastInputPredictor predicts remote=0 (Gunshot(10)) on
+    //    tick 4, then revise tick 4 to remote=50 (Gunshot(4)).
+    session.submit_local_input(0).unwrap();
+    session.receive_remote_input(1, BeforeFrame(3), 0).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_and_prune_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert!(audio_evs.is_empty());
+
+    session.submit_local_input(1).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_and_prune_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![SpeculativeEffectEvent::Predicted {
+            id: id_of(4, p0, 0),
+            effect: AudioCue::Gunshot(10),
+        }]
+    );
+    session.receive_remote_input(1, BeforeFrame(4), 50).unwrap();
+    session.execute_reconcile(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_and_prune_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![
+            SpeculativeEffectEvent::Replaced {
+                id: id_of(4, p0, 0),
+                previous: AudioCue::Gunshot(10),
+                current: AudioCue::Gunshot(4),
+            },
+            SpeculativeEffectEvent::Confirmed {
+                id: id_of(4, p0, 0),
+                effect: AudioCue::Gunshot(4),
+                was_predicted: true,
+            },
+        ]
+    );
+
+    // Predict tick 5, then install a fresh checkpoint on a new timeline -> tick 5 must be Canceled!
+    let mut ckpt = Vec::new();
+    session
+        .export_portable_checkpoint(&mut b, &mut ckpt, &mut sink)
+        .unwrap();
+    session.submit_local_input(1).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    audio_evs.clear();
+    session
+        .sync_and_prune_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(audio.active_speculative_len(), 1);
+
+    session
+        .apply_portable_checkpoint(
+            &mut b,
+            &ckpt,
+            None,
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+    audio_evs.clear();
+    session
+        .sync_and_prune_effects(&mut audio, |ev| audio_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        audio_evs,
+        vec![SpeculativeEffectEvent::Canceled {
+            id: id_of(5, p0, 0),
+            previous: AudioCue::Gunshot(4),
+        }]
+    );
+    assert_eq!(audio.active_speculative_len(), 0);
+
+    // 6. Mode B AuthoritativeEffects (ClearTick / Custom remove+emit) reflected accurately into
+    //    SpeculativeEffectReconciler, plus manual reset()!
+    let mut mode_b: AuthoritativeSession<_, u32, AudioCue> =
+        AuthoritativeSession::new(RollbackConfig::new(2, 0, 8, 0), 0).unwrap();
+    let mut mb_world = CueBackend::default();
+    mode_b.initialize(&mut mb_world, 202).unwrap();
+    let mut mb_rec = SpeculativeEffectReconciler::new();
+    let mut mb_evs = Vec::new();
+
+    for i in [2u32, 1] {
+        mode_b.submit_local_input(i).unwrap();
+        mode_b
+            .execute_advance(&mut mb_world, &pred, &mut sink)
+            .unwrap();
+    }
+    mode_b
+        .sync_and_prune_effects(&mut mb_rec, |ev| mb_evs.push(ev))
+        .unwrap();
+    assert_eq!(mb_rec.active_speculative_len(), 3);
+
+    // Mode B authoritative patch on tick 0 removes ordinal 0 (Gunshot) and replaces ordinal 1 (HitSpark(2 -> 9)).
+    mb_evs.clear();
+    mode_b
+        .execute_authoritative_reconcile(
+            &mut mb_world,
+            ScopeId::DEFAULT,
+            CompletedTick(0),
+            |_tick, _b| Ok(()),
+            EffectReconcile::Custom(&mut |eff| {
+                eff.remove(p0, 0);
+                eff.emit(p0, 1, AudioCue::HitSpark(9));
+            }),
+            &pred,
+            &mut sink,
+        )
+        .unwrap();
+    mode_b
+        .sync_and_prune_effects(&mut mb_rec, |ev| mb_evs.push(ev))
+        .unwrap();
+    assert_eq!(
+        mb_evs,
+        vec![
+            SpeculativeEffectEvent::Canceled {
+                id: id_of(0, p0, 0),
+                previous: AudioCue::Gunshot(10),
+            },
+            SpeculativeEffectEvent::Replaced {
+                id: id_of(0, p0, 1),
+                previous: AudioCue::HitSpark(2),
+                current: AudioCue::HitSpark(9),
+            },
+            SpeculativeEffectEvent::Confirmed {
+                id: id_of(0, p0, 1),
+                effect: AudioCue::HitSpark(9),
+                was_predicted: true,
+            },
+        ]
+    );
+    // Tick 1 Gunshot(10) stays active speculative; calling reset() cancels and detaches cleanly.
+    assert_eq!(mb_rec.active_speculative_len(), 1);
+    let mut reset_canceled = Vec::new();
+    mb_rec.reset(|id, eff| reset_canceled.push((id, eff)));
+    assert_eq!(
+        reset_canceled,
+        vec![(id_of(1, p0, 0), AudioCue::Gunshot(10))]
+    );
+    assert_eq!(mb_rec.active_speculative_len(), 0);
+    assert_eq!(mb_rec.last_confirmed(), None);
+
+    // 7. Partial drain_confirmed & cross-epoch AlreadyDrained regressions (Codex P2-2 & P2-3):
+    let mut q = ConfirmedEffectQueue::new();
+    q.emit_live(id_of(0, p0, 0), AudioCue::Gunshot(10));
+    q.emit_live(id_of(0, p0, 1), AudioCue::HitSpark(2));
+    // Dropping drain_confirmed iterator without consuming anything must NOT trigger AlreadyDrained!
+    let mut attached_zero = SpeculativeEffectReconciler::new();
+    let mut evs0 = Vec::new();
+    attached_zero.sync(&q, None, |e| evs0.push(e)).unwrap();
+    let _ = q.drain_confirmed(CompletedTick(0));
+    evs0.clear();
+    attached_zero
+        .sync(&q, Some(CompletedTick(0)), |e| evs0.push(e))
+        .unwrap();
+    assert_eq!(evs0.len(), 2);
+
+    // Partially draining 1 of 2 items leaves item B in pending: a freshly attached reconciler
+    // MUST deliver item B instead of skipping and deleting it!
+    let first = q.drain_confirmed(CompletedTick(0)).next();
+    assert_eq!(first, Some((id_of(0, p0, 0), AudioCue::Gunshot(10))));
+    let mut fresh = SpeculativeEffectReconciler::new();
+    let mut fresh_evs = Vec::new();
+    fresh
+        .sync_and_prune(&mut q, Some(CompletedTick(0)), |e| fresh_evs.push(e))
+        .unwrap();
+    assert_eq!(
+        fresh_evs,
+        vec![SpeculativeEffectEvent::Confirmed {
+            id: id_of(0, p0, 1),
+            effect: AudioCue::HitSpark(2),
+            was_predicted: false,
+        }]
+    );
+
+    // Cross-epoch AlreadyDrained: both `rec_a` and `rec_b` are attached to epoch 0; epoch jumps to
+    // 1, `rec_a` prunes tick 5, then `rec_b` tries to sync epoch 1 -> MUST return AlreadyDrained!
+    let mut q2 = ConfirmedEffectQueue::new();
+    let mut rec_a = SpeculativeEffectReconciler::new();
+    let mut rec_b = SpeculativeEffectReconciler::new();
+    rec_a.sync(&q2, None, |_| {}).unwrap();
+    rec_b.sync(&q2, None, |_| {}).unwrap();
+    q2.reset_all();
+    q2.emit_live(id_of(5, p0, 0), AudioCue::Gunshot(7));
+    rec_a
+        .sync_and_prune(&mut q2, Some(CompletedTick(5)), |_| {})
+        .unwrap();
+    assert_eq!(
+        rec_b.sync(&q2, Some(CompletedTick(5)), |_| {}),
+        Err(EffectSyncError::AlreadyDrained {
+            drained_through: CompletedTick(5),
+            reconciler_confirmed: None,
+        })
+    );
+}
+
+#[test]
+fn verify_remote_digest_prefers_settled_stage_history_over_live_diagnostics() {
+    let mut cfg = RollbackConfig::new(1, 0, 8, 0);
+    cfg.desync_policy = DesyncPolicy::DetectAndReport;
+    let mut session: DeterministicSession<_, u32, SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    let mut b = HookedBackend::default();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+    session.initialize(&mut b, 55).unwrap();
+
+    // Advance 3 settled ticks so tick 0's stages are archived while `b.stage_digests()` holds tick 2.
+    for i in 0..3u32 {
+        session.submit_local_input(i).unwrap();
+        session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    }
+    let mut remote_stages_t0 = session
+        .settled_log()
+        .stage_digests(CompletedTick(0))
+        .unwrap()
+        .to_vec();
+    remote_stages_t0[2].digest[0] ^= 0xFF;
+
+    // Even when caller passes live `&b` (now at tick 2), verify_remote_digest MUST use tick 0's
+    // archived settled stages and accurately report stage 2!
+    let sample = RemoteDigestSample {
+        peer: PeerId(2),
+        tick: CompletedTick(0),
+        basis_token: session.basis().token,
+        digest: DigestKind::PerTick([0xFF; 32]),
+        stage_digests: Some(&remote_stages_t0),
+    };
+    let outcome = session.verify_remote_digest(sample, Some(&b), &mut sink);
+    assert!(matches!(
+        outcome,
+        DigestVerifyOutcome::Diverged(report) if report.first_divergent_stage == Some(2)
+    ));
+}
+
+#[test]
+fn mode_b_set_required_scopes_flushes_frontier_synchronously() {
+    let mut cfg = RollbackConfig::new(1, 0, 8, 0);
+    cfg.desync_policy = DesyncPolicy::DetectAndReport;
+    let mut session: AuthoritativeSession<_, u32, SimulationPass> =
+        AuthoritativeSession::new(cfg, 0).unwrap();
+    let mut b = HookedBackend::default();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = HookSink::default();
+    session.initialize(&mut b, 88).unwrap();
+
+    let (a, scope_b) = (ScopeId(1), ScopeId(2));
+    session.set_required_scopes(&[a, scope_b], &mut sink);
+    session.submit_local_input(1).unwrap();
+    session.execute_advance(&mut b, &pred, &mut sink).unwrap();
+    sink.hooks.clear();
+
+    assert!(session.record_authoritative_cut(a, CompletedTick(0)));
+    assert!(session.confirm_authoritative_reconciled(
+        a,
+        CompletedTick(0),
+        AuthoritativeDigest::Unchanged,
+        &mut sink,
+    ));
+    // Scope B still pending -> no frontier notification yet.
+    assert!(sink.hooks.is_empty());
+
+    // Narrowing required scopes to `[a]` commits tick 0 immediately and notifies Frontier(0) right away!
+    session.set_required_scopes(&[a], &mut sink);
+    assert_eq!(sink.hooks, vec![HookEvent::Frontier(CompletedTick(0))]);
+}
+
+#[test]
+fn arena_desync_bisection_recovers_from_would_block_on_reliable_fallback() {
+    let (mut left, mut right, mut a, mut b, _id) =
+        make_diagnosed_pair(DesyncPolicy::Halt, 1, None, true);
+    left.driver_mut().reliable_fallback = true;
+    right.driver_mut().reliable_fallback = true;
+    b.stage_fault = Some((8, 1));
+    left.driver_mut().drop_digest_ticks = Some((3, 12));
+    right.driver_mut().drop_digest_ticks = Some((3, 12));
+    // First 2 probe sends AND responder's first 2 reply sends hit WouldBlock on ReliableFallback!
+    left.driver_mut().would_block_next_probes = 2;
+    right.driver_mut().would_block_next_replies = 2;
+
+    let mut now = Timestamp::ZERO;
+    let mut detected = None;
+    let mut localized = None;
+
+    for step in 0..16u64 {
+        now = Timestamp::from_millis(step * 16 + 16);
+        if left.session().status() == SessionStatus::Running {
+            let _ = left.advance_local_frame(&mut a, step as u32, now);
+        }
+        if right.session().status() == SessionStatus::Running {
+            let _ = right.advance_local_frame(&mut b, step as u32 + 10, now);
+        }
+        let mut ev_a = Vec::new();
+        let mut ev_b = Vec::new();
+        let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+        let _ = right.poll(now, PollBudget::default(), &mut ev_b);
+        if left.session().status() == SessionStatus::Running {
+            let _ = left.flush_outbound(now);
+        }
+        if right.session().status() == SessionStatus::Running {
+            let _ = right.flush_outbound(now);
+        }
+        let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+        let _ = right.poll(now, PollBudget::default(), &mut ev_b);
+        for ev in ev_a {
+            match ev {
+                ArenaRoomEvent::DesyncDetected(r) => detected = Some(r),
+                ArenaRoomEvent::DesyncLocalized(r) => localized = Some(r),
+                _ => {}
+            }
+        }
+        if detected.is_some() {
+            break;
+        }
+    }
+    assert_eq!(detected.unwrap().detected_tick, CompletedTick(13));
+
+    // Only advance 16ms per poll (nowhere near the 5s ReliableFallback timeout!) — both sender
+    // and responder WouldBlock must retry cleanly on the next poll and still localize tick 8 / stage 1!
+    for _ in 0..16 {
+        now = now.saturating_add_micros(16_000);
+        let mut ev_a = Vec::new();
+        let mut ev_b = Vec::new();
+        let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+        let _ = right.poll(now, PollBudget::default(), &mut ev_b);
+        for ev in ev_a {
+            if let ArenaRoomEvent::DesyncLocalized(r) = ev {
+                localized = Some(r);
+            }
+        }
+        if localized.is_some() {
+            break;
+        }
+    }
+    let loc = localized.expect("WouldBlock on ReliableFallback must retry without 5s stall");
+    assert_eq!(loc.last_matched_tick, Some(CompletedTick(7)));
+    assert_eq!(loc.first_divergent_tick, Some(CompletedTick(8)));
+    assert_eq!(loc.first_divergent_stage, Some(1));
+}
+
+#[test]
+fn arena_desync_bisection_persistent_would_block_terminates_within_deadline() {
+    let (mut left, mut right, mut a, mut b, _id) =
+        make_diagnosed_pair(DesyncPolicy::Halt, 1, None, true);
+    b.stage_fault = Some((8, 1));
+    left.driver_mut().drop_digest_ticks = Some((3, 12));
+    right.driver_mut().drop_digest_ticks = Some((3, 12));
+    // Permanent WouldBlock on sender probes: bisection MUST terminate cleanly at the 5s deadline.
+    left.driver_mut().would_block_next_probes = usize::MAX;
+
+    let mut now = Timestamp::ZERO;
+    let mut detected = None;
+    let mut localized = None;
+
+    for step in 0..16u64 {
+        now = Timestamp::from_millis(step * 16 + 16);
+        if left.session().status() == SessionStatus::Running {
+            let _ = left.advance_local_frame(&mut a, step as u32, now);
+        }
+        if right.session().status() == SessionStatus::Running {
+            let _ = right.advance_local_frame(&mut b, step as u32 + 10, now);
+        }
+        let mut ev_a = Vec::new();
+        let mut ev_b = Vec::new();
+        let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+        let _ = right.poll(now, PollBudget::default(), &mut ev_b);
+        if left.session().status() == SessionStatus::Running {
+            let _ = left.flush_outbound(now);
+        }
+        if right.session().status() == SessionStatus::Running {
+            let _ = right.flush_outbound(now);
+        }
+        let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+        for ev in ev_a {
+            match ev {
+                ArenaRoomEvent::DesyncDetected(r) => detected = Some(r),
+                ArenaRoomEvent::DesyncLocalized(r) => localized = Some(r),
+                _ => {}
+            }
+        }
+        if detected.is_some() {
+            break;
+        }
+    }
+    assert!(detected.is_some());
+    assert!(localized.is_none());
+
+    // Advance past 5s backpressure deadline -> must finalize cleanly instead of looping forever.
+    let mut ev_a = Vec::new();
+    let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+    now = now.saturating_add_micros(5_100_000);
+    let _ = left.poll(now, PollBudget::default(), &mut ev_a);
+    for ev in ev_a {
+        if let ArenaRoomEvent::DesyncLocalized(r) = ev {
+            localized = Some(r);
+        }
+    }
+    let loc = localized.expect("persistent WouldBlock must terminate at backpressure deadline");
+    assert_eq!(loc.first_divergent_tick, None);
+    assert_eq!(loc.first_divergent_stage, None);
 }
