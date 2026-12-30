@@ -1,4 +1,4 @@
-//! Procedural `#[derive(Replicate)]` macro for Reelback runtime `SchemaTable` components (ADR-0002).
+//! Procedural `#[derive(Replicate)]` and `#[derive(ReplicateEnum)]` macros for Reelback runtime `SchemaTable` components (ADR-0002).
 //!
 //! Generates a zero-panic implementation of `reelback_wire::ReplicateShadow` for named structs:
 //! - Static `ComponentSchema` with deterministic BLAKE3 fingerprint

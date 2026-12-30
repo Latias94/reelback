@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-relay"
 readme = "README.md"
-description = "Zero-physics Mode C SharedRelayAuthority room server driving any Reelback TransportDriver (ADR-0004)."
+description = "Zero-physics #![no_std] Mode C SharedRelayAuthority room server and client driving any Reelback TransportDriver or ClientTransport (ADR-0004)."
 
 [package.metadata.docs.rs]
 all-features = true

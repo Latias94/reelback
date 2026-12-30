@@ -8,14 +8,14 @@ const terminal = (kind, code) => kind === 'server_full'
   ? {type:'disconnected',kind,code,marker:'FULL:503'} : {type:'disconnected',kind,code};
 const bytes = hex => Uint8Array.from(Buffer.from(hex, 'hex'));
 const hex = data => Buffer.from(data).toString('hex');
-const ok = '000000080200020200010000';
-const request = '0000000a0100020200010000abcd';
+const ok = '000000080200010200010000';
+const request = '0000000a0100010200010000abcd';
 const data = '0000000310abcd';
 const reject = n => (n + 3).toString(16).padStart(8, '0') + '030193' + '61'.repeat(n);
 const golden = [request, ok, data, '20abcd', ...[0, 1, 256].map(reject)];
-const wsRequest = '01000200010000000004b0abcd';
-const oversizedWsOk = '0200020002000000000400';
-const wsOk = '0200020001000000000400';
+const wsRequest = '01000100010000000004b0abcd';
+const oversizedWsOk = '0200010002000000000400';
+const wsOk = '0200010001000000000400';
 const wsReject = '035343' + '61'.repeat(256);
 const wsFrames = ['100101abcd', '100300abcd', '100400abcd'];
 golden.push(wsRequest, oversizedWsOk, wsReject, ...wsFrames);
@@ -484,7 +484,7 @@ test('WS rejection, deadline and invalid wire messages terminate exactly once', 
   stalled.feed(wsOk);
   assert.deepEqual(stalled.posted, [{ type: 'disconnected', kind: 'timed_out', code: 0 }]);
   for (const frame of ['', '0300', '030001ff', wsReject + '61', wsOk + '00', wsOk.slice(0, -2),
-    '0200010000000100000001', '0200020000000000000001', '0200020000000100000000', wsFrames[1]]) {
+    '0200020000000100000001', '0200010000000000000001', '0200010000000100000000', wsFrames[1]]) {
     const f = socketFixture();
     f.feed(frame);
     assert.equal(f.posted.at(-1).kind, 'transport_fault');
@@ -815,8 +815,8 @@ test('WT Fast wins the last credit, survives hidden state and reports hidden ove
 });
 
 test('WT rejects enlarged limits and reserves slot zero for unordered', async () => {
-  const pool3 = '000000080200020300010000';
-  for (const response of [pool3, '000000080200020200010001']) {
+  const pool3 = '000000080200010300010000';
+  for (const response of [pool3, '000000080200010200010001']) {
     const f = fixture({ response }); await f.connected;
     assert.deepEqual(f.of('disconnected'), [{ type:'disconnected',kind:'transport_fault',code:6 }]);
   }
@@ -959,10 +959,10 @@ test('WT and WS require exact full status and bounded negotiated limits', async 
     const ws = socketFixture(); ws.feed(frame);
     for (const x of [f,ws]) assert.deepEqual(x.of('disconnected'), [terminal(kind, code)]);
   }
-  for (const frame of [oversizedWsOk, '02000200010000000004b1']) {
+  for (const frame of [oversizedWsOk, '02000100010000000004b1']) {
     const f = socketFixture(); f.feed(frame); assert.equal(f.posted[0].kind,'transport_fault');
   }
-  const wt = fixture({response:'000000080200020200010001'}); await wt.connected;
+  const wt = fixture({response:'000000080200010200010001'}); await wt.connected;
   assert.equal(wt.posted[0].kind,'transport_fault');
   const ws = socketFixture(); ws.ws.onclose({code:4503,reason:'FULL:maintenance'});
   assert.equal(ws.posted[0].kind,'remote_close');
@@ -1076,13 +1076,13 @@ test('WT sibling FIN waits 300ms for delayed APPLICATION_CLOSE even when Ordered
 });
 
 test('WT and WS report protocol mismatch code 426 on unsupported wire versions', async () => {
-  const wtOldVer = '000000080200010200010000';
-  const f = fixture({ response: wtOldVer });
+  const wtBadVer = '000000080200020200010000';
+  const f = fixture({ response: wtBadVer });
   await f.connected;
   assert.deepEqual(f.of('disconnected'), [terminal('transport_fault', 426)]);
 
-  const wsOldVer = '0200010001000000000400';
+  const wsBadVer = '0200020001000000000400';
   const ws = socketFixture();
-  ws.feed(wsOldVer);
+  ws.feed(wsBadVer);
   assert.deepEqual(ws.of('disconnected'), [terminal('transport_fault', 426)]);
 });

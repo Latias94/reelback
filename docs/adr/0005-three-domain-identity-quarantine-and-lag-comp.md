@@ -18,7 +18,8 @@
    - Global `EntityKey { network_id: NonZeroU64, spawn_incarnation: u32 }`.
    - Temporal `AuthorityBinding { entity: EntityKey, owner: PeerId, authority_epoch: u32, effective_tick: BeforeFrame }`.
    - Each peer's `ScopedEntities` tracks the structural `ScopeId`, view and spawn generation.
-     Lane 2 assigns a `SessionEntitySlot` with a 14-bit index and 4-bit generation. On Lane 0,
+     `Lane::ReliableOrdered` (Lane 4) assigns a `SessionEntitySlot` with a 14-bit index and 4-bit
+     generation. On unreliable state batches (`Lane::UnreliableLatest` `0x54` / `Lane::UnreliableFast` `0x55`),
      bit 23 of each `0x54` record selects an inline entity key and spawn generation if no slot
      is available. Other records in the same datagram keep their slots.
    - Predictive spawning uses a host-owned branch-stable key with deterministic tick-based expiry (never wall-clock timeouts).
@@ -27,7 +28,7 @@
      islands, parent hierarchies, and `CharacterVirtual` support platforms atomic in scope.
    - On client AOI exit or despawn at `exit_tick`, the host immediately removes live collision
      (e.g., `baryx::set_body_enabled(id, false)`) while retaining the quarantined `BodyId` / ECS
-     handle until `exit_tick < committed_frontier` (outside `RollbackRing`). Rewinds to
+     handle until `exit_tick < VerificationFrontier::committed()` (outside `SnapshotRing`). Rewinds to
      `T <= exit_tick` restore original active state from snapshot cleanly; physical destruction runs
      strictly after commit.
    - Moving-platform characters replicate optional `base_entity: Option<EntityKey>` local poses and
@@ -37,8 +38,8 @@
      mutating live BVH or sharing mutable Vehicle/Ragdoll extension pointers).
    - Dynamic hitboxes, dynamic occluders (doors/platforms/vehicles), and articulated links are
      rewound onto the same target timeline, clamped by RTT-verified `max_rewind_ms` (140–250 ms),
-     and queried via lazy per-interval swept `[T, T+1]` `Bvh4Tree3d` with `f64` ray-origin rebasing
-     (or `baryx::cast_ray_f64_all_targets` for integer-tick world queries).
+     and queried via lazy per-interval swept `[T, T+1]` `Bvh4` lag-comp rings (`LagCompRing2d` /
+     `LagCompRing3d`) with `f64` ray-origin rebasing.
    - Articulated/skeletal hitbox sampling uses wall-clock stride `<= 33 ms` plus mandatory keyframes
      on posture/melee state transitions. Host-side hit validation supports Favor-the-Defender
      overrides.

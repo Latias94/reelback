@@ -47,7 +47,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -68,18 +68,18 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 bytes = { version = "1.12.2", default-features = false }
-reelback-wire = { version = "0.1.0", path = "crates/reelback-wire", default-features = false }
-reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-features = false }
-reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }
-reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-features = false }
-reelback-relay = { version = "0.1.0", path = "crates/reelback-relay", default-features = false }
-reelback-steam = { version = "0.1.0", path = "crates/reelback-steam", default-features = false }
-reelback-udp = { version = "0.1.0", path = "crates/reelback-udp", default-features = false }
-reelback-webrtc = { version = "0.1.0", path = "crates/reelback-webrtc" }
-reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
-reelback-driver-tokio = { version = "0.1.0", path = "crates/reelback-driver-tokio" }
-reelback-ws = { version = "0.1.0", path = "crates/reelback-ws" }
-reelback-derive = { version = "0.1.0", path = "crates/reelback-derive" }
+reelback-wire = { version = "0.2.0", path = "crates/reelback-wire", default-features = false }
+reelback-core = { version = "0.2.0", path = "crates/reelback-core", default-features = false }
+reelback-simnet = { version = "0.2.0", path = "crates/reelback-simnet", default-features = false }
+reelback-baryx = { version = "0.2.0", path = "crates/reelback-baryx", default-features = false }
+reelback-relay = { version = "0.2.0", path = "crates/reelback-relay", default-features = false }
+reelback-steam = { version = "0.2.0", path = "crates/reelback-steam", default-features = false }
+reelback-udp = { version = "0.2.0", path = "crates/reelback-udp", default-features = false }
+reelback-webrtc = { version = "0.2.0", path = "crates/reelback-webrtc" }
+reelback-webtransport-native = { version = "0.2.0", path = "crates/reelback-webtransport-native" }
+reelback-driver-tokio = { version = "0.2.0", path = "crates/reelback-driver-tokio" }
+reelback-ws = { version = "0.2.0", path = "crates/reelback-ws" }
+reelback-derive = { version = "0.2.0", path = "crates/reelback-derive" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }

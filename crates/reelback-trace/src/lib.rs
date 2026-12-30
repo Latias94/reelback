@@ -1,5 +1,9 @@
-//! Structured `#![no_std]` NetTrace recorder/reader (`RBTRC02`) and optional live `std` SSE
-//! streaming server for Reelback's browser `NetDbg` timeline viewer.
+//! Structured `#![no_std]` NetTrace recorder/reader (`RBTRC01`) and optional live `std` SSE
+//! streaming server ([`TraceSseServer`]) for Reelback's browser `NetDbg` timeline viewer.
+//!
+//! Configure bounded ring retention via [`TraceRecorderConfig`] and [`TraceBudgets`], merge
+//! multi-peer timelines with [`TraceDocument::merge_timelines`], or disable default features
+//! (`default-features = false`) for pure `#![no_std] + alloc` recording and BLAKE3 decoding.
 //!
 //! ```
 //! use reelback_core::{CompletedTick, TelemetryEvent, TelemetrySink};
@@ -54,7 +58,7 @@ pub use json::frame_to_json;
 #[cfg(feature = "std")]
 pub use sse::{SseShutdownReport, TracePublishError, TraceSseServer};
 
-/// Stable, dense RBTRC02 event tags.
+/// Stable, dense RBTRC01 event tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TraceCategory {

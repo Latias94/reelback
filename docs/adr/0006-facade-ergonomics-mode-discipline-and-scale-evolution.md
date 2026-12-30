@@ -26,12 +26,13 @@
    - `ArenaRollbackPreset` validates rollback history, clock dilation and input delay together.
      `AuthoritativePreset` supplies the server AOI and egress policy, plus client prediction,
      reconciliation, clock and input redundancy. The host controls quarantine reclamation.
-     The `relay` feature exposes `reelback_relay::RelayPreset` for Mode C.
+     The `relay` feature exposes `reelback_relay::RelayConfig` (`RelayConfig::cooperative()`) for Mode C.
    - Power users and engine integrators retain direct access to `reelback::core` and
      `reelback::wire` primitives without forcing gameplay code to hand-assemble them.
 2. **End-to-End Orchestration & Seam Verification**:
    - Every milestone MUST validate complete multi-node wire sessions (handshake `SchemaFingerprint`
-     and physics capacity checks, Lane 2 `SessionEntitySlot` allocation vs Lane 0 arrival ordering,
+     and physics capacity checks, `Lane::ReliableOrdered` `SessionEntitySlot` allocation vs
+     `Lane::UnreliableLatest` / `Lane::UnreliableFast` arrival ordering,
      Mode A `InputAck` gap-repair + `PortableCheckpoint` hot-join, and Mode B bandwidth-budgeted
      multi-part `ConfirmationCut` emission) over `TransportDriver` rather than relying solely on
      isolated module unit tests.
@@ -40,8 +41,8 @@
      recommended production contract for general action, shooter, co-op PVE, and large-world games.
    - **Mode A (`DeterministicRollback`)** is scoped to bounded rooms (fighting, sports, RTS,
      physics sandboxes) where the host enforces strict whole-simulation determinism discipline
-     (canonical `NetworkEntityId` in `user_data`, pre-registered `WorldExtension` order, matching
-     `reserve_rollback_capacity`, `DeterministicFpGuard`, zero `HashMap`/non-deterministic floats).
+     (canonical `NetworkEntityId` in `user_data`, matching `reserve_capacity_parity`,
+     `DeterministicFpGuard`, zero `HashMap`/non-deterministic floats).
    - Keeping physics backends pluggable by capability tier (ADR-0001) hedges physics-engine
      maturity risk while capturing full Tier-3 advantages from `baryx`.
 4. **Stable `&ShadowTable` Boundary for Large-World Slab Evolution**:

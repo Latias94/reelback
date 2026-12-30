@@ -15,7 +15,7 @@ Under congested rooms or shrinking path MTUs, naive entity iteration starves dis
 Two-phase `prepare` -> `try_send` -> `commit` / `discard` ensures
 transport backpressure (`WouldBlock`) never resets starvation debt or burns `SentBatchRing` slots.
 
-Bit 23 of each `0x54` record selects its entity identifier. Records with a slot use the 18-bit generational slot. Only records without a slot carry the extra 20 bytes for the entity key and spawn generation. Use `server.entity_meta()` to set scopes, parents, atomic groups and minimum send intervals.
+Bit 23 of each `0x54` record selects its entity identifier. Records with a slot use the 18-bit generational slot. Only records without a slot carry the extra 20 bytes for the entity key and spawn generation. Use `server.entity_meta()` (or `ReplicationWorld`) to set scopes, parents, atomic `PackingGroupId` / `ApplyGroupId` units, and minimum send intervals. Pair `SpatialGridInterest` with `DistanceSendRatePolicy` for distance-tiered LOD, enable the zero-dependency `parallel` feature for multi-core worker-pool peer packing, and combine `CutAssembler` with `PredictedClientRoom` for bounded full-tick confirmation cuts.
 
 ## ACK-Confirmed `ScopedEntities`
 
@@ -24,7 +24,8 @@ using a strictly monotonic per-peer `spawn_gen: u64`:
 
 - Exiting while `PendingSpawn` transitions conservatively to `PendingDespawn`.
 - Re-entering allocates a strictly higher `spawn_gen`, rejecting delayed stale ACKs and delayed
-  Lane 0 state packets from prior generations.
+  unreliable state packets (`Lane::UnreliableLatest` `0x54` / `Lane::UnreliableFast` `0x55`) from
+  prior generations.
 - `ClientRoom` resolves `spawn_gen` from the slot binding or inline key before applying a record.
   Each record carries `record_rev`. Delta records also encode the distance back to `base_rev`.
 

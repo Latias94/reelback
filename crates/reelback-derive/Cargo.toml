@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-derive"
 readme = "README.md"
-description = "Procedural #[derive(Replicate)] macro generating Reelback ComponentSchema and flat [u32] shadow codecs (ADR-0002)."
+description = "Procedural #[derive(Replicate)] and #[derive(ReplicateEnum)] macros generating Reelback ComponentSchema and flat [u32] shadow codecs (ADR-0002)."
 
 [lib]
 proc-macro = true

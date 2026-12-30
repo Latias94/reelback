@@ -50,8 +50,8 @@ export function preset(rollback: boolean, lang = 'en'): Trace {
         const count = age % 3 === 0 ? 6 : 5;
         add(3, count, count, 8194, count * 8194);
       }
-      if (age === 0) events.push({ type: 'Custom', category: 'Transport', kind: 10, a: '262144', b: '1' });
-      if (drops) events.push({ type: 'BudgetDrop', category: 'Bandwidth', a: '0', b: '920' });
+      if (age === 0) events.push({ type: 'Custom', category: 'Transport', kind: 10, a: '262144', b: '3' });
+      if (drops) events.push({ type: 'BudgetDrop', category: 'Bandwidth', a: '1', b: '920' });
     }
     const queue = Math.round(35000 * congestion) + noise(3400);
     const estimate = rollback ? 64000 : Math.round(4500000 - congestion * 920000);

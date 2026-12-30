@@ -33,19 +33,38 @@ irreversible gameplay consequences) or `prune_confirmed_effects` **last**.
 
 For a runnable example of replay recording and keyframe lookup, see [Host integration](/reelback/recipes/host-best-practices/#record-and-verify-a-replay).
 
-## Configurable `digest_interval`
+## Stage-Digest Forensics, Long-Window Rollups & Online Desync Bisection
 
-Hashing every single frame with BLAKE3 is optional:
+Hashing every frame with BLAKE3 is optional (`RollbackConfig::digest_interval`: `Some(1)` per-tick,
+`Some(8)` sampled, or `None` disabled):
 
-- `digest_interval = NonZeroU32::new(1)`: hash every settled frame (exact single-frame Mode A forensics).
-- `digest_interval = NonZeroU32::new(8)` hashes every eighth settled frame. Replay the first divergent interval with
-  `digest_interval = NonZeroU32::new(1)` to identify the frame.
-- `digest_interval = None` disables periodic hashing.
+- **Unified `StepContext` stage digests**: Inside `RollbackBackend::step`, check
+  `ctx.wants_stage_digests()` and push subsystem digests via `StepContext::record_stage_digest` /
+  `record_stage_entries`. When integrating `reelback-baryx` (`baryx 0.7.0`), Baryx's determinism
+  log is disabled by default — toggle
+  `step.world_mut().set_determinism_log_enabled(ctx.wants_stage_digests())` (infallible O(1))
+  before `world.step(dt)` so `BaryxHost` / `BaryxBackendRef` forwards all 6 physics stages
+  alongside custom gameplay stages `6..16`.
+- **Long-window XOR rollups (`SettledRollupCheckpoint`)**: Settled stage digests automatically fold
+  into compact `Copy` rollup checkpoints (default stride `64`, capacity `1024` = 65,536 ticks; tune
+  via `set_forensics_rollup_config`) for sub-millisecond `locate_rollup_divergence` drilldown.
+- **Online 16-way desync bisection (`ArenaRoom`)**: With
+  `ArenaRoomConfig::enable_online_desync_bisection` (default `true`), adjacent matched ticks prove
+  `DesyncReport::first_divergent_tick` in zero extra RTTs, while sampled or dropped intervals
+  converge via bounded 16-way online bisection (even under `DesyncPolicy::Halt` / `TriggerResync`)
+  and emit `ArenaRoomEvent::DesyncLocalized` with `last_matched_tick`, `first_divergent_tick`, and
+  `first_divergent_stage`.
 
-## Mode B Three-Zone Reconciliation
+## Mode B Three-Zone Reconciliation & Tier-3 `baryx 0.7.0`
 
 Avoid waking sleeping rigid-body stacks on sub-millimeter quantization noise by classifying
-authoritative divergence before touching your physics world:
+authoritative divergence before touching your physics world. `ReconcileThresholds::default()`
+aligns its `0.1 m / 0.1 rad` hard-rollback ceiling with `baryx::ReconcilePolicy::default()` and
+never returns `SkipNoOp` on sleep-state mismatches. In `reelback-baryx`, `BaryxAdapter<Dim>` /
+`BaryxHost2d` / `BaryxHost3d` / `BaryxBackendRef` combine native
+`OverThresholdAction::RejectWithoutMutation`, `reconcile_body_state_with_sleep`,
+`reconcile_vehicle_with_tolerance`, `PortableState<Dim>` `&Dim::World` rebinding, and swept
+2D/3D `LagCompRing2d` / `LagCompRing3d`:
 
 ```rust
 use reelback::core::{ReconcileSample, ReconcileThresholds, ReconcileZone, classify_reconcile_zone};

@@ -1,6 +1,6 @@
 # reelback-core
 
-Sans-IO multiplayer timeline, semantic three-lane transport, transactional rollback, and Iris-style shadow replication kernel.
+Sans-IO multiplayer timeline, semantic six-lane transport, transactional rollback, online desync forensics, and Iris-style shadow replication microkernel.
 
 See the [crate API](https://docs.rs/reelback-core) and the [Reelback integration guide](https://frankorz.com/reelback/recipes/host-best-practices/).
 

@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "reelback"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reelback-baryx",
  "reelback-core",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "reelback-baryx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "reelback-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "reelback-derive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "reelback-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reelback-core",
  "reelback-wire",
@@ -241,14 +241,14 @@ dependencies = [
 
 [[package]]
 name = "reelback-simnet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reelback-core",
 ]
 
 [[package]]
 name = "reelback-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "verim",

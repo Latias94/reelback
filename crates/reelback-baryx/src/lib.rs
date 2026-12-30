@@ -1,22 +1,34 @@
-//! First-party Tier-3 `baryx` + `verim` physics adapter for Reelback (ADR-0001, ADR-0005).
+//! First-party Tier-3 `baryx 0.7.0` + `verim 0.4.3` physics adapter for Reelback (ADR-0001, ADR-0005).
 //!
 //! Connects `baryx-3d` (and optional `baryx-2d`, `baryx-character`, `baryx-vehicle`) to
 //! `reelback-core`'s capability-tiered traits with zero-allocation CoW snapshot reuse +
-//! `recycle_snapshot`, non-destructive `reconcile_body_state`, `BARYXWLD v1` portable
-//! checkpoints, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, zero-phantom-wall
-//! AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` `Bvh4Tree3d` lag compensation.
+//! `recycle_snapshot`, non-destructive `reconcile_body_state_with_sleep` and
+//! `reconcile_vehicle_with_tolerance`, `BARYXWLD v1` portable checkpoints with `&Dim::World`
+//! rebinding via [`PortableState`], 6-stage `DeterminismLog` diagnostics automatically forwarded
+//! into `StepContext` stage digests when enabled, `DeterministicFpGuard`, transactional
+//! `unbind_replicated_body` / `rebind_replicated_body`, explicit `world_state_digest()`,
+//! zero-phantom-wall AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` 2D/3D lag
+//! compensation (`LagCompRing2d` / `LagCompRing3d`).
 //!
-//! Both hosts use local `f32` physics with an `f64` global origin and share symmetric Baryx 0.7
+//! Both hosts use local `f32` physics with an `f64` global origin and share symmetric Baryx 0.7.0
 //! rollback capacity reservation (`reserve_capacity_parity`), native broadphase capacity
-//! validation (`validate_rollback_capacity`), zero-allocation `SyncTransactionScratch`
+//! validation (`validate_rollback_capacity`), zero-allocation `SyncTransactionScratch2d`/`3d`
 //! transactions (`TransactionError`), zero-mutation `OverThresholdAction::RejectWithoutMutation`
-//! reconciliation, O(1) `DeterminismLog` toggles, and atomic `destroy_bodies_batch` quarantine
-//! reclamation. The `f64-world` feature forwards Baryx support for its separate double-precision
-//! types; neither adapter wraps those types directly.
+//! reconciliation, infallible O(1) `DeterminismLog` toggles (`set_determinism_log_enabled`), and
+//! atomic `destroy_bodies_batch` quarantine reclamation. The `f64-world` feature forwards Baryx
+//! support for its separate double-precision types; neither adapter wraps those types directly.
 //!
-//! Portable envelopes retain the `RBBX2D02` and `RBBX3D02` layouts and v2 digest domains.
+//! Portable envelopes use the `RBBX2D01` and `RBBX3D01` layouts and v1 digest domains.
 //! Both 2D and 3D checkpoint imports preserve the receiver's capacity budget and fail atomically
 //! on oversized worlds. Local snapshots instead restore their captured budget.
+//!
+//! # Feature Flags
+//! - `3d` *(default)*: Enables 3D physics integration (`BaryxAdapter3d`, `BaryxHost3d`, `LagCompRing3d`).
+//! - `2d`: Enables 2D physics integration (`BaryxAdapter2d`, `BaryxHost2d`, `LagCompRing2d`).
+//! - `std`: Forwards `std` to `reelback-core`, `verim`, and enabled `baryx` crates.
+//! - `f64-world`: Forwards `baryx` double-precision world support.
+//! - `character`: Enables `baryx-character` virtual character rollback & reconciliation adapters.
+//! - `vehicle`: Enables `baryx-vehicle` 3D vehicle rollback & `reconcile_vehicle_with_tolerance` adapters (implies `3d`).
 //!
 //! # Stateful rollback
 //!

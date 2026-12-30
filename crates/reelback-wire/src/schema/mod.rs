@@ -430,7 +430,7 @@ impl ComponentSchema {
         let mut entity_ref_mask = 0u64;
         let mut partial_word_mask = 0u64;
 
-        let mut hasher = blake3::Hasher::new_derive_key("reelback.schema.v2");
+        let mut hasher = blake3::Hasher::new_derive_key("reelback.schema.v1");
         hasher.update(&(name.len() as u32).to_le_bytes());
         hasher.update(name.as_bytes());
         hasher.update(&version.to_le_bytes());

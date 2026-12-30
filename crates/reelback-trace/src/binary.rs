@@ -1,10 +1,10 @@
-//! RBTRC02 uses little-endian integers, u32 counts and byte-length-prefixed UTF-8.
+//! RBTRC01 uses little-endian integers, u32 counts and byte-length-prefixed UTF-8.
 //! Frames follow declaration order. A six-bit presence mask precedes optional values.
 use super::*;
 use core::fmt;
 
-const MAGIC: &[u8; 8] = b"RBTRC02\0";
-const VERSION: u16 = 2;
+const MAGIC: &[u8; 8] = b"RBTRC01\0";
+const VERSION: u16 = 1;
 
 // The tag determines the payload layout. Only CUSTOM has a category and host code.
 const CUSTOM: u8 = 0;
@@ -13,17 +13,6 @@ const ABORT: u8 = 2;
 const DESYNC: u8 = 3;
 const DROP: u8 = 4;
 const OVERSIZED: u8 = 5;
-
-// Preserve the original RBTRC02 lane tags when reading historical captures.
-// These are file-format codes, independent of the transport discriminants.
-const TRACE_LANES: [Lane; Lane::COUNT] = [
-    Lane::UnreliableFast,
-    Lane::ReliableBulk,
-    Lane::ReliableOrdered,
-    Lane::UnreliableLatest,
-    Lane::ReliableUnordered,
-    Lane::ReliableOrderedGameplay,
-];
 
 /// Errors during binary encoding or validated decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +38,7 @@ pub enum TraceError {
 }
 impl fmt::Display for TraceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RBTRC02: {self:?}")
+        write!(f, "RBTRC01: {self:?}")
     }
 }
 impl core::error::Error for TraceError {}
@@ -159,11 +148,7 @@ impl Encoder {
                     self.put(&tick.0.to_le_bytes())?;
                 }
                 Builtin(BudgetDrop { lane, bytes }) => {
-                    let code = TRACE_LANES
-                        .iter()
-                        .position(|l| l == lane)
-                        .ok_or(TraceError::InvalidTag)?;
-                    self.put(&[DROP, code as u8])?;
+                    self.put(&[DROP, *lane as u8])?;
                     self.put(&bytes.to_le_bytes())?;
                 }
                 Builtin(OversizedUnit {
@@ -391,9 +376,7 @@ impl<'a> Decoder<'a> {
                 tick: CompletedTick(self.u64()?),
             },
             DROP => BudgetDrop {
-                lane: *TRACE_LANES
-                    .get(usize::from(self.u8()?))
-                    .ok_or(TraceError::InvalidTag)?,
+                lane: Lane::from_u8(self.u8()?).ok_or(TraceError::InvalidTag)?,
                 bytes: self.u64()?,
             },
             OVERSIZED => OversizedUnit {

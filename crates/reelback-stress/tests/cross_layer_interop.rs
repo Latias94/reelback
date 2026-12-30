@@ -81,7 +81,7 @@ fn presets_core_and_baryx_share_identical_default_reconcile_thresholds() {
 
 #[test]
 fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_and_arena_room() {
-    // Build a realistic > 256 KiB RBBX3D02 checkpoint (exceeding UdpConfig default 256 KiB cap)
+    // Build a realistic > 256 KiB RBBX3D01 checkpoint (exceeding UdpConfig default 256 KiB cap)
     // and stream it end-to-end across ArenaRoom::send_app_message(Lane::ReliableBulk) + UdpServerCore/UdpClientCore!
     let mut src_host = BaryxHost3d::new(World3d::new(), StaticDriver, 1.0 / 60.0);
     for i in 1..=1600u64 {

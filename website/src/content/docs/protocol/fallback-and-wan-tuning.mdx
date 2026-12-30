@@ -15,7 +15,8 @@ Order `CandidateSpec` entries by preference. The factory receives a zero-based i
 | All candidates failed to connect | `ReconnectPolicy::default()` allows five more cycles with jittered backoff. `no_reconnect()` still tries each candidate once. |
 | `AuthRejected(reason)` during or after connection | Stop immediately. Inspect `AuthRejectReason` and fix authentication or schema compatibility before starting a new run. |
 
-For example, `AuthRejectReason::DuplicatePeerId` (`409`) reports a duplicate `PeerId`, while
+For example, `AuthRejectReason::DuplicatePeer` (`409`) reports a duplicate `PeerId`,
+`AuthRejectReason::ProtocolMismatch` (`426`) reports an incompatible wire version, and
 `AuthRejectReason::SchemaMismatch` (`0x5343`) points to the server's [schema rejection event](/reelback/recipes/troubleshooting/).
 The following test simulates both dial results without sockets. Even after a minute there is no third dial.
 
@@ -69,6 +70,6 @@ fn main() {
 
 `cloud_wan(8_000_000)` shares 8 Mbit/s among active peers. With eight peers at 60 Hz that starts at about 2,083 bytes per peer per tick, before packet overhead. `with_packet_overhead(64)` charges an estimated 64 bytes per accepted packet without raising the MTU. Inspect `server.egress_status()` for estimated bit rate and throttled ticks.
 
-`wan_tuned` enables `InputAckPolicy::PiggybackOnState`. Matching clients can read a 20-byte input ACK alongside state in a Lane 0 `0x55` envelope. Idle peers or small MTUs use rate-limited standalone ACKs with a 50 ms interval. `ReliableFallback` always sends non-replaceable standalone ACKs, so replacing a queued snapshot cannot erase an ACK. Keep all ACKs on the [fast lane](/reelback/protocol/three-lane-transports/).
+`wan_tuned` enables `InputAckPolicy::PiggybackOnState`. Matching clients can read a 36-byte input ACK (`SERVER_INPUT_ACK_BYTES`) alongside state in a Lane 0 `0x55` envelope. Idle peers or small MTUs use rate-limited standalone ACKs with a 50 ms interval. `ReliableFallback` always sends non-replaceable standalone ACKs, so replacing a queued snapshot cannot erase an ACK. Keep all ACKs on the [fast lane](/reelback/protocol/three-lane-transports/).
 
 Each peer refills at the lowest of its fair room share, peer cap and estimated transport bandwidth. Accepted reliable packets, confirmation cuts and ACKs consume the same tokens. Only a critical record and its atomic group can borrow up to one MTU. Deferred records accumulate priority.

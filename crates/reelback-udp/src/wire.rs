@@ -7,11 +7,11 @@ use reelback_core::Lane;
 
 /// Protocol version nibble encoded into the upper 4 bits of the outer packet tag.
 ///
-/// Version 2 mandates Noise-NKpsk-style hybrid ephemeral X25519 + PSK key agreement with
-/// zero extra round trips, per-session forward secrecy, full 256-bit transcript binding, and
-/// stateless cookie binding to the client's ephemeral public key.
-/// Version 3 assigns four reliable lane codes, incompatible with the previous two.
-pub const UDP_PROTOCOL_VERSION: u8 = 3;
+/// Mandates Noise-NKpsk-style hybrid ephemeral X25519 + PSK key agreement with zero extra
+/// round trips, per-session forward secrecy, full 256-bit transcript binding, stateless cookie
+/// binding to the client's ephemeral public key, and six semantic lanes (2 unreliable datagram
+/// classes + 4 independent selective-ARQ reliable windows).
+pub const UDP_PROTOCOL_VERSION: u8 = 1;
 
 /// Packet tag: padded client hello (`>= 128 B`, triggers stateless cookie challenge).
 pub const TAG_CLIENT_HELLO: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x01;

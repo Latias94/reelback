@@ -24,13 +24,15 @@
 //!   [`SessionKeys`] from `PSK || dh_static || dh_ephemeral || transcript_hash` (binding every
 //!   wire byte including negotiated transport parameters) and immediately zeroizing both
 //!   ephemeral secret keys and ratcheting internal PRNG states forward. Sessions promote (and
-//!   invoke [`reelback_core::AuthHook`]) only after the client's 3-way `HandshakeConfirm` proves
+//!   invoke [`reelback_core::AuthHook`] or two-phase [`DeferredAuthHook`] via
+//!   `bind_deferred_auth` / `from_socket_deferred_auth` + `ServerTransport::{poll_auth_requests,
+//!   complete_auth}`) only after the client's 3-way `HandshakeConfirm` proves
 //!   live possession of the fresh session keys.
-//! - **Six semantic lanes over three physical paths**:
-//!   - `Lane::UnreliableFast` and `Lane::UnreliableLatest`: unretried datagrams (`software_retransmits == 0`) with deadline drop.
-//!   - `Lane::ReliableBulk` and `Lane::ReliableUnordered`: unordered chunked transfer with lazy bounded reassembly and selective ARQ.
-//!   - `Lane::ReliableOrdered` and `Lane::ReliableOrderedGameplay`: ordered reliable messages on an independent KCP-style selective ARQ
-//!     window (`1.5x` RTO backoff, fast retransmit after 2 out-of-order skips).
+//! - **Six semantic lanes**:
+//!   - `Lane::UnreliableFast` and `Lane::UnreliableLatest`: unretried datagrams (`software_retransmits == 0`) with deadline drop (`UnreliableFast` prioritized ahead of replaceable `UnreliableLatest`).
+//!   - `Lane::ReliableUnordered`, `Lane::ReliableBulk`, `Lane::ReliableOrdered`, and
+//!     `Lane::ReliableOrderedGameplay`: four independent KCP-style selective ARQ windows
+//!     (`1.5x` RTO backoff, fast retransmit after 2 out-of-order skips) with lazy bounded reassembly.
 //!
 //! # Example — Sans-IO 3-Way Authenticated Handshake
 //!

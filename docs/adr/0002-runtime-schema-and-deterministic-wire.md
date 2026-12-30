@@ -17,8 +17,8 @@
 1. **Runtime `SchemaTable` Over Flat `[u32]` Quantized Records**:
    - Every replicated component registers a closed-algebra `ComponentSchema` declaring fixed field
      kinds (`Bool`, `BoundedU32`, `BoundedI32`, `DyadicI64`, `Quat32`, `Quat62`, `SimF32`,
-     `EntityRef`, `InternedId`, `UnitI16`, `EnumU32`), bit widths, quantization bounds, `ViewMask` (`All`, `Owner`,
-     `Predicted`, `Interpolated`), and static `max_full_bits`.
+     `EntityRef`, `InternedId`, `UnitI16`, `EnumU32`), bit widths, quantization bounds, `ViewMask` (`NONE`, `PUBLIC`,
+     `INTERPOLATED`, `PREDICTED`, `OWNER`, `ALL`), and static `max_full_bits`.
    - Quantized state lives in aligned flat `[u32]` slices with unused high bits explicitly masked to
      zero on write/decode, guaranteeing deterministic `Eq`, zero-padding `memcmp`, and zero-callback
      bulk FFI (with JS Wasm accessors checking `cachedBuf !== wasm.memory.buffer` against
@@ -52,7 +52,7 @@
   readiness for zero-physics relays and C/Godot/Wasm-TS bindings; zero boundary aliasing across
   large worlds; fuzz-hardened decoding.
 - **Costs**: Hot-path replicated fields must fit the closed `SchemaTable` algebra; proc-macro derive
-  ergonomics (`reelback-derive`) layer on top once hand-written schemas prove the algebra.
+  ergonomics (`reelback-derive`) layer cleanly on top of the runtime schema algebra.
 
 ## Considered Options
 - **Runtime `SchemaTable` + flat `[u32]` + `blake3` + canonical dyadic `i64` (Chosen)**: Unifies

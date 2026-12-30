@@ -91,7 +91,7 @@ pub mod wt {
     use core::fmt;
 
     /// Current Reelback WebTransport framing protocol version.
-    pub const WT_PROTOCOL_VERSION: u16 = 2;
+    pub const WT_PROTOCOL_VERSION: u16 = 1;
 
     /// Minimum allowed fixed bulk stream pool size (ADR-0003).
     pub const MIN_BULK_STREAMS: u8 = 2;
@@ -501,8 +501,8 @@ pub mod dual_limit {
             .get(..reason.floor_char_boundary(MAX_REASON_BYTES))
             .unwrap_or_default()
     }
-    /// Version 2 prevents legacy lane bytes from being interpreted as different lanes.
-    pub const PROTOCOL_VERSION: u16 = 2;
+    /// Current dual-limit stream handshake protocol version (WebSocket, WebRTC, Steam GNS).
+    pub const PROTOCOL_VERSION: u16 = 1;
 
     /// Frame tag: client -> server handshake.
     pub const TAG_HANDSHAKE_REQ: u8 = 0x01;

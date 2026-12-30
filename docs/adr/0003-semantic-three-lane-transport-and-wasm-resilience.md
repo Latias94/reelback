@@ -14,7 +14,7 @@
 
 ## Decision Outcome
 1. **Semantic Message Boundary (`TransportDriver`, `ClientTransport`, `ServerTransport`, `TransportMux`)**:
-   - Drivers exchange zero-copy `Payload` (`Arc<[u8]>`) messages across six semantic lanes:
+   - Drivers exchange zero-copy `Payload` (`bytes::Bytes`) messages across six semantic lanes:
      - `Lane::UnreliableFast (0)`: unordered non-sheddable datagrams for inputs and ACKs (never `UnreliableSequenced`; backpressured rather than silently dropped on `ReliableFallback`).
      - `Lane::UnreliableLatest (1)`: unordered replaceable snapshots eligible for latest-wins coalescing and shedding under backpressure without starving `UnreliableFast`.
      - `Lane::ReliableUnordered (2)`: reliable unordered interactive messages (independent of ordered streams and large bulk transfers).
@@ -27,14 +27,14 @@
    - Drivers expose dynamic `PayloadLimits` (`max_unreliable_payload`, `max_reliable_message`,
      `preferred_bulk_chunk`, `revision`), `TransportCapabilities` (including `UnreliableCapability`
      and 6-lane `ReliabilityOwner::{None, Native, Software}`), `DisconnectReason` (distinguishing
-     retryable `ServerFull` from terminal `AuthRejected(u16)` via `is_retryable()`), and
+     retryable `ServerFull` from terminal `DisconnectReason::AuthRejected(AuthRejectReason)` via `is_retryable()`), and
      `TransportTelemetry` strictly separating congestion-controller link capacity
      (`estimated_bandwidth_bps`) from observed receiver-confirmed throughput
      (`acked_bandwidth_bps` via `#![no_std]` `GoodputEstimator`).
    - `TransportMux` maps heterogeneous drivers into unified `PeerId` and generational `SessionId`,
      and `FallbackTransportDriver` implements RFC 8305 Happy Eyeballs staggered racing + backoff.
 2. **Zero Double-ARQ, ACK Purity & Lazy Fragment Pools**:
-   - Smart backends (WebTransport/QUIC, Steam GNS, WebRTC SCTP) have `software_retransmit_count == 0`.
+   - Smart backends (WebTransport/QUIC, Steam GNS, WebRTC SCTP) have `software_retransmits == 0`.
    - `InputAck`, `StateAck`, `BaselineMissing`, and piggybacked `0x55` state+ACK packets travel
      exclusively on `Lane::UnreliableFast` (never `Lane::UnreliableLatest` or `Lane::ReliableOrdered`).
    - Software fragment reassembly (UDP and `BulkReassembler`) uses strictly lazy storage with
@@ -44,7 +44,7 @@
    - `Lane::ReliableBulk` and reliable lanes over WebTransport use a fixed pool of **long-lived
      multiplexed streams** (`Ordered`, `Gameplay`, `Unordered`, `Bulk`), never dynamically opening
      a stream per transfer or entity (avoiding Safari WebKit `#317084`).
-   - Self-signed WebTransport dev/LAN identities use `SelfSignedIdentityBuilder` with
+   - Self-signed WebTransport dev/LAN identities use `SelfSignedIdentity::build_dev_lan` with
      `not_before = now - 1h` and total validity `10..=13 days`, plus `allowPooling: false`; public
      servers needing `wss://` fallback use a domain with a valid ACME CA certificate.
    - Browser I/O and keepalive pumps run in a **zero-COOP/COEP pure-JS Dedicated Web Worker** using

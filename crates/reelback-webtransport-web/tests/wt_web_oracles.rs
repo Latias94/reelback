@@ -86,7 +86,7 @@ fn wire_framing_is_byte_for_byte_identical_to_reelback_webtransport_native() {
     assert_eq!(
         decode_handshake_response(ok_tag, ok_body).unwrap(),
         HandshakeResponse::Accepted {
-            version: 2,
+            version: 1,
             bulk_streams: 3,
             max_reliable_message: 256 * 1024,
         }

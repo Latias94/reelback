@@ -651,7 +651,7 @@ pub mod webrtc_udp {
         }
     }
 
-    /// `TransportDriver` client wrapper pairing `WebRtcClientDriver` with a real non-blocking UDP socket.
+    /// `ClientTransport` client wrapper pairing `WebRtcClientDriver` with a real non-blocking UDP socket.
     pub struct UdpWebRtcClientAdapter {
         errors: Errors,
         inner: WebRtcClientDriver,

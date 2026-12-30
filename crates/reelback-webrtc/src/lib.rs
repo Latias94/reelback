@@ -7,9 +7,9 @@
 //! | Reelback [`Lane`](reelback_core::Lane) | SCTP DataChannel | Delivery Semantics |
 //! | --- | --- | --- |
 //! | `Lane::UnreliableFast` | `"rb-fast"` (`ordered=false, maxRetransmits=0`) | `UnreliableCapability::PartialReliability`, zero software ARQ |
-//! | UnreliableLatest | rb-latest | Replaceable, unordered, zero retransmits |
-//! | ReliableUnordered | rb-unordered | Unordered, native SCTP ARQ |
-//! | ReliableOrderedGameplay | rb-gameplay | Ordered gameplay data |
+//! | `Lane::UnreliableLatest` | `"rb-latest"` (`ordered=false, maxRetransmits=0`) | Replaceable, unordered, zero retransmits |
+//! | `Lane::ReliableUnordered` | `"rb-unordered"` (`ordered=false, reliable`) | Unordered, native SCTP ARQ |
+//! | `Lane::ReliableOrderedGameplay` | `"rb-gameplay"` (`ordered=true, reliable`) | Ordered gameplay data, isolated from structural control |
 //! | `Lane::ReliableBulk` | `"rb-bulk"` (`ordered=false, reliable`) | `BulkCapability::ReliableUnordered`, native SCTP ARQ |
 //! | `Lane::ReliableOrdered` | `"rb-ordered"` (`ordered=true, reliable`) | Ordered control + symmetric `AuthHook` handshake |
 //!
@@ -20,10 +20,12 @@
 //! Bandwidth falls back to this measured goodput when no native estimate is available.
 //!
 //! # Authentication failures
-//! The server authenticates synchronously or queues tickets for host review. A handshake rejection
-//! surfaces as AuthRejected(code) locally and on the client when the ordered reject
-//! frame arrives. A timeout or channel failure without that frame has no authenticated
-//! rejection code. After admission a plain SCTP shutdown cannot convey AuthRejected.
+//! [`WebRtcServerDriver`] (`ServerTransport`) authenticates synchronously or queues tickets for
+//! host review via `ServerTransport::{poll_auth_requests, complete_auth}`; [`WebRtcClientDriver`]
+//! implements `ClientTransport`. A handshake rejection surfaces as
+//! `DisconnectReason::AuthRejected(AuthRejectReason)` locally and on the client when the ordered
+//! reject frame arrives. A timeout or channel failure without that frame has no authenticated
+//! rejection code. After admission a plain SCTP shutdown cannot convey `AuthRejected`.
 //!
 //! # Example — Sans-IO SDP Offer/Answer Exchange
 //!

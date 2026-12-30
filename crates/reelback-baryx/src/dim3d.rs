@@ -32,8 +32,8 @@ impl BaryxDim for Dim3d {
     type ShiftDelta = Vec3;
     type Pose = BodyPose3d<Vec3>;
     type AngularVelocity = Vec3;
-    const MAGIC: &'static [u8; 8] = b"RBBX3D02";
-    const DOMAIN: &'static [u8] = b"reelback.baryx3d.state_digest.v2";
+    const MAGIC: &'static [u8; 8] = b"RBBX3D01";
+    const DOMAIN: &'static [u8] = b"reelback.baryx3d.state_digest.v1";
 }
 impl Hooks<Dim3d> for Dim3d {
     fn displacement(delta: Vec3) -> [f64; 3] {

@@ -15,7 +15,7 @@
 //! use reelback_core::PeerId;
 //! use reelback_relay::{RelayConfig, RoomRelayServer};
 //!
-//! let relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1))?;
+//! let relay = RoomRelayServer::new(RelayConfig::cooperative(), PeerId(1))?;
 //! assert_eq!(relay.stats().forwarded_states, 0);
 //! # Ok::<(), reelback_relay::RelayError>(())
 //! ```

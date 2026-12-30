@@ -1200,7 +1200,7 @@ async fn incomplete_ordered_frame_does_not_delay_gameplay_on_separate_quic_strea
         let (tag, body) = read_stream_frame(&mut ordered_rx, 1024).await.unwrap();
         assert!(matches!(
             decode_handshake_response(tag, &body),
-            Ok(WtHandshakeResponse::Accepted { version: 2, .. })
+            Ok(WtHandshakeResponse::Accepted { version: 1, .. })
         ));
         let (mut gameplay, _rx) = conn.open_bi().await.unwrap().await.unwrap();
         gameplay.write_all(&[STREAM_ROLE_GAMEPLAY]).await.unwrap();

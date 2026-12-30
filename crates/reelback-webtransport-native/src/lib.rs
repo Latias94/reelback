@@ -1,13 +1,19 @@
-//! Native QUIC/WebTransport semantic six-lane [`reelback_core::TransportDriver`] (ADR-0003).
+//! Native QUIC/WebTransport semantic six-lane [`reelback_core::ClientTransport`] &
+//! [`reelback_core::ServerTransport`] (`TransportDriver`) (ADR-0003).
 //!
 //! Features:
 //! - Isolated `tokio` + `wtransport` crate (keeps `reelback-core` and root `reelback` 100% `#![no_std]` and runtime-free).
-//! - A fixed pool of two to four streams reserves slot zero for reliable unordered messages.
-//!   Bulk chunks rotate over all remaining streams.
-//! - Clock-skew-safe [`SelfSignedIdentity`] (`not_before = now - 1h`, `10..=13` days validity)
-//!   plus SHA-256 certificate hash pinning and ACME/PEM loader.
-//! - Zero Double-ARQ (`software_retransmits == 0`), `AuthHook` handshake gating, dynamic
-//!   `PayloadLimits` updates, and ownership-preserving `try_send`.
+//! - Six-lane framing maps `UnreliableFast` and `UnreliableLatest` to QUIC datagrams, opens dedicated
+//!   `ReliableOrdered` (`0x01`) and `ReliableOrderedGameplay` (`0x06`) streams, and allocates a
+//!   fixed `2..=4` pool (`0x02..=0x05`) reserving slot zero for `ReliableUnordered` while
+//!   `ReliableBulk` chunks rotate across the remaining streams.
+//! - Clock-skew-safe [`SelfSignedIdentity`] (`not_before = now - 1h`, `10..=13` days validity),
+//!   [`CertBootstrapServer`] HTTP `/cert-hash` dev discovery, SHA-256 certificate hash pinning,
+//!   and ACME/PEM loading.
+//! - Zero Double-ARQ (`software_retransmits == 0`), serial `AuthHook` (`bind`), bounded
+//!   concurrent logins (`bind_concurrent`), or two-phase deferred auth (`bind_deferred_auth` via
+//!   `ServerTransport::{poll_auth_requests, complete_auth}`), dynamic `PayloadLimits` updates,
+//!   and ownership-preserving `try_send`.
 //!
 //! # Example — Dev Self-Signed WebTransport Server & SHA-256 Pinned Client
 //!

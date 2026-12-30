@@ -9,8 +9,8 @@ protocol's native datagram and stream primitives (ADR-0003):
 
 | Lane | Semantics | Traffic |
 | --- | --- | --- |
-| `Lane::UnreliableFast` *(0)* | Unordered, unreliable, no-Nagle datagrams (non-replaceable) | Inputs (`0x4A`), `InputAck`, `StateAck`, `BaselineMissing`, clock pings |
-| `Lane::UnreliableLatest` *(1)* | Unordered, unreliable, replaceable latest-wins datagrams | Mode B `0x54`/`0x55` delta state snapshots (shed under WS congestion) |
+| `Lane::UnreliableFast` *(0)* | Unordered, unreliable, no-Nagle datagrams (non-replaceable) | Inputs (`0x4A`), `InputAck`, `StateAck`, `BaselineMissing`, piggybacked `0x55` batches, clock pings |
+| `Lane::UnreliableLatest` *(1)* | Unordered, unreliable, replaceable latest-wins datagrams | Mode B `0x54` delta state snapshots (shed under WS congestion) |
 | `Lane::ReliableUnordered` *(2)* | Reliable unordered independent messages (zero cross-message HoL) | Independent fire-and-forget gameplay RPCs, chat, notifications |
 | `Lane::ReliableBulk` *(3)* | Reliable unordered/multiplexed bulk transfers (`2..=4` persistent QUIC streams) | `PortableCheckpoint`, full join snapshots, replay chunks |
 | `Lane::ReliableOrdered` *(4)* | Strictly ordered structural control channel | `AuthHook` handshake, `ClientInGame` + `ProtocolManifest`, `ScopeLifecycle` Spawn/Despawn |
@@ -29,12 +29,18 @@ Mode B sends client inputs on `Lane::UnreliableFast` in `0x4A` bundles. A single
   Deploy matching `ServerRoom` and `ClientRoom` builds to use this format.
   `ReliableFallback` peers automatically receive rate-limited, non-replaceable standalone ACKs
   under `InputAckPolicy::PiggybackOnState`, so snapshot replacement cannot discard an ACK.
+- **Zero-copy `Payload`, deferred server auth & shared Tokio core**: All six lanes exchange
+  zero-copy `Payload` (`bytes::Bytes`) buffers without double-copying across transport boundaries.
+  Every server transport supports synchronous `AuthHook` as well as two-phase non-blocking deferred
+  authentication (`ServerTransport::{poll_auth_requests, complete_auth}`). Native async drivers
+  (`reelback-webtransport-native` and `reelback-ws`) share their bounded queues and auth executor
+  via `reelback-driver-tokio`.
 - **Automatic `ReliableFallback` (`wss://`) safety**: `TransportCapabilities::effective_input_redundancy`
   automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
   `Lane::UnreliableLatest` payloads under send-queue backpressure. On public WANs, use
-  `WebSocketConfig::wan_fallback()` (Latest-Wins `LatestSnapshotSlot` coalescing plus a tight
+  `WebSocketConfig::wan_fallback()` (Latest-Wins snapshot coalescing plus a tight
   `tcp_send_buffer_bytes: Some(16 * 1024)` kernel `SO_SNDBUF` cap). `reelback-ws` defaults to
-  `tls-native-roots` (optional `tls-webpki-roots`, or `default-features = false` for plain `ws://`
+  `native-roots` (optional `webpki-roots`, or `default-features = false` for plain `ws://`
   / TLS-proxy deployments).
 - **Automatic Transport Fallback, Visibility & `AuthRejectReason` Symmetry**: `FallbackTransportDriver`
   dials ordered `ClientTransport` candidates (`UDP -> WebTransport -> WebSocket` on native,
@@ -42,8 +48,8 @@ Mode B sends client inputs on `Lane::UnreliableFast` in `0x4A` bundles. A single
   forwards `notify_visibility` / `take_resync_needed` cleanly to the active browser transport.
   Both browser drivers share `WORKER_SCRIPT_SOURCE` with zero COOP/COEP headers, spawning one
   isolated Dedicated Worker per dial. Native and browser transports preserve post-connect
-  `DisconnectReason::AuthRejected(AuthRejectReason)` (`SchemaMismatch`, `DuplicatePeerId`,
-  `Custom(u16)`) so failover stops fail-closed on authentication rejection instead of retrying.
+  `DisconnectReason::AuthRejected(AuthRejectReason)` (`SchemaMismatch`, `DuplicatePeer`,
+  `ProtocolMismatch`, `Custom(u16)`) so failover stops fail-closed on authentication rejection instead of retrying.
 - **Pure-Rust AEAD UDP (`reelback-udp`)**: For native deployments that want zero `tokio` and zero
   TLS handshake bloat, `reelback-udp` implements a `#![no_std]` Sans-IO six-lane protocol with
   Noise-NKpsk forward-secret X25519 + PSK key agreement, stateless BLAKE3 anti-amplification

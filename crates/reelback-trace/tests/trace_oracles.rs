@@ -12,7 +12,7 @@ fn recorder(cap: usize) -> TraceRecorder {
 fn read(r: &TraceRecorder) -> TraceDocument {
     let bytes = r.encode_rbtrace().unwrap();
     assert_eq!(bytes, r.encode_rbtrace().unwrap());
-    assert_eq!(&bytes[..12], b"RBTRC02\0\x02\0<\0");
+    assert_eq!(&bytes[..12], b"RBTRC01\0\x01\0<\0");
     let doc = TraceReader::from_bytes(&bytes, bytes.len()).unwrap();
     assert!(doc.frames.iter().eq(r.frames()));
     doc
@@ -192,17 +192,13 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
 }
 
 #[test]
-fn legacy_binary_lane_tags_stay_stable() {
-    for (code, lane) in [
-        (0, Lane::UnreliableFast),
-        (1, Lane::ReliableBulk),
-        (2, Lane::ReliableOrdered),
-    ] {
+fn binary_lane_tags_match_canonical_lane_discriminants() {
+    for lane in Lane::ALL {
         let mut r = recorder(1);
         r.begin_tick(CompletedTick(1), 0);
         r.on_event(TelemetryEvent::BudgetDrop { lane, bytes: 7 });
         r.finish_tick();
-        assert_eq!(r.encode_rbtrace().unwrap()[79], code);
+        assert_eq!(r.encode_rbtrace().unwrap()[79], lane as u8);
         read(&r);
     }
 }

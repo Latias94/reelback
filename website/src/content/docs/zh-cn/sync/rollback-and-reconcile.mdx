@@ -15,15 +15,17 @@ description: 明确回滚历史的归属，配置摘要采样间隔，避免微�
 
 录制回放与查找关键帧的可运行示例见[宿主引擎接入指南](/reelback/zh-cn/recipes/host-best-practices/#录制并验证回放)。
 
-## 配置摘要采样间隔
+## 阶段摘要取证、长窗口汇总与在线失步二分
 
-- `digest_interval = NonZeroU32::new(1)` 时，每个已结算帧都计算 BLAKE3 摘要，便于模式 A 逐帧定位分歧。
-- `digest_interval = NonZeroU32::new(8)` 时，每八帧采样一次。找到首个发生分歧的区间后，将间隔改为 1 并重放该区间。
-- `digest_interval = None` 时关闭周期性摘要。
+周期性 BLAKE3 摘要按需配置（`RollbackConfig::digest_interval`：`Some(1)` 逐帧、`Some(8)` 抽样或 `None` 关闭）：
 
-## 模式 B 的三区纠偏
+- **统一 `StepContext` 阶段摘要**：在 `RollbackBackend::step` 中检查 `ctx.wants_stage_digests()` 并调用 `StepContext::record_stage_digest` / `record_stage_entries`。接入 `reelback-baryx`（`baryx 0.7.0`）时，Baryx 确定性日志默认关闭，请在 `world.step(dt)` 前使用不可失败 O(1) 开关 `step.world_mut().set_determinism_log_enabled(ctx.wants_stage_digests())`，`BaryxHost` / `BaryxBackendRef` 会自动把 6 个物理阶段与宿主玩法阶段 `6..16` 拼合记录。
+- **长窗口 XOR 汇总（`SettledRollupCheckpoint`）**：已结算阶段摘要自动归档到紧凑 `Copy` 汇总点（默认步长 `64`、容量 `1024`，覆盖 65,536 帧，可用 `set_forensics_rollup_config` 调整），支持亚毫秒级 `locate_rollup_divergence` 下钻。
+- **在线 16 路失步二分（`ArenaRoom`）**：开启 `ArenaRoomConfig::enable_online_desync_bisection`（默认 `true`）后，相邻确认帧匹配时可零 RTT 直接证明 `DesyncReport::first_divergent_tick`；遇到抽样或丢包区间时，即使进入 `DesyncPolicy::Halt` / `TriggerResync` 仍能以有界 16 路在线二分收敛并触发 `ArenaRoomEvent::DesyncLocalized`（含 `last_matched_tick`、`first_divergent_tick` 与 `first_divergent_stage`）。
 
-先判断误差落在哪个区间，再决定是否写入物理世界。处于死区内的量化噪声无需唤醒休眠刚体。自有实体出现中等偏差时可做非破坏性纠偏，偏差严重时执行回滚。远端活动实体则走表现层插值。
+## 模式 B 三区纠偏与三级 `baryx 0.7.0` 物理
+
+先判断误差落在哪个区间，再决定是否写入物理世界。`ReconcileThresholds::default()` 将硬回滚上限 `0.1 m / 0.1 rad` 与 `baryx::ReconcilePolicy::default()` 对齐，且休眠态不一致时绝不落入 `SkipNoOp`。在 `reelback-baryx` 中，`BaryxAdapter<Dim>` / `BaryxHost2d` / `BaryxHost3d` / `BaryxBackendRef` 原生整合了 `OverThresholdAction::RejectWithoutMutation`、`reconcile_body_state_with_sleep`、`reconcile_vehicle_with_tolerance`、`PortableState<Dim>` 的 `&Dim::World` 原子重绑以及 2D/3D `LagCompRing2d` / `LagCompRing3d`：
 
 ```rust
 use reelback::core::{ReconcileSample, ReconcileThresholds, ReconcileZone, classify_reconcile_zone};

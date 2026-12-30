@@ -3,8 +3,9 @@
 //!
 //! Provides bounded per-session queues ([`LatestSnapshotSlot`], [`EventSender`], [`EventReceiver`]),
 //! non-blocking deferred authentication ([`AuthExecutor`]), typed handshake fault propagation
-//! ([`HandshakeStepError`]), deterministic monotonic clock anchoring ([`ClockAnchor`]), and
-//! [`AsyncDriverCore`] so native async drivers share one audited admission and telemetry core
+//! ([`HandshakeStepError`]), deterministic monotonic clock anchoring ([`ClockAnchor`]),
+//! [`AsyncDriverCore`], and trait-delegation macros ([`delegate_transport_driver!`],
+//! [`delegate_endpoints!`]) so native async drivers share one audited admission and telemetry core
 //! while keeping `reelback-core` and root `reelback` strictly `#![no_std]` and runtime-free.
 #![forbid(unsafe_code)]
 #![doc(html_logo_url = "https://frankorz.com/reelback/mark.svg")]

@@ -13,7 +13,7 @@ description: 在确定性回滚、服务端权威状态同步和共享权限中�
 | 中途加入 | `PortableCheckpoint`，如 `BARYXWLD v1` | 生成实体并发送完整状态 | 租约与缓存样本，按需补充宿主检查点 |
 | 浮点误差 | 要求位级一致，可用 `verim` 与 `baryx` | 短期预测，服务端纠偏 | 检查运动是否越界 |
 
-模式 A 用 `ArenaRollbackPreset::try_arena_rollback` 校验输入延迟、时钟与历史容量。模式 B 用 `AuthoritativePreset::authoritative_action`，按需设置 `egress_budget` 后调用 `validate()`。`server_room_config()` 提供兴趣域和发送策略，`client_room_config()` 传递预测种子、回滚配置、纠偏阈值、时钟与输入冗余。模式 C 需要开启 `relay` 功能。
+模式 A 用 `ArenaRollbackPreset::try_arena_rollback` 校验输入延迟、时钟与历史容量，配合开箱即用的 `ArenaRoom`、`#![no_std]` `ReplayRecorder` / `ReplaySegment`（`RBRPLY01`）与 `SpectatorSession`。模式 B 用 `AuthoritativePreset::authoritative_action`，按需设置 `egress_budget` 后调用 `validate()`；`ServerRoom`（`ReplicationWorld`、`CutAssembler`）可搭配 `ClientRoom`、`PredictedClientRoom` 以及表现层隔离的 `ClientPresentation` / `SampleHistory<T>`。模式 C 开启 `relay` 特性（`RoomRelayServer` + `RelayClient`、`AuthorityPolicy` 租约、房间/实体属性与定向玩法事件）。
 
 ## 模式 C 的无物理中继
 

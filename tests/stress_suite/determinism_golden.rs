@@ -32,12 +32,12 @@ const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
 // Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.7.0` + `verim 0.4.3`
-// with composite `adapter_metadata_digest` (`RBBX3D02`) folded into `RollbackBackend::state_digest`,
-// typed `CharacterSnapshot3d` / `CharacterVirtual3d::state_digest()`, and atomic
-// `PortableState<Dim3d>` vehicle handle rebinding (verified on Windows x86_64 MSVC,
+// with composite `adapter_metadata_digest` (`RBBX3D01` / `state_digest.v1`) folded into
+// `RollbackBackend::state_digest`, typed `CharacterSnapshot3d` / `CharacterVirtual3d::state_digest()`,
+// and atomic `PortableState<Dim3d>` vehicle handle rebinding (verified on Windows x86_64 MSVC,
 // wasm32-unknown-unknown, and macOS ARM64).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("bd04610156f83db69049a60f7ff28a252cf576bce648722d22b59d468899de88");
+    Some("d25ddaa43f7239ca9e8e55bcf21454136fa307acec310742d438a8019f459551");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {

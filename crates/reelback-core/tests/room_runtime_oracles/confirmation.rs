@@ -1149,11 +1149,11 @@ fn feedback_sequence_advances_without_a_receipt_frontier() {
 }
 
 #[test]
-fn readiness_v3_matches_independent_hello_and_ack_vectors() {
-    assert_eq!(crate::ROOM_PROTOCOL_VERSION, 3);
+fn readiness_v1_matches_independent_hello_and_ack_vectors() {
+    assert_eq!(crate::ROOM_PROTOCOL_VERSION, 1);
     let (schemas, _) = make_schema_table();
     let mut expected = blake3::Hasher::new_derive_key("reelback.protocol-manifest.v1");
-    expected.update(&[3]);
+    expected.update(&[1]);
     expected.update(&(schemas.schemas().len() as u64).to_le_bytes());
     for s in schemas.schemas() {
         expected.update(&s.id().0.to_le_bytes());
@@ -1181,7 +1181,7 @@ fn readiness_v3_matches_independent_hello_and_ack_vectors() {
     let k = s.mount_driver(d);
     let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     let ack = &s.mux_mut().driver_mut(k).unwrap().flushed_outbound[0].1;
-    assert_eq!(ack.payload, [0x48, 3, 2, 32]);
+    assert_eq!(ack.payload, [0x48, 1, 2, 32]);
     deliver(&mut c, ack);
     assert_eq!(c.stage(), PeerStage::InGame);
 }

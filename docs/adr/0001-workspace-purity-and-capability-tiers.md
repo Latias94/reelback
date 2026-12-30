@@ -28,9 +28,9 @@
      `webrtc`) live in separate externalized crates rather than optional features on `reelback-core`
      or `reelback`.
 3. **Five extension seams and three capability tiers**
-   - Extend `TransportDriver`, `AuthHook`, the `RollbackBackend` family, `LagCompBackend` and `TelemetrySink`. AOI selection is a host callback.
+   - Extend `TransportDriver` / `ClientTransport` / `ServerTransport`, `AuthHook`, the `RollbackBackend` family, `LagCompBackend` and `TelemetrySink`. AOI selection is a host callback.
    - Physics engines plug in by capability tier: *Tier 1* (`ReplicateShadow`: Mode B
-     `PredictiveInterpolation` + Mode C), *Tier 2* (+ `RollbackBackend`: local hard rollback),
+     `PredictiveInterpolate` + Mode C), *Tier 2* (+ `RollbackBackend`: local hard rollback),
      *Tier 3* (+ `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics`: unlocked
      by `baryx` + `verim` and open to any future engine implementing the same traits).
 

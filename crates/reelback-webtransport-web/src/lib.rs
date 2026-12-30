@@ -15,12 +15,16 @@
 //!   `ArrayBuffer` `postMessage` — requires **zero** `SharedArrayBuffer` and **zero** COOP/COEP
 //!   HTTP response headers.
 //! - Forces `{ allowPooling: false }` on browser `new WebTransport(url, opts)`.
-//! - WebTransport opens a fixed `2..=4` pool of long-lived `Lane::ReliableBulk` streams (`0x02..=0x05`) once
-//!   per connection (prevents Safari 26.4 WebKit `#317084` 16 MiB dynamic-stream stalls).
+//! - WebTransport framing opens dedicated `Lane::ReliableOrdered` (`0x01`) and
+//!   `Lane::ReliableOrderedGameplay` (`0x06`) streams plus a fixed `2..=4` pool (`0x02..=0x05`)
+//!   once per connection (slot 0 serves `Lane::ReliableUnordered`, remaining slots rotate
+//!   `Lane::ReliableBulk`, preventing Safari 26.4 WebKit `#317084` 16 MiB dynamic-stream stalls).
 //! - WebSocket provides `ReliableFallback` on a single TCP stream with snapshot shedding.
 //! - Framing matches `reelback-webtransport-native` and `reelback-ws` respectively.
 //! - Background-tab visibility controller ([`VisibilityResilienceController`]) preserves Worker
-//!   keepalives during 1 Hz tab throttling and signals foreground `HardResync` on tab resume.
+//!   keepalives during 1 Hz tab throttling and signals foreground `HardResync` on tab resume via
+//!   `ClientTransport::{notify_visibility, take_resync_needed}` (forwarded through
+//!   `FallbackTransportDriver`).
 //!
 //! # Example — Sans-IO Browser Core (Host-Testable Without Browser APIs)
 //!

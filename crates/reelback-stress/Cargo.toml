@@ -17,10 +17,10 @@ reelback-ws = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
-reelback-webtransport-web = { version = "0.1.0", path = "../reelback-webtransport-web" }
+reelback-webtransport-web = { version = "0.2.0", path = "../reelback-webtransport-web" }
 reelback-relay.workspace = true
-reelback = { version = "0.1.0", path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-character", "baryx-vehicle", "baryx-f64"] }
-reelback-trace = { version = "0.1.0", path = "../reelback-trace" }
+reelback = { version = "0.2.0", path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-character", "baryx-vehicle", "baryx-f64"] }
+reelback-trace = { version = "0.2.0", path = "../reelback-trace" }
 reelback-simnet = { workspace = true, features = ["std"] }
 reelback-baryx = { workspace = true, features = ["std", "3d", "character", "vehicle", "f64-world"] }
 reelback-steam = { workspace = true, features = ["mock"] }

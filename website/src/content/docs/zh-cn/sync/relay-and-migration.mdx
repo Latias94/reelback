@@ -50,6 +50,10 @@ fn main() {
 
 使用 `RelayClient` 时，调用 `release_authority` 或 `despawn_entity` 即可带上已知代次。收到 `EntityDespawned` 确认后再删除本地副本。重新生成实体时应使用新的实例代次。
 
+## 租约策略、属性与定向玩法事件
+
+可通过 `AuthorityPolicy` 自定义租约审批策略（返回强类型 `LeaseDecisionOutcome` / `LeaseDenyReason`），使用 `PropertyScope`（`PropertyKey` / `PropertyRecord`）同步房间级或实体级键值属性，并通过 `RelayEventTarget` 与 `RelayEventDelivery` 发送定向玩法事件，全程与拓扑迁移栅栏保持一致。
+
 ## 限制协作拉力与移动距离
 
 中继把协作拉力的模长限制在 40 以内，最长保留 12 个 tick。每个实体最多保留 8 份拉力，衰减后转交当前持有者处理。运动学检查按 35 m/s 计算可移动距离，最多额外积攒 0.5 米余量。同一时间戳内的多次移动会消耗这份余量。角色通过传送门时，应先由房主授权新的 `teleport_epoch`，再提交跳变后的位置。

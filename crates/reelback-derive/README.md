@@ -1,6 +1,6 @@
 # reelback-derive
 
-Procedural #[derive(Replicate)] macro generating Reelback ComponentSchema and flat [u32] shadow codecs (ADR-0002).
+Procedural `#[derive(Replicate)]` and `#[derive(ReplicateEnum)]` macros generating Reelback `ComponentSchema` and zero-panic flat `[u32]` shadow codecs (ADR-0002).
 
 See the [crate API](https://docs.rs/reelback-derive) and the [Reelback integration guide](https://frankorz.com/reelback/recipes/host-best-practices/).
 

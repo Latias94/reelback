@@ -1,6 +1,6 @@
 # reelback-simnet
 
-Deterministic virtual-time network conditioner for Reelback chaos and rollback testing.
+Deterministic `#![no_std]` virtual-time network conditioner (`SimNetwork`, `LinkProfile`, `SimPacketLink`) for Reelback chaos, six-lane backpressure, dynamic MTU shrink, and rollback testing.
 
 See the [crate API](https://docs.rs/reelback-simnet) and the [Reelback integration guide](https://frankorz.com/reelback/recipes/host-best-practices/).
 

@@ -9,7 +9,7 @@ on:
         type: string
         required: true
       dry_run:
-        description: Validate CI and package all 14 crates without tagging or publishing
+        description: Validate CI and package all 15 crates without tagging or publishing
         type: boolean
         default: false
 
@@ -91,7 +91,7 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Check boundaries, dependencies, and 14-crate release plan
+      - name: Check boundaries, dependencies, and 15-crate release plan
         shell: bash
         run: |
           python3 -B -m unittest tools/publish.py
@@ -99,9 +99,9 @@ jobs:
           cargo deny --workspace check
           python3 -B tools/publish.py --tag "$RELEASE_TAG" --plan-only |
             tee "$RUNNER_TEMP/plan.json"
-          jq -e '(.crates | length) == 14 and .crates[0] == "reelback-wire" and (.crates | index("reelback") != null)' "$RUNNER_TEMP/plan.json"
+          jq -e '(.crates | length) == 15 and .crates[0] == "reelback-wire" and (.crates | index("reelback") != null)' "$RUNNER_TEMP/plan.json"
 
-      - name: Check all features and assemble all 14 crate archives
+      - name: Check all features and assemble all 15 crate archives
         shell: bash
         run: |
           cargo check --locked --workspace --all-features
@@ -178,7 +178,7 @@ jobs:
       - *checkout
       - *toolchain
 
-      - name: Verify all 14 published versions on the sparse index
+      - name: Verify all 15 published versions on the sparse index
         run: python3 tools/publish.py --tag "$RELEASE_TAG" --verify-published --index-timeout 300
 
       - name: Extract changelog section

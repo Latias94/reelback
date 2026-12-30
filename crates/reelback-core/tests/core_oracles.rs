@@ -3732,7 +3732,7 @@ fn event_limit_stops_before_even_inspecting_the_next_session() {
 fn transport_framing_matches_frozen_network_bytes() {
     use reelback_core::transport_framing::{dual_limit as dual, wt};
     let raw = wt::encode_handshake_request(3, 0x01020304, b"a").unwrap();
-    assert_eq!(raw, [0, 0, 0, 9, 1, 0, 2, 3, 1, 2, 3, 4, 97]);
+    assert_eq!(raw, [0, 0, 0, 9, 1, 0, 1, 3, 1, 2, 3, 4, 97]);
     let (tag, body, n) = wt::decode_stream_frame(&raw, 64).unwrap();
     assert_eq!((tag, n), (wt::FRAME_TAG_HANDSHAKE_REQ, raw.len()));
     assert_eq!(
@@ -3741,7 +3741,7 @@ fn transport_framing_matches_frozen_network_bytes() {
     );
     assert_eq!(
         wt::encode_handshake_ok(3, 1).unwrap(),
-        [0, 0, 0, 8, 2, 0, 2, 3, 0, 0, 0, 1]
+        [0, 0, 0, 8, 2, 0, 1, 3, 0, 0, 0, 1]
     );
     let ping = wt::encode_keepalive_datagram(wt::DATAGRAM_TAG_PING, 42);
     assert_eq!(ping, [0x21, 42, 0, 0, 0, 0, 0, 0, 0]);
@@ -3750,12 +3750,12 @@ fn transport_framing_matches_frozen_network_bytes() {
         Ok(wt::DecodedWtDatagram::Ping(42))
     );
     let raw = dual::encode_handshake_request(256, 100, b"a").unwrap();
-    assert_eq!(raw, [1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 100, 97]);
-    let mut legacy = raw.clone();
-    legacy[2] = 1;
+    assert_eq!(raw, [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 100, 97]);
+    let mut unsupported = raw.clone();
+    unsupported[2] = 2;
     assert_eq!(
-        dual::decode_handshake_request(&legacy),
-        Err(dual::ProtocolError::UnsupportedVersion(1))
+        dual::decode_handshake_request(&unsupported),
+        Err(dual::ProtocolError::UnsupportedVersion(2))
     );
     assert_eq!(
         dual::decode_handshake_request(&raw)

@@ -14,7 +14,7 @@ use reelback_core::EntityKey;
 use reelback_core::{CompletedTick, NetworkEntityId, QuarantineTable};
 
 /// Default defensive cap (`4 MiB`) on **reassembled** `reelback-baryx` portable checkpoint
-/// envelopes (`RBBX2D02` / `RBBX3D02`).
+/// envelopes (`RBBX2D01` / `RBBX3D01`).
 ///
 /// Transport drivers typically enforce a smaller single-message ceiling (for example, `256 KiB`
 /// default `max_reliable_message` in `reelback-udp` and `reelback-ws`) to preserve DoS and

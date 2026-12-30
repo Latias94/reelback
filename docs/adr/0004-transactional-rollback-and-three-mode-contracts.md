@@ -21,15 +21,15 @@
      checkpoints, and digests.
    - `RollbackBackend` drops `Default` and exposes fallible `tick() -> Result<BeforeFrame, E>`,
      `capture(&mut self, slot: &mut Option<Self::Snapshot>)`, `restore(&mut self, snap: &Self::Snapshot)`,
-     and `recycle_slot(&mut self, slot: &mut Self::Snapshot)`.
-2. **Atomic Transactional Rollback (`execute_plan` & `plan_reconcile`)**:
+     and `recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>)`.
+2. **Atomic Transactional Rollback (`execute_reconcile` & `execute_advance`)**:
    - Before restoring historical frame `F`, the transaction captures an off-ring `pre_plan_rescue`
      snapshot and writes replay captures, digests, and pending `ConfirmedEffect`s into staging
      buffers; ring truncation and frontier publication occur atomically on commit.
    - Mid-replay errors attempt restoration from `pre_plan_rescue` and return typed
      `AbortDisposition::{CleanPreMutation, RescuedToPrePlan, WorldMutated { live_tick }}`. Any
      unrescued mutation forces the session fail-closed into `Poisoned` / `Resynchronizing` / `Halted`.
-   - `plan_reconcile()` operates independently of `plan_advance()`, reconciling late inputs or
+   - `execute_reconcile()` operates independently of `execute_advance()`, reconciling late inputs or
      corrections even while paused or at max prediction depth.
    - Reachability invariant `restore_frame <= first_incorrect_frame` with complete input coverage is
      enforced fail-closed; violations never advance `committed`.
@@ -44,8 +44,8 @@
      prediction-scope completeness. `PeerBaseline.acked_view_mask` forces `Absolute` on newly
      exposed fields. Other guarantees include two-tier sparse shared history (`&ShadowTable` read-only across peers), a
      per-peer sleeping final-state debt queue, and 3-zone reconciliation (`Deadband/Skip` zero physics
-     writes -> `NonDestructiveReconcile` / `Resimulation` -> `PredictiveInterpolation` for awake
-     non-owned props) with presentation-only `DirectionalDecayMultiplier` and Mode B `InputDecay`.
+     writes -> `NonDestructiveReconcile` / `Resimulation` -> `PredictiveInterpolate` for awake
+     non-owned props) with presentation-only `DirectionalDecayMultiplier` and Mode B `decay_analog_input_mode_b`.
    - **Mode C (`SharedRelayAuthority`, M3+)**: `AcceptedState(entity, tick)` belongs to one valid
      `AuthorityBinding` (`authority_epoch`). Scoped to single-owner lock + TTL-decayed clamped
      collaborator pull vectors, one-way release to `SessionOwner`, bounded guest island contagion,

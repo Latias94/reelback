@@ -7,7 +7,7 @@ description: Reproduce bandwidth density, 128-CCU server tick budgets, Linux tc 
 
 | Check | Recorded result | Reproduce |
 | --- | --- | --- |
-| Workspace nextest on Windows x86_64 and macOS ARM64 | **1,069/1,069** on each | `cargo nextest run --workspace --all-features` |
+| Workspace nextest on Windows x86_64 and macOS ARM64 | **1,094/1,094** on each | `cargo nextest run --workspace --all-features` |
 | Real headless Chromium WT/WS E2E | **19/19** | `node tools/browser_wt_e2e.mjs` |
 | Dedicated Worker runtime | **69/69** | `node crates/reelback-webtransport-web/tests/worker_runtime.mjs` |
 | Wasm32 compact decode, 64 entities | **0.016–0.040 ms/tick** (`<= 2.00 ms`) | `python tools/check_wasm_budget.py` |
@@ -66,7 +66,7 @@ traffic:
 - **Real Headless Chromium WebTransport & `WT -> WS` Fallback E2E (`tools/browser_wt_e2e.mjs`)**:
   **19/19 checks PASS** inside zero-COOP/COEP Dedicated Workers — covering native `wtransport` +
   `CertBootstrapServer` six-lane echo, WT & WS post-connect `AuthRejected` fail-closed
-  propagation, dead-WT -> live `WebSocketServerDriver` fallback, visibility resync, and 32 KiB WS bulk echo.
+  propagation, dead-WT -> live `WebSocketServerDriver` fallback, and 32 KiB WS bulk echo.
 - **High-BDP Constrained-Link Anti-HoL (`udp_net_stress`, Linux `tc netem` + `2 Mbps tc tbf`)**:
   Under 150 ms RTT + 2 Mbps bottleneck bandwidth with a 256 KiB bulk burst alongside 60 Hz fast-lane
   traffic, `reelback-udp` delivers 95.2% fast-lane packets during the bulk transfer (`max_lost_run = 1`,

@@ -28,8 +28,8 @@ impl BaryxDim for Dim2d {
     type ShiftDelta = Vec2;
     type Pose = Transform2;
     type AngularVelocity = f32;
-    const MAGIC: &'static [u8; 8] = b"RBBX2D02";
-    const DOMAIN: &'static [u8] = b"reelback.baryx2d.state_digest.v2";
+    const MAGIC: &'static [u8; 8] = b"RBBX2D01";
+    const DOMAIN: &'static [u8] = b"reelback.baryx2d.state_digest.v1";
 }
 impl Hooks<Dim2d> for Dim2d {
     fn displacement(delta: Vec2) -> [f64; 3] {

@@ -1,6 +1,6 @@
 //! Shared WebTransport six-lane stream-role & length-prefixed framing protocol (ADR-0003).
 //!
-//! The v2 wire codec lives in [reelback_core::transport_framing::wt]. This module
+//! The wire codec lives in [reelback_core::transport_framing::wt]. This module
 //! adds the asynchronous stream reader for native WebTransport.
 
 use crate::ProtocolError;
@@ -49,21 +49,21 @@ mod tests {
     use crate::HandshakeResponse;
 
     #[test]
-    fn v2_roles_fence_the_fixed_pool_and_receiver_report() -> Result<(), ProtocolError> {
-        assert_eq!(WT_PROTOCOL_VERSION, 2);
+    fn roles_fence_the_fixed_pool_and_receiver_report() -> Result<(), ProtocolError> {
+        assert_eq!(WT_PROTOCOL_VERSION, 1);
         assert_eq!(
             encode_handshake_request(3, 0x01020304, b"a")?,
-            [0, 0, 0, 9, 1, 0, 2, 3, 1, 2, 3, 4, 97]
+            [0, 0, 0, 9, 1, 0, 1, 3, 1, 2, 3, 4, 97]
         );
         assert_eq!(
             encode_handshake_ok(3, 1)?,
-            [0, 0, 0, 8, 2, 0, 2, 3, 0, 0, 0, 1]
+            [0, 0, 0, 8, 2, 0, 1, 3, 0, 0, 0, 1]
         );
         assert!(parse_stream_role(bulk_role_for_slot(4), 4).is_err());
         assert!(parse_stream_role(STREAM_ROLE_GAMEPLAY, 5).is_err());
         assert_eq!(
-            decode_handshake_request(&[0, 1, 2, 0, 0, 0, 1]),
-            Err(ProtocolError::UnsupportedVersion(1))
+            decode_handshake_request(&[0, 2, 2, 0, 0, 0, 1]),
+            Err(ProtocolError::UnsupportedVersion(2))
         );
         for size in MIN_BULK_STREAMS..=MAX_BULK_STREAMS {
             let roles = (0..=u8::MAX)

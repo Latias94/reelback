@@ -14,27 +14,27 @@ use crate::wire::{
     AEAD_TAG_BYTES, COOKIE_BYTES, NONCE_ENTROPY_BYTES, UdpPeerAddr, X25519_KEY_BYTES,
 };
 
-const KDF_CONTEXT_HS_CONN_ID: &str = "reelback-udp-v2 hs-conn-id";
-const KDF_CONTEXT_HS_TRANSCRIPT: &str = "reelback-udp-v2 handshake-transcript";
-const KDF_CONTEXT_HS_C2S: &str = "reelback-udp-v2 hs-c2s-connect";
-const KDF_CONTEXT_HS_ACCEPT_BASE: &str = "reelback-udp-v2 hs-accept-base";
-const KDF_CONTEXT_HS_S2C_ACCEPT: &[u8] = b"reelback-udp-v2 hs-s2c-accept";
-const KDF_CONTEXT_DATA_CONN_ID: &str = "reelback-udp-v2 data-conn-id";
-const KDF_CONTEXT_DATA_C2S: &str = "reelback-udp-v2 data-c2s-aead-key";
-const KDF_CONTEXT_DATA_S2C: &str = "reelback-udp-v2 data-s2c-aead-key";
-const TRANSCRIPT_CLIENT_CONNECT_DOMAIN: &[u8] = b"reelback-udp-v2 transcript-c2s-connect";
-const TRANSCRIPT_SERVER_ACCEPT_DOMAIN: &[u8] = b"reelback-udp-v2 transcript-s2c-accept";
-const CLIENT_RNG_INIT_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-init";
-const CLIENT_RNG_NONCE_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-nonce";
-const CLIENT_RNG_SK_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-x25519-sk";
-const CLIENT_RNG_RATCHET_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-ratchet";
-const COOKIE_INIT_CURR_DOMAIN: &[u8] = b"reelback-udp-v2 init-curr-cookie-secret";
-const COOKIE_DOMAIN: &[u8] = b"reelback-udp-v2 stateless-cookie";
-const COOKIE_NONCE_DOMAIN: &[u8] = b"reelback-udp-v2 cookie-nonce";
-const SERVER_RNG_INIT_DOMAIN: &[u8] = b"reelback-udp-v2 server-rng-init";
-const SERVER_RNG_SALT_DOMAIN: &[u8] = b"reelback-udp-v2 server-session-salt";
-const SERVER_RNG_SK_DOMAIN: &[u8] = b"reelback-udp-v2 server-ephemeral-sk";
-const SERVER_RNG_RATCHET_DOMAIN: &[u8] = b"reelback-udp-v2 server-rng-ratchet";
+const KDF_CONTEXT_HS_CONN_ID: &str = "reelback-udp-v1 hs-conn-id";
+const KDF_CONTEXT_HS_TRANSCRIPT: &str = "reelback-udp-v1 handshake-transcript";
+const KDF_CONTEXT_HS_C2S: &str = "reelback-udp-v1 hs-c2s-connect";
+const KDF_CONTEXT_HS_ACCEPT_BASE: &str = "reelback-udp-v1 hs-accept-base";
+const KDF_CONTEXT_HS_S2C_ACCEPT: &[u8] = b"reelback-udp-v1 hs-s2c-accept";
+const KDF_CONTEXT_DATA_CONN_ID: &str = "reelback-udp-v1 data-conn-id";
+const KDF_CONTEXT_DATA_C2S: &str = "reelback-udp-v1 data-c2s-aead-key";
+const KDF_CONTEXT_DATA_S2C: &str = "reelback-udp-v1 data-s2c-aead-key";
+const TRANSCRIPT_CLIENT_CONNECT_DOMAIN: &[u8] = b"reelback-udp-v1 transcript-c2s-connect";
+const TRANSCRIPT_SERVER_ACCEPT_DOMAIN: &[u8] = b"reelback-udp-v1 transcript-s2c-accept";
+const CLIENT_RNG_INIT_DOMAIN: &[u8] = b"reelback-udp-v1 client-rng-init";
+const CLIENT_RNG_NONCE_DOMAIN: &[u8] = b"reelback-udp-v1 client-rng-nonce";
+const CLIENT_RNG_SK_DOMAIN: &[u8] = b"reelback-udp-v1 client-rng-x25519-sk";
+const CLIENT_RNG_RATCHET_DOMAIN: &[u8] = b"reelback-udp-v1 client-rng-ratchet";
+const COOKIE_INIT_CURR_DOMAIN: &[u8] = b"reelback-udp-v1 init-curr-cookie-secret";
+const COOKIE_DOMAIN: &[u8] = b"reelback-udp-v1 stateless-cookie";
+const COOKIE_NONCE_DOMAIN: &[u8] = b"reelback-udp-v1 cookie-nonce";
+const SERVER_RNG_INIT_DOMAIN: &[u8] = b"reelback-udp-v1 server-rng-init";
+const SERVER_RNG_SALT_DOMAIN: &[u8] = b"reelback-udp-v1 server-session-salt";
+const SERVER_RNG_SK_DOMAIN: &[u8] = b"reelback-udp-v1 server-ephemeral-sk";
+const SERVER_RNG_RATCHET_DOMAIN: &[u8] = b"reelback-udp-v1 server-rng-ratchet";
 
 /// Errors raised by UDP cryptographic primitives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,7 +397,7 @@ impl CookieSecret {
             let epoch_le = next_epoch.to_le_bytes();
             let next_secret = keyed_blake3_zeroizing(
                 &self.current,
-                &[b"reelback-udp-v2 rotate-cookie-secret", &epoch_le],
+                &[b"reelback-udp-v1 rotate-cookie-secret", &epoch_le],
             );
             self.previous.zeroize();
             self.previous = self.current;
@@ -1166,7 +1166,7 @@ fn streaming_kdf_matches_v2_transcripts_and_rejects_low_order_points() {
         let seal = |key: &ChaCha20Poly1305| {
             key.encrypt_inout_detached(
                 &Nonce::from(build_nonce(domain, 0)),
-                b"v2",
+                b"v1",
                 InOutBuf::from([7u8; 5].as_mut_slice()),
             )
             .ok()

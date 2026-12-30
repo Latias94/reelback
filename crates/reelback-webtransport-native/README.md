@@ -1,9 +1,9 @@
 # reelback-webtransport-native
 
-Native QUIC/WebTransport six-lane TransportDriver for Reelback with fixed 2..=4 bulk stream pool and clock-skew-safe self-signed identities (ADR-0003).
+Native QUIC/WebTransport six-lane TransportDriver for Reelback with fixed 2..=4 bulk stream pool, clock-skew-safe `SelfSignedIdentity` (10–13 day dev certs), and `CertBootstrapServer` HTTP `/cert-hash` discovery (ADR-0003).
 
-WebTransport framing v2 opens one structural stream, one gameplay stream and a
-fixed pool of two to four bulk streams at handshake. Both peers must speak v2.
+WebTransport framing opens one structural stream, one gameplay stream and a
+fixed pool of two to four bulk streams at handshake.
 Slot zero carries reliable unordered messages. Bulk chunks rotate over the remaining streams.
 The receive task supervises a single transmit task. Stream reads and writes
 retain their progress independently inside each task.

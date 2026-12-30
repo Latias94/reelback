@@ -1,6 +1,13 @@
 # reelback-ws
 
-Isolated native ws:// and wss:// ReliableFallback TransportDriver for Reelback (ADR-0003).
+Isolated native `ws://` and `wss://` `ReliableFallback` TransportDriver for Reelback (ADR-0003).
+
+## TLS Features & WAN Configuration
+
+- `native-roots` *(default)*: Pure-Rust `rustls` + OS root certificates (`rustls-native-certs`) with zero `CDLA-Permissive-2.0` default dependency.
+- `webpki-roots`: Optional bundled Mozilla root store via `webpki-roots`.
+- `default-features = false`: Plain `ws://` or TLS-terminating proxy deployments with zero TLS root-store crates.
+- Use `WebSocketClientDriver::connect_with_tls_config` for custom `rustls::ClientConfig` roots, and `WebSocketConfig::wan_fallback()` for WAN Latest-Wins snapshot coalescing with a tight 16 KiB TCP send buffer target.
 
 A matching Pong confirms the payload byte count sent before its Ping. The
 `acked_bandwidth_bps` field tracks confirmed goodput over windows of at least 100 ms.

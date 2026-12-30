@@ -4116,7 +4116,7 @@ fn noise_nkpsk_public_server_with_psk_none_authenticates_and_protects_tokens() {
 }
 
 #[test]
-fn noise_nkpsk_rejects_legacy_v1_packets_fail_closed() {
+fn noise_nkpsk_rejects_unsupported_version_packets_fail_closed() {
     let kp = test_server_kp();
     let mut server = UdpServerCore::new(
         kp,
@@ -4126,10 +4126,10 @@ fn noise_nkpsk_rejects_legacy_v1_packets_fail_closed() {
         UdpConfig::default(),
         Timestamp::ZERO,
     );
-    // Legacy v1 ClientHello had tag 0x11 (`(1 << 4) | 0x01`).
-    let mut legacy_v1_hello = vec![0u8; MIN_CLIENT_HELLO_BYTES];
-    legacy_v1_hello[0] = 0x11;
-    server.receive_datagram(UdpPeerAddr::Virtual(9), &legacy_v1_hello, Timestamp::ZERO);
+    // Unsupported protocol version nibble 2 (`(2 << 4) | 0x01`).
+    let mut wrong_ver_hello = vec![0u8; MIN_CLIENT_HELLO_BYTES];
+    wrong_ver_hello[0] = 0x21;
+    server.receive_datagram(UdpPeerAddr::Virtual(9), &wrong_ver_hello, Timestamp::ZERO);
     assert!(server.drain_outbound().is_empty());
     assert_eq!(server.active_session_count(), 0);
 }

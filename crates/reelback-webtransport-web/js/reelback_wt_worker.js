@@ -13,8 +13,8 @@
 
 "use strict";
 
-const WT_PROTOCOL_VERSION = 2;
-const WS_PROTOCOL_VERSION = 2;
+const WT_PROTOCOL_VERSION = 1;
+const WS_PROTOCOL_VERSION = 1;
 const MIN_BULK_STREAMS = 2;
 const MAX_BULK_STREAMS = 4;
 const MAX_AUTH_PAYLOAD_BYTES = 16 * 1024;

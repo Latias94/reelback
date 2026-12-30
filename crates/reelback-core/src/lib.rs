@@ -10,8 +10,9 @@
 //!   `Lane::ReliableBulk` pass-through, and RTT/clock dilation helpers.
 //!   [`EgressBudgetConfig`] controls WAN pacing and [`InputAckPolicy`] controls ACK delivery.
 //! - [`fallback`]: RFC 8305 Happy Eyeballs [`FallbackTransportDriver`] selecting candidate
-//!   transports in priority order, forwarding browser visibility/foreground-resync signals,
-//!   scheduling reconnects, and failing closed on typed [`AuthRejectReason`] rejections.
+//!   transports in priority order, forwarding browser visibility/foreground-resync signals
+//!   (`notify_visibility` / `take_resync_needed`), scheduling reconnects, and failing closed on
+//!   typed [`AuthRejectReason`] rejections.
 //! - [`bulk`]: Lazy, bounded [`BulkTransferManager`], [`BulkChunkSender`], and [`BulkReassembler`]
 //!   with wire-level cancellation frames and atomic dynamic MTU shrinkage.
 //! - [`interp`]: Presentation-space `f64` [`ClientPresentation`] & [`SampleHistory`] with
@@ -23,17 +24,35 @@
 //!   [`QuarantineTable`], and swept `f64` [`LagCompBackend`].
 //! - [`reconcile`]: 3-zone reconciliation (`classify_reconcile_zone`), [`PresentationSmoother`],
 //!   and [`ReconcileThresholds`] (aligned with `baryx` soft-reconcile defaults).
-//! - [`rollback`]: Transactional [`DeterministicSession`], turnkey Mode A [`ArenaRoom`],
-//!   portable `#![no_std]` [`ReplayRecorder`] / [`ReplayPlayer`] (`RBRPLY01`) + [`ReplaySegment`],
-//!   [`SpectatorSession`] live/VOD playback, off-ring rescue capture, `InputAck`,
-//!   `SettledPrefixLog`, and capability-tiered physics traits (`RollbackBackend`,
-//!   `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics`).
-//! - [`transport`] & [`memory_transport`]: Semantic six-lane [`ClientTransport`] /
-//!   [`ServerTransport`] / [`TransportDriver`], zero-copy [`Payload`], typed [`TransportMux`],
+//! - [`rollback`]: Transactional [`DeterministicSession`] and [`AuthoritativeSession`], off-ring
+//!   rescue capture, unified `StepContext` stage-digest forensics (`wants_stage_digests`,
+//!   `record_stage_digest`, `record_stage_entries`), [`SettledRollupCheckpoint`] XOR rollups,
+//!   balanced external [`TelemetrySink`] transaction & frontier hooks ([`RollbackTransaction`],
+//!   [`RollbackCommit`]), `#![no_std]` [`SpeculativeEffectReconciler`]
+//!   ([`SpeculativeEffectEvent`], [`EffectSyncError`]), `InputAck`, `SettledPrefixLog`, and
+//!   capability-tiered physics traits (`RollbackBackend`, `NonDestructiveReconcile`,
+//!   `PortableCheckpoint`, `DeterminismDiagnostics`).
+//! - [`arena`]: Turnkey Mode A [`ArenaRoom`] with `with_telemetry`, `send_app_message`,
+//!   `export_portable_checkpoint`, and bounded 16-way online desync bisection
+//!   ([`ArenaRoomConfig::enable_online_desync_bisection`], [`ArenaRoomEvent::DesyncLocalized`],
+//!   [`DesyncReport::last_matched_tick`]).
+//! - [`replay`]: Portable `#![no_std]` [`ReplayRecorder`] / [`ReplayPlayer`] (`RBRPLY01`),
+//!   [`ReplaySegment`], and live/VOD [`SpectatorSession`].
+//! - [`transport`], [`memory_transport`] & [`driver_spi`]: Semantic six-lane [`ClientTransport`] /
+//!   [`ServerTransport`] (with two-phase deferred auth `poll_auth_requests` / `complete_auth` and
+//!   [`PendingAuthRequest`]) / [`TransportDriver`], zero-copy [`Payload`], typed [`TransportMux`],
+//!   typed [`DisconnectReason::AuthRejected`] ([`AuthRejectReason`]) & [`TransportFaultKind`],
 //!   unified [`GoodputEstimator`], and `#![no_std]` Listen-Server [`InMemoryServerDriver`] /
 //!   [`InMemoryClientDriver`].
-//! - [`timeline`] & [`diagnostics`]: RFC 6298 [`RttEstimator`], [`ClockDilationController`],
-//!   [`InputDelayController`], and zero-cost [`TelemetrySink`] / [`NetDbgBitProfiler`].
+//! - [`identity`], [`timeline`], [`diagnostics`] & [`low_level`]: Three-domain identity
+//!   ([`EntityKey`], [`PeerId`], [`SessionId`]), RFC 6298 [`RttEstimator`],
+//!   [`ClockDilationController`], [`InputDelayController`], zero-cost [`TelemetrySink`] /
+//!   [`NetDbgBitProfiler`], and raw wire-tag / codec building blocks.
+//!
+//! # Feature Flags
+//! - `std` *(default)*: Enables `std` support in `reelback-core` and `reelback-wire` (disable for `#![no_std]` / Wasm32).
+//! - `parallel`: Enables zero-dependency worker-pool parallel peer packing inside `ServerRoom` (implies `std`).
+//! - `verim`: Enables `verim 0.4.3` deterministic fixed-point quantization helpers.
 //!
 //! # Example — Listen-Server Room & Application RPC
 //!

@@ -14,7 +14,13 @@ studios never have to rewrite their wire codec or transport layer when game mode
 | **Late-join / Hot-join** | `PortableCheckpoint` (`BARYXWLD v1`) | Native Spawn + Full state | Leases and cached samples, plus a host checkpoint if needed |
 | **Float drift tolerance** | Bit-exact required (`verim` + `baryx`) | Short-window prediction + authoritative correction | Kinematic envelope sentinel |
 
-Use `ArenaRollbackPreset::try_arena_rollback` to validate input delay, clock and history together. For Mode B, start with `AuthoritativePreset::authoritative_action`, set `egress_budget` if needed and call `validate()`. Use `server_room_config()` for AOI and scheduling and `client_room_config()` for prediction seed, history, reconciliation, clock and input redundancy. Enable `relay` for Mode C.
+Use `ArenaRollbackPreset::try_arena_rollback` to validate input delay, clock and history together
+for turnkey Mode A `ArenaRoom` (paired with `#![no_std]` `ReplayRecorder` / `ReplaySegment`
+`RBRPLY01` and `SpectatorSession`). For Mode B, start with `AuthoritativePreset::authoritative_action`,
+set `egress_budget` if needed and call `validate()`; pair `ServerRoom` (`ReplicationWorld`,
+`CutAssembler`) with `ClientRoom`, `PredictedClientRoom`, and presentation-isolated
+`ClientPresentation` / `SampleHistory<T>`. Enable `relay` for Mode C (`RoomRelayServer` +
+`RelayClient`, `AuthorityPolicy` leases, room/entity properties, and targeted gameplay events).
 
 ## Mode C Zero-Physics Co-op Relay
 

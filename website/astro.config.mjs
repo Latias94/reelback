@@ -87,6 +87,7 @@ export default defineConfig({
             api('reelback_wire', 'Bit-Codec & Schemas', '位编解码与模式定义'),
             api('reelback_derive', '#[derive(Replicate)]', 'Replicate 派生宏'),
             api('reelback_udp', 'Authenticated UDP', '带认证的 UDP'),
+            api('reelback_driver_tokio', 'Tokio Driver Core', 'Tokio 驱动核心'),
             api('reelback_webtransport_native', 'Native QUIC/WT', '原生 QUIC/WT'),
             api('reelback_webtransport_web', 'Browser Wasm WT/WS', '浏览器 Wasm WT/WS'),
             api('reelback_ws', 'Native WebSocket', '原生 WebSocket'),

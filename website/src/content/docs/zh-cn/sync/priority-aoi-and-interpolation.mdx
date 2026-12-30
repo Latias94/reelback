@@ -11,14 +11,14 @@ description: 在有限 MTU 下公平调度更新，确认实体生命周期，�
 
 先用 `prepare` 准备数据，调用 `try_send` 后再选择 `commit` 或 `discard`。遇到 `WouldBlock` 时保留已积累的优先级，也不会占用 `SentBatchRing` 槽位。
 
-状态批次 `0x54` 的每条记录通过头部第 23 位选择实体标识。有槽位时使用 18 位代际槽位。缺少槽位时，只有该条记录携带 20 字节的实体键和生成代次。宿主可通过 `server.entity_meta()` 设置结构域、父子关系、原子组和最小发送间隔。
+状态批次 `0x54` 的每条记录通过头部第 23 位选择实体标识。有槽位时使用 18 位代际槽位。缺少槽位时，只有该条记录携带 20 字节的实体键和生成代次。宿主可通过 `server.entity_meta()`（或 `ReplicationWorld`）设置结构域、父子关系、原子 `PackingGroupId` / `ApplyGroupId` 与最小发送间隔；搭配 `SpatialGridInterest` + `DistanceSendRatePolicy` 做距离分档频控，开启零依赖 `parallel` 特性启用多核线程池并行打包，并用 `CutAssembler` + `PredictedClientRoom` 处理有界整帧确认切片。
 
 ## 用确认消息管理可见实体
 
 `ScopedEntities` 为每个玩家与实体的组合跟踪 `PendingSpawn → Active → PendingDespawn`，并维护单调递增的 `spawn_gen: u64`。
 
 - 等待生成确认时离开兴趣域，实体仍会进入 `PendingDespawn`。
-- 再次进入时分配更大的 `spawn_gen`，上一代迟到的确认和通道 0 状态包都会被拒绝。
+- 再次进入时分配更大的 `spawn_gen`，上一代迟到的确认和不可靠状态包（`Lane::UnreliableLatest` `0x54` / `Lane::UnreliableFast` `0x55`）都会被拒绝。
 - `ClientRoom` 从槽位绑定或内联实体键取得 `spawn_gen`，先验证代次再应用状态。每条记录都携带 `record_rev`，增量记录还编码它与 `base_rev` 的差值。
 
 ```rust

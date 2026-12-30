@@ -50,6 +50,13 @@ fn main() {
 
 With `RelayClient`, use `release_authority` or `despawn_entity` to send the known epoch. Keep the local mirror until `EntityDespawned` confirms removal. Respawn with a fresh incarnation.
 
+## Policies, Properties & Targeted Events
+
+Customize lease admission with `AuthorityPolicy` (returning typed `LeaseDecisionOutcome` /
+`LeaseDenyReason`), replicate room-wide or per-entity key-value metadata via `PropertyScope`
+(`PropertyKey` / `PropertyRecord`), and dispatch directed gameplay RPCs via `RelayEventTarget` and
+`RelayEventDelivery` without bypassing the relay's topology barriers.
+
 ## Bound the physics input
 
 The relay clamps collaborator pulls to magnitude 40 and a lifetime of 12 ticks. It retains at most eight per entity and forwards decaying contributions to the owner. The kinematic sentinel allows travel at 35 m/s plus up to 0.5 m of accumulated slack. Repeated updates at the same timestamp consume that slack. For a portal, have the session owner authorize a new `teleport_epoch` before sending the jump.

@@ -1,4 +1,4 @@
-// The browser and the Rust reader share RBTRC02. Decimal strings preserve wide integers.
+// The browser and the Rust reader share RBTRC01. Decimal strings preserve wide integers.
 export type Wide = string;
 export interface Header {
   session_label: string;
@@ -19,6 +19,15 @@ type Marker = { a: Wide; b: Wide } & (
   | { type: 'Custom'; category: string; kind: number }
   | { type: 'RollbackExecuted' | 'RollbackAborted' | 'DesyncDetected'; category: 'Rollback' }
   | { type: 'BudgetDrop'; category: 'Bandwidth' }
+  | {
+      type: 'OversizedUnit';
+      category: 'Bandwidth';
+      packing_group: number;
+      apply_group: number;
+      entity_id: Wide;
+      spawn_incarnation: number;
+      record_count: number;
+    }
 );
 export interface Frame {
   tick: Wide;
@@ -100,7 +109,20 @@ export function validateFrame(f: unknown): Frame {
         requireValue(e.category === 'Rollback' && BigInt(e.a) <= 0xffffffffn);
         break;
       case 'BudgetDrop':
-        requireValue(e.category === 'Bandwidth' && BigInt(e.a) <= 2n);
+        requireValue(e.category === 'Bandwidth' && BigInt(e.a) <= 5n);
+        break;
+      case 'OversizedUnit':
+        requireValue(
+          e.category === 'Bandwidth' &&
+            uint(e.packing_group) &&
+            uint(e.apply_group, 65535) &&
+            wide(e.entity_id) &&
+            e.entity_id !== '0' &&
+            uint(e.spawn_incarnation) &&
+            uint(e.record_count) &&
+            e.a === e.entity_id &&
+            e.b === String(e.record_count),
+        );
         break;
       default: throw new Error('Invalid event type');
     }
@@ -123,7 +145,7 @@ export interface HashApi {
   trace_verify(): number;
 }
 export function decodeTrace(bytes: Uint8Array, api: HashApi): Trace {
-  requireValue(bytes.length <= maxBytes && bytes.length >= 56, 'Invalid RBTRC02 length');
+  requireValue(bytes.length <= maxBytes && bytes.length >= 56, 'Invalid RBTRC01 length');
   const body = bytes.subarray(0, -32);
   const ptr = api.trace_begin() >>> 0;
   const window = new Uint8Array(api.memory.buffer, ptr, 16384);
@@ -141,7 +163,7 @@ export function decodeTrace(bytes: Uint8Array, api: HashApi): Trace {
   function take(n: number) {
     const pos = cursor;
     cursor += n;
-    requireValue(cursor <= body.length, 'Truncated RBTRC02');
+    requireValue(cursor <= body.length, 'Truncated RBTRC01');
     return pos;
   }
   const u8 = () => data.getUint8(take(1));
@@ -151,12 +173,12 @@ export function decodeTrace(bytes: Uint8Array, api: HashApi): Trace {
   const text = (length = u32()) => utf8.decode(body.subarray(take(length), cursor));
   function list<T>(minimum: number, read: () => T): T[] {
     const count = u32();
-    requireValue(count * minimum <= body.length - cursor, 'Invalid RBTRC02 count');
+    requireValue(count * minimum <= body.length - cursor, 'Invalid RBTRC01 count');
     const items: T[] = [];
     for (let i = 0; i < count; ++i) items.push(read());
     return items;
   }
-  requireValue(text(8) === 'RBTRC02\0' && u16() === 2, 'Unsupported trace format');
+  requireValue(text(8) === 'RBTRC01\0' && u16() === 1, 'Unsupported trace format');
   const tick_hz = u16();
   const session_label = text();
   const components = list(16, () => ({ id: u64(), name: text(), field_names: list(4, () => text()) }));
@@ -191,8 +213,27 @@ export function decodeTrace(bytes: Uint8Array, api: HashApi): Trace {
           case 3: return { type: 'DesyncDetected', category: 'Rollback', a: String(u32()), b: u64() };
           case 4: {
             const lane = u8();
-            requireValue(lane <= 2);
+            requireValue(lane <= 5);
             return { type: 'BudgetDrop', category: 'Bandwidth', a: String(lane), b: u64() };
+          }
+          case 5: {
+            const packing_group = u32();
+            const apply_group = u16();
+            const entity_id = u64();
+            requireValue(entity_id !== '0', 'Invalid OversizedUnit entity_id');
+            const spawn_incarnation = u32();
+            const record_count = u32();
+            return {
+              type: 'OversizedUnit',
+              category: 'Bandwidth',
+              packing_group,
+              apply_group,
+              entity_id,
+              spawn_incarnation,
+              record_count,
+              a: entity_id,
+              b: String(record_count),
+            };
           }
           default: throw new Error('Invalid event tag');
         }

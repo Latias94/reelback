@@ -9,7 +9,7 @@ transport crates you need:
 
 ```toml
 [dependencies]
-reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
+reelback = { version = "0.2", features = ["std", "simnet", "derive", "relay"] }
 ```
 
 ## Feature Flags on `reelback`
@@ -17,24 +17,30 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
 | Feature | Enables | Notes |
 | --- | --- | --- |
 | `std` *(default)* | `std` support in `wire`, `core`, `simnet`, `baryx` | Disable (`default-features = false`) for bare `#![no_std] + alloc` and Wasm32 targets. |
-| `relay` | `reelback::relay` | `RelayConfig::cooperative()` |
+| `parallel` | Multi-core worker-pool peer packing in `ServerRoom` | Zero external dependencies, panic-contained, bit-exact `serial == parallel` output (implies `std`). |
+| `relay` | `reelback::relay` | Mode C zero-physics co-op relay (`RelayConfig::cooperative()`). |
 | `simnet` | Deterministic `reelback::simnet` weak-network conditioner | Zero sockets; ideal in `[dev-dependencies]` for 100×-speed chaos testing in `cargo nextest`. |
 | `derive` | `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` macros | Generates static `ComponentSchema` and zero-panic `ReplicateShadow` codecs. |
-| `verim` | `verim 0.4` deterministic math quantization helpers | Keeps `reelback-wire` cross-ISA bit-exact. |
-| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` (`baryx 0.7`) physics adapters | Symmetric 2D/3D CoW rollback, zero-wake sleeping reconcile, atomic batch reclaim, `BARYXWLD v1` checkpoints. |
+| `verim` | `verim 0.4.3` deterministic math quantization helpers | Keeps `reelback-wire` and `reelback-core` cross-ISA bit-exact. |
+| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` (`baryx 0.7.0`) physics adapters | Symmetric 2D/3D CoW rollback, zero-wake sleeping reconcile, atomic batch reclaim, `BARYXWLD v1` checkpoints. |
+| `baryx-f64` | Forwards `baryx` `f64-world` double-precision world support | Optional companion to `baryx-2d` / `baryx-3d`. |
+| `baryx-character` | Virtual character controller rollback & reconciliation | Supports zero-alloc `CharacterSnapshot2d`/`CharacterSnapshot3d`. |
+| `baryx-vehicle` | 3D raycast vehicle rollback & `reconcile_vehicle_with_tolerance` | Implies `baryx-3d`; rebinds cleanly via `PortableState<Dim>`. |
 
-## Isolated Transport & Relay Crates
+## Isolated Transport, Trace & Relay Crates
 
 Transports live in separate crates so async runtimes (`tokio`), `wtransport`, `str0m`, or `web-sys`
 never pollute your simulation or Wasm build graph:
 
-- `reelback-udp` — Authenticated six-lane AEAD UDP (Noise-NKpsk) with a Sans-IO protocol core and opt-in `std` `UdpSocketBridge`.
-- `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed stream pool, 10–13 day self-signed certs).
+- `reelback-udp` — Authenticated six-lane AEAD UDP (Noise-NKpsk) with a Sans-IO protocol core and opt-in `std` `UdpSocketBridge::from_socket`.
+- `reelback-driver-tokio` — Shared bounded Tokio queues, non-blocking deferred auth, and telemetry core backing `reelback-webtransport-native` and `reelback-ws`.
+- `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed stream pool, 10–13 day self-signed certs + `CertBootstrapServer`).
 - `reelback-webtransport-web` — Browser Wasm32 WebTransport + WebSocket zero-COOP/COEP Dedicated Worker.
-- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` (`tls-native-roots` default, optional `tls-webpki-roots` or `default-features = false` for plain `ws://`, automatic `input_redundancy = 1` clamping).
+- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` (`native-roots` default, optional `webpki-roots` or `default-features = false` for plain `ws://`, automatic `input_redundancy = 1` clamping).
 - `reelback-webrtc` — Sans-IO ICE-Lite + DTLS + SCTP six-lane DataChannels (`str0m`, zero `tokio`).
 - `reelback-steam` — `#![no_std]` Valve GameNetworkingSockets / Steam SDR six-lane driver.
 - `reelback-relay` — `#![no_std]` Mode C zero-physics co-op `RoomRelayServer` and `RelayClient`.
+- `reelback-trace` — `#![no_std]` BLAKE3-authenticated `RBTRC01` NetTrace recorder/reader + optional `std` `TraceSseServer` for live NetDbg streaming.
 
 Enable `relay` to import Mode C types through `reelback::relay`.
 

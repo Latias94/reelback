@@ -1376,7 +1376,7 @@ mod tests_2d {
         );
         assert_eq!(host.world().body_transform(id1).unwrap(), pre_tf);
 
-        // Quarantine, export RBBX2D02 checkpoint, decode into empty 2D host!
+        // Quarantine, export RBBX2D01 checkpoint, decode into empty 2D host!
         host.quarantine_entity(k1, CompletedTick(9)).unwrap();
         let mut ckpt = Vec::new();
         let f_ckpt = host.encode_checkpoint(&mut ckpt).unwrap();

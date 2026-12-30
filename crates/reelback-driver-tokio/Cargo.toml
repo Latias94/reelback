@@ -7,7 +7,12 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-driver-tokio"
+readme = "README.md"
 description = "Bounded Tokio transport driver primitives for Reelback."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 reelback-core = { workspace = true }

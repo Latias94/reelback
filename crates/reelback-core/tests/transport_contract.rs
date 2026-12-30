@@ -297,10 +297,10 @@ fn auth_close_is_directional_and_decimal() {
 #[test]
 fn wire_handshake_golden_vectors() {
     let request = wt::encode_handshake_request(2, 0x01020304, &[9]).unwrap();
-    assert_eq!(request, [0, 0, 0, 9, 1, 0, 2, 2, 1, 2, 3, 4, 9]);
+    assert_eq!(request, [0, 0, 0, 9, 1, 0, 1, 2, 1, 2, 3, 4, 9]);
     assert_eq!(
         wt::encode_handshake_ok(2, 0x01020304).unwrap(),
-        [0, 0, 0, 8, 2, 0, 2, 2, 1, 2, 3, 4]
+        [0, 0, 0, 8, 2, 0, 1, 2, 1, 2, 3, 4]
     );
     assert_eq!(
         wt::encode_handshake_reject(401, "a").unwrap(),
@@ -308,11 +308,11 @@ fn wire_handshake_golden_vectors() {
     );
     assert_eq!(
         dual_limit::encode_handshake_request(0x01020304, 1200, &[9]).unwrap(),
-        [1, 0, 2, 1, 2, 3, 4, 0, 0, 4, 176, 9]
+        [1, 0, 1, 1, 2, 3, 4, 0, 0, 4, 176, 9]
     );
     assert_eq!(
         dual_limit::encode_handshake_ok(0x01020304, 1200),
-        [2, 0, 2, 1, 2, 3, 4, 0, 0, 4, 176]
+        [2, 0, 1, 1, 2, 3, 4, 0, 0, 4, 176]
     );
     assert_eq!(
         dual_limit::encode_handshake_reject(401, "a"),

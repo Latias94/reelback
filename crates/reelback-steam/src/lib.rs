@@ -5,8 +5,9 @@
 //! Keeps proprietary C++ Steamworks SDK binaries out of the open-source dependency graph:
 //! - Games bind their `steamworks::NetworkingSockets` or Open-Source `GameNetworkingSockets`
 //!   handle via the minimal [`GnsSocketBackend`] trait.
-//! - [`GnsTransportDriver`] maps Reelback's six semantic lanes natively onto GNS flags & lane
-//!   priorities with **Zero Double-ARQ** (`software_retransmits == 0`):
+//! - [`GnsTransportDriver`] (server) and [`GnsClientDriver`] (`ClientTransport`) map Reelback's
+//!   six semantic lanes natively onto GNS flags & lane priorities with **Zero Double-ARQ**
+//!   (`software_retransmits == 0`):
 //!   - `Lane::UnreliableFast` and `Lane::UnreliableLatest` -> `k_nSteamNetworkingSend_UnreliableNoDelay` (`UnreliableCapability::Datagram`)
 //!   - Control, gameplay, independent reliable messages and bulk use GNS lanes 0 through 3.
 //!     Native ordering is scoped to one lane. Only bulk uses Nagle buffering.
@@ -15,9 +16,11 @@
 //! - The `mock` feature provides `MockGnsBackend` for deterministic in-process loopback and `TransportMux` tests.
 //!
 //! # Authentication failures
-//! The server uses a synchronous ticket hook or defers verification to the host. A rejected ticket
-//! creates no public server session. The client receives AuthRejected(code) for
-//! a decoded handshake rejection, including a rejection buffered at native close.
+//! The server uses a synchronous ticket hook or defers verification to the host via
+//! `ServerTransport::{poll_auth_requests, complete_auth}`. A rejected ticket
+//! creates no public server session. The client receives
+//! `DisconnectReason::AuthRejected(AuthRejectReason)` for a decoded handshake rejection,
+//! including a rejection buffered at native close.
 //! A native close without that frame carries the backend reason (typically RemoteClose).
 //! After admission the native close code alone cannot identify an authentication error.
 

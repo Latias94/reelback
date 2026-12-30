@@ -15,28 +15,39 @@
 //!   [`wire::ProtocolManifest`] readiness fingerprinting, typed [`wire::TypedComponent`] /
 //!   [`wire::ComponentProjection`], canonical dyadic `i64` large-world coordinates, and optional
 //!   `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` macros (`derive` feature).
-//! - **Rooms, presentation & replay ([`core`])**: [`core::ServerRoom`], [`core::ClientRoom`],
+//! - **Rooms, presentation, rollback & forensics ([`core`])**: [`core::ServerRoom`] (with
+//!   optional `parallel` worker-pool peer packing), [`core::ClientRoom`],
 //!   [`core::PredictedClientRoom`], [`core::ClientPresentation`] / [`core::SampleHistory`],
-//!   Mode A [`core::ArenaRoom`], portable `#![no_std]` [`core::ReplayRecorder`] /
+//!   Mode A [`core::ArenaRoom`] (with bounded 16-way online desync bisection and
+//!   [`core::SettledRollupCheckpoint`] XOR rollups), unified `StepContext` stage-digest forensics,
+//!   balanced external [`core::TelemetrySink`] transaction & frontier hooks
+//!   ([`core::RollbackTransaction`], [`core::RollbackCommit`]), `#![no_std]`
+//!   [`core::SpeculativeEffectReconciler`], portable `#![no_std]` [`core::ReplayRecorder`] /
 //!   [`core::ReplaySegment`] (`RBRPLY01`), and live/VOD [`core::SpectatorSession`].
 //! - **Semantic six-lane transports & failover**: Isolated transport crates (`reelback-udp`,
-//!   `reelback-webtransport-native`, `reelback-webtransport-web`, `reelback-ws`,
-//!   `reelback-webrtc`, `reelback-steam`) multiplexed via [`core::TransportMux`] and
-//!   RFC 8305 Happy Eyeballs [`core::FallbackTransportDriver`] (with browser visibility
-//!   passthrough and typed [`core::AuthRejectReason`] fail-closed stops).
-//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.7` +
-//!   `verim` adapters (`BaryxAdapter` / `BaryxHost` / `PortableState<Dim>`) with zero-alloc CoW
-//!   snapshots, atomic `destroy_bodies_batch` AOI quarantine, and 100 km swept lag compensation.
+//!   `reelback-driver-tokio`, `reelback-webtransport-native`, `reelback-webtransport-web`,
+//!   `reelback-ws`, `reelback-webrtc`, `reelback-steam`) multiplexed via [`core::TransportMux`]
+//!   with two-phase deferred server auth ([`core::ServerTransport::poll_auth_requests`] /
+//!   [`core::ServerTransport::complete_auth`]) and RFC 8305 Happy Eyeballs
+//!   [`core::FallbackTransportDriver`] (forwarding `notify_visibility` / `take_resync_needed`
+//!   and failing closed on typed [`core::AuthRejectReason`]).
+//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.7.0`
+//!   + `verim 0.4.3` adapters (`BaryxAdapter` / `BaryxHost` / `BaryxBackendRef` /
+//!   `PortableState<Dim>`) with zero-alloc CoW snapshots, native `OverThresholdAction::RejectWithoutMutation`,
+//!   `reconcile_body_state_with_sleep`, `reconcile_vehicle_with_tolerance`, `validate_rollback_capacity`,
+//!   atomic `destroy_bodies_batch` AOI quarantine, and 100 km swept 2D/3D lag compensation
+//!   (`LagCompRing2d` / `LagCompRing3d`).
 //!
 //! For Mode B over a WAN, pass a [`core::EgressBudgetConfig`] to [`core::ServerRoomConfig::wan_tuned`]
 //! to pace state updates and piggyback input acknowledgements on eligible snapshots.
 //!
 //! # Feature Flags
 //! - `std` *(default)*: Enables `std` support across re-exported crates (disable for `#![no_std]` / Wasm32).
-//! - `relay`: Re-exports Mode C authority and relay support.
+//! - `parallel`: Enables zero-dependency worker-pool parallel peer packing inside `ServerRoom` (implies `std`).
+//! - `relay`: Re-exports Mode C authority and relay support (`reelback-relay`).
 //! - `simnet`: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner (recommended in `[dev-dependencies]`).
 //! - `derive`: Re-exports [`Replicate`] and [`ReplicateEnum`] procedural macros (`#[derive(Replicate)]`, `#[derive(ReplicateEnum)]`).
-//! - `verim`: Enables `verim` fixed-point math quantization helpers in [`wire`].
+//! - `verim`: Enables `verim 0.4.3` deterministic quantization helpers in [`wire`] and [`core`].
 //! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters (optionally paired with `baryx-f64`, `baryx-character`, and `baryx-vehicle` for 3D).
 //!
 //! # Quickstart — Typed `#[derive(Replicate)]` Room & Listen-Server Host
@@ -147,8 +158,10 @@ extern crate std;
 
 pub use reelback_core as core;
 #[cfg(feature = "relay")]
+#[cfg_attr(docsrs, doc(cfg(feature = "relay")))]
 pub use reelback_relay as relay;
 #[cfg(feature = "relay")]
+#[cfg_attr(docsrs, doc(cfg(feature = "relay")))]
 pub use reelback_relay::RelayConfig;
 pub use reelback_wire as wire;
 
@@ -206,6 +219,7 @@ pub mod prelude {
         TransportTelemetry, decode_tagged_bulk, encode_bulk_cancel_frame, encode_tagged_bulk,
     };
     #[cfg(feature = "relay")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "relay")))]
     pub use reelback_relay::{
         AuthorityPolicy, AuthorityStatus, CommandFailReason, CommandOutcome, CommandTarget,
         LeaseDecisionOutcome, LeaseDenyReason, PropertyKey, PropertyRecord, PropertyScope,

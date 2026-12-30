@@ -94,8 +94,8 @@ pub(crate) const MAX_CLIENT_INPUT_PAYLOAD_BYTES: usize = 1024;
 pub(crate) const MAX_INPUT_BUNDLE_ENTRIES: usize = 16;
 /// Fixed wire size of a `WIRE_TAG_SERVER_INPUT_ACK` datagram on `Lane::UnreliableFast`.
 pub const SERVER_INPUT_ACK_BYTES: usize = 36;
-/// Readiness protocol including negotiated pacing limits and sequenced arrival samples.
-pub const ROOM_PROTOCOL_VERSION: u8 = 3;
+/// Readiness protocol version bound into [`readiness_fingerprint`] and `WIRE_TAG_IN_GAME_ACK`.
+pub const ROOM_PROTOCOL_VERSION: u8 = 1;
 /// Incompatible readiness payload.
 pub const PROTOCOL_MISMATCH: u16 = 426;
 /// The link cannot carry mandatory input acknowledgements.

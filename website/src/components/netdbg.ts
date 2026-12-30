@@ -20,12 +20,12 @@ async function readCapture(file: File): Promise<Trace> {
   if (file.size > maxBytes) throw new Error('Capture exceeds 32 MiB');
   const bytes = new Uint8Array(await file.arrayBuffer());
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  if (bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'RBTRC02\0') {
+  if (bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'RBTRC01\0') {
     hashPromise ??= loadHashApi().catch(error => { hashPromise = undefined; throw error; });
     return decodeTrace(bytes, await hashPromise);
   }
   const text = decoder.decode(bytes);
-  if (!text.trimStart().startsWith('{')) throw new Error('Expected RBTRC02 or a JSON object');
+  if (!text.trimStart().startsWith('{')) throw new Error('Expected RBTRC01 or a JSON object');
   return parseJson(text);
 }
 
@@ -138,6 +138,7 @@ export function initNetDbg(root: HTMLElement) {
     const labelsByType = {
       RollbackExecuted: t('Replay', '回放'), RollbackAborted: t('Abort', '中止'),
       DesyncDetected: t('Desync', '不同步'), BudgetDrop: t('Budget drop', '超出预算'),
+      OversizedUnit: t('Oversized unit', '超长原子单元'),
     };
     for (const e of f.events.slice(0, eventLimit)) {
       const kind = e.type === 'Custom' ? t('Marker ', '标记 ') + e.kind : labelsByType[e.type];

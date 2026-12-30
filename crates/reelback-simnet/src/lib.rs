@@ -1,5 +1,7 @@
 //! Deterministic virtual-time network conditioner implementing `reelback-core`'s
-//! [`TransportDriver`] for reproducible chaos, rollback, and backpressure testing.
+//! [`TransportDriver`] (plus raw-datagram [`SimPacketLink`] for UDP/WebRTC harness tests) for
+//! reproducible chaos, rollback, and backpressure testing (`#![no_std]` by default, optional
+//! `std` feature).
 //!
 //! # Example
 //!
@@ -122,11 +124,13 @@ pub struct LinkProfile {
     pub burst_exit_ppm: u32,
     /// Packet loss rate while inside the Gilbert-Elliott bad/burst state (ppm).
     pub burst_loss_ppm: u32,
-    /// Probability of delaying a packet out-of-order on `Lane::UnreliableFast` (ppm).
+    /// Probability of delaying a packet out-of-order on unreliable lanes (`UnreliableFast` and
+    /// `UnreliableLatest`, ppm).
     pub reorder_ppm: u32,
     /// Extra delay applied to reordered datagrams in microseconds.
     pub reorder_extra_delay_us: u64,
-    /// Probability of duplicating a datagram on `Lane::UnreliableFast` (ppm).
+    /// Probability of duplicating a datagram on unreliable lanes (`UnreliableFast` and
+    /// `UnreliableLatest`, ppm).
     pub duplicate_ppm: u32,
     /// Optional bytes/second. Zero pauses pending sends and rejects new ones with WouldBlock.
     pub bandwidth_bytes_per_sec: Option<u64>,
@@ -140,7 +144,8 @@ pub struct LinkProfile {
     /// snapshot dropping above `ws_backpressure_bytes`).
     pub reliable_fallback_mode: bool,
     /// `bufferedAmount` threshold in bytes above which `ReliableFallback` drops ONLY
-    /// `UnreliableLatest` payloads while preserving player inputs and Lane 4 updates.
+    /// `UnreliableLatest` payloads while preserving `UnreliableFast` inputs and all four reliable
+    /// lanes.
     pub ws_backpressure_bytes: usize,
 }
 

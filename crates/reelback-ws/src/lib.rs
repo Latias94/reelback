@@ -2,11 +2,15 @@
 //! implementation for Reelback (ADR-0003).
 //!
 //! # Key Guarantees
-//! - Pure Rust TLS (`rustls` + `rustls-native-certs` by default, with optional `webpki-roots`
-//!   feature or custom `rustls::ClientConfig` via `WebSocketClientDriver::connect_with_tls_config`)
-//!   with zero `openssl-sys` or `CDLA-Permissive-2.0` default dependencies.
+//! - Pure Rust TLS (`native-roots` enabled by default using `rustls` + `rustls-native-certs`,
+//!   optional `webpki-roots` feature, or custom `rustls::ClientConfig` via
+//!   `WebSocketClientDriver::connect_with_tls_config`) with zero `openssl-sys` or
+//!   `CDLA-Permissive-2.0` default dependencies.
 //! - Disable default features (`default-features = false`) for plain `ws://` / TLS-proxy deployments
 //!   without pulling any root certificate store crate.
+//! - Server endpoints support serial `AuthHook` (`bind`), bounded concurrent logins
+//!   (`bind_concurrent`), or two-phase non-blocking deferred auth (`bind_deferred_auth` via
+//!   `ServerTransport::{poll_auth_requests, complete_auth}`).
 //! - Reports [`reelback_core::UnreliableCapability::ReliableFallback`] so `reelback-core`
 //!   automatically clamps rollback input redundancy to `1` (anti-TCP-meltdown).
 //! - Keeps only the latest pending replaceable fast snapshot per session. When the new total
