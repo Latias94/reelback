@@ -31,8 +31,8 @@
 //!   [`core::ServerTransport::complete_auth`]) and RFC 8305 Happy Eyeballs
 //!   [`core::FallbackTransportDriver`] (forwarding `notify_visibility` / `take_resync_needed`
 //!   and failing closed on typed [`core::AuthRejectReason`]).
-//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.7.0`
-//!   + `verim 0.4.3` adapters (`BaryxAdapter` / `BaryxHost` / `BaryxBackendRef` /
+//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.7.0` +
+//!   `verim 0.4.3` adapters (`BaryxAdapter` / `BaryxHost` / `BaryxBackendRef` /
 //!   `PortableState<Dim>`) with zero-alloc CoW snapshots, native `OverThresholdAction::RejectWithoutMutation`,
 //!   `reconcile_body_state_with_sleep`, `reconcile_vehicle_with_tolerance`, `validate_rollback_capacity`,
 //!   atomic `destroy_bodies_batch` AOI quarantine, and 100 km swept 2D/3D lag compensation
