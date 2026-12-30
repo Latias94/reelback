@@ -15,11 +15,7 @@ use crate::{
     DigestKind, DigestVerifyOutcome, RemoteDigestSample, RepeatLastInputPredictor, ResyncReason,
     TransportCapabilities,
 };
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use reelback_wire::EncodeError;
 /// Zero-based player slot, distinct from a transport identity.
@@ -77,6 +73,9 @@ pub enum ArenaRoomEvent {
     },
     /// The report digests are cumulative prefixes at the sampled tick.
     DesyncDetected(DesyncReport),
+    /// Bounded online prefix/stage bisection converged on the earliest provable divergent tick
+    /// (`first_divergent_tick`, `last_matched_tick`, and optional `first_divergent_stage`).
+    DesyncLocalized(DesyncReport),
     /// Fast-lane acknowledgement rejected by the transport.
     AckRejected(SessionId, SendError),
 }
@@ -110,10 +109,6 @@ impl<E: core::fmt::Debug> core::fmt::Display for ArenaRoomError<E> {
 }
 impl<E: core::fmt::Debug> core::error::Error for ArenaRoomError<E> {}
 
-struct DiagnosticStep {
-    tick: CompletedTick,
-    stages: Vec<crate::StageDigestEntry>,
-}
 /// A deterministic room. The host retains the live world. Initialize the session
 /// from that world before polling and use a common checksum basis on all peers.
 /// For rematches on live connections, use [`Self::reinitialize_with_seed`]
@@ -126,7 +121,6 @@ pub struct ArenaRoom<D, S, I, E = (), P = RepeatLastInputPredictor, T = NoopTele
     delay: InputDelayController,
     pacing: ArenaPacing,
     reconnect_ids: BTreeMap<PlayerSlot, PeerId>,
-    steps: VecDeque<DiagnosticStep>,
     driver: D,
     session: DeterministicSession<S, I, E>,
     predictor: P,
@@ -206,7 +200,6 @@ where
             pacing: Default::default(),
             reconnect_ids: BTreeMap::new(),
             next_destination: 0,
-            steps: VecDeque::new(),
             driver,
             // An advanced session may commit and prune its retained inputs before
             // the first peer binds. Backfill on the first fallible operation.
@@ -267,6 +260,12 @@ where
         capacity: usize,
     ) -> Result<(), crate::SessionConfigError> {
         self.session.set_settled_frame_capacity(capacity)
+    }
+
+    /// Configures long-window forensics rollup cadence (`stride` in ticks, `0` disables)
+    /// and bounded retention capacity (`0` disables) on the room's settled prefix log.
+    pub fn set_forensics_rollup_config(&mut self, stride: u32, capacity: usize) {
+        self.session.set_forensics_rollup_config(stride, capacity);
     }
 
     /// Exports the confirmed boundary while preserving the live speculative world.
@@ -403,7 +402,6 @@ where
         Ok(frame)
     }
     fn transition(&mut self, same: bool, frame: BeforeFrame) {
-        self.steps.clear();
         self.clock = ClockDilationController::new(self.config.clock).unwrap_or_default();
         self.pacing = ArenaPacing::default();
         self.delay.synchronize(self.session.input_delay());
@@ -713,6 +711,10 @@ where
                 send_origin,
                 ack: PeerInputAckState::default(),
                 last_digest: None,
+                last_matched_digest: None,
+                desync_localized_basis: None,
+                bisect: None,
+                desync_responder: DesyncResponderState::default(),
                 samples: BTreeMap::new(),
             })),
         );
@@ -868,7 +870,14 @@ where
                     if let Some(PeerState::AwaitingBinding(packets, ..)) =
                         self.peers.get_mut(&m.session)
                     {
-                        if m.payload.first() == Some(&WIRE_TAG_ARENA_CLOCK_SYNC) {
+                        if matches!(
+                            m.payload.first(),
+                            Some(
+                                &WIRE_TAG_ARENA_CLOCK_SYNC
+                                    | &WIRE_TAG_ARENA_DESYNC_PROBE
+                                    | &WIRE_TAG_ARENA_DESYNC_REPLY
+                            )
+                        ) {
                             continue;
                         }
                         let limit = MAX_EARLY_PACKETS.max(
@@ -894,6 +903,7 @@ where
         self.send_clocks(now);
         self.update_pacing(now);
         self.compare_samples(out);
+        self.drive_desync_bisection(now, out);
         self.driver.flush(now);
         outcome
     }
@@ -1024,10 +1034,25 @@ where
             }
             return;
         }
-        if !matches!(
-            self.session.status(),
-            SessionStatus::Running | SessionStatus::WaitingForInputs
-        ) {
+        let is_desync_bisect_msg = matches!(
+            packet.first(),
+            Some(&WIRE_TAG_ARENA_DESYNC_PROBE | &WIRE_TAG_ARENA_DESYNC_REPLY)
+        );
+        let can_process = if is_desync_bisect_msg {
+            matches!(
+                self.session.status(),
+                SessionStatus::Running
+                    | SessionStatus::WaitingForInputs
+                    | SessionStatus::Halted
+                    | SessionStatus::Resynchronizing(ResyncReason::Desync)
+            )
+        } else {
+            matches!(
+                self.session.status(),
+                SessionStatus::Running | SessionStatus::WaitingForInputs
+            )
+        };
+        if !can_process {
             return;
         }
         let epoch = self.timeline_epoch();
@@ -1159,6 +1184,12 @@ where
                     peer.samples.pop_last();
                 }
             }
+            Inbound::DesyncProbe(probe) => {
+                self.handle_desync_probe(id, probe);
+            }
+            Inbound::DesyncReply(reply) => {
+                self.handle_desync_reply(id, reply, out);
+            }
             _ => {}
         }
     }
@@ -1181,6 +1212,7 @@ where
             {
                 peer.samples
                     .retain(|tick, _| *tick < effective_frame.after_step());
+                peer.bisect = None;
                 peer.ingress.retain(
                     |item| !matches!(item,Ingress::Future(frame,_) if *frame>=effective_frame),
                 );
@@ -1310,6 +1342,36 @@ where
     ) -> bool {
         !matches!(session.player_disposition(player), Some(PlayerDisposition::Retired {effective_frame, ..}) if tick >= effective_frame.after_step())
     }
+    fn is_exact_first_divergent(
+        origin_frame: BeforeFrame,
+        digest_interval: Option<core::num::NonZeroU32>,
+        last_matched: Option<CompletedTick>,
+        tick: CompletedTick,
+    ) -> bool {
+        let Some(interval) = digest_interval else {
+            return false;
+        };
+        let step = u64::from(interval.get());
+        match last_matched {
+            Some(m) => m < tick && tick.get().saturating_sub(m.get()) <= step,
+            None => {
+                let origin = origin_frame.get();
+                if tick.get() < origin {
+                    return false;
+                }
+                let first_sampled = if step == 1 || origin.is_multiple_of(step) {
+                    origin
+                } else {
+                    match origin.checked_add(step - (origin % step)) {
+                        Some(t) => t,
+                        None => return false,
+                    }
+                };
+                tick.get() == first_sampled
+            }
+        }
+    }
+
     fn compare_samples(&mut self, out: &mut Vec<ArenaRoomEvent>) {
         if !matches!(
             self.session.status(),
@@ -1320,7 +1382,9 @@ where
         let Some(committed) = self.session.frontier().committed() else {
             return;
         };
-        for state in self.peers.values_mut() {
+        let origin_frame = self.session.basis().origin_frame;
+        let digest_interval = self.session.config().digest_interval;
+        for (&id, state) in &mut self.peers {
             let PeerState::Bound(peer) = state else {
                 continue;
             };
@@ -1335,28 +1399,496 @@ where
                 if !Self::digest_eligible(&self.session, peer.player, tick) {
                     continue;
                 }
-                let local = self
-                    .steps
-                    .iter()
-                    .find(|step| step.tick == tick)
-                    .map(|s| s.stages.as_slice());
                 let sample = RemoteDigestSample {
                     peer: peer.identity(),
                     tick,
                     basis_token: digest.basis,
                     digest: DigestKind::CumulativePrefix(digest.prefix),
-                    stage_digests: Some(&digest.stages),
+                    stage_digests: if digest.stages.is_empty() {
+                        None
+                    } else {
+                        Some(&digest.stages)
+                    },
                 };
-                if let DigestVerifyOutcome::Diverged(report) =
-                    self.session
-                        .verify_remote_stages(sample, local, &mut self.telemetry)
+                match self
+                    .session
+                    .verify_remote_stages(sample, None, &mut self.telemetry)
                 {
-                    out.push(ArenaRoomEvent::DesyncDetected(report));
-                    if self.session.config().desync_policy != DesyncPolicy::DetectAndReport {
-                        return;
+                    DigestVerifyOutcome::Match => {
+                        let update = match peer.last_matched_digest {
+                            Some((prev_basis, prev_tick)) if prev_basis == digest.basis => {
+                                tick > prev_tick
+                            }
+                            _ => true,
+                        };
+                        if update {
+                            peer.last_matched_digest = Some((digest.basis, tick));
+                        }
                     }
+                    DigestVerifyOutcome::Diverged(mut report) => {
+                        let last_matched = peer
+                            .last_matched_digest
+                            .filter(|&(b, t)| b == digest.basis && t < tick)
+                            .map(|(_, t)| t);
+                        report.last_matched_tick = last_matched;
+                        let exact_first = Self::is_exact_first_divergent(
+                            origin_frame,
+                            digest_interval,
+                            last_matched,
+                            tick,
+                        );
+                        if exact_first {
+                            report.first_divergent_tick = Some(tick);
+                        }
+                        out.push(ArenaRoomEvent::DesyncDetected(report));
+
+                        if self.config.enable_online_desync_bisection
+                            && peer.bisect.is_none()
+                            && peer.desync_localized_basis != Some(digest.basis)
+                        {
+                            let has_candidates = self
+                                .session
+                                .settled_log()
+                                .has_probe_candidates_between(digest.basis, last_matched, tick);
+                            let mtu = peer
+                                .limits_for(self.driver.payload_limits(id))
+                                .map_or(0, |l| l.max_unreliable_payload);
+                            let local_stages = self.session.settled_log().stage_digests(tick);
+                            let want_stage_only = exact_first
+                                && report.first_divergent_stage.is_none()
+                                && digest.stages.is_empty()
+                                && local_stages.is_some_and(|s| {
+                                    !s.is_empty()
+                                        && DESYNC_REPLY_HEADER_BYTES + 40 + 41 * s.len() <= mtu
+                                });
+                            if !exact_first && has_candidates && max_desync_probes_for_mtu(mtu) > 0
+                            {
+                                peer.bisect = Some(DesyncBisectState {
+                                    basis_token: digest.basis,
+                                    detected_tick: tick,
+                                    detected_local_digest: report.local_digest,
+                                    detected_remote_digest: report.remote_digest,
+                                    last_matched,
+                                    probe_floor: None,
+                                    first_divergent: tick,
+                                    first_divergent_local_digest: report.local_digest,
+                                    first_divergent_remote_digest: report.remote_digest,
+                                    first_divergent_stage: report.first_divergent_stage,
+                                    stage_probe_sent: false,
+                                    probe_id: 0,
+                                    rounds_completed: 0,
+                                    retries_in_round: 0,
+                                    last_sent_at: None,
+                                    awaiting_reply: false,
+                                    active_probes: Vec::new(),
+                                    active_probe_wants_stages: false,
+                                });
+                            } else if want_stage_only {
+                                peer.bisect = Some(DesyncBisectState {
+                                    basis_token: digest.basis,
+                                    detected_tick: tick,
+                                    detected_local_digest: report.local_digest,
+                                    detected_remote_digest: report.remote_digest,
+                                    last_matched,
+                                    probe_floor: None,
+                                    first_divergent: tick,
+                                    first_divergent_local_digest: report.local_digest,
+                                    first_divergent_remote_digest: report.remote_digest,
+                                    first_divergent_stage: None,
+                                    stage_probe_sent: true,
+                                    probe_id: 0,
+                                    rounds_completed: 0,
+                                    retries_in_round: 0,
+                                    last_sent_at: None,
+                                    awaiting_reply: false,
+                                    active_probes: vec![(tick, report.local_digest)],
+                                    active_probe_wants_stages: true,
+                                });
+                            } else if exact_first {
+                                peer.desync_localized_basis = Some(digest.basis);
+                            }
+                        }
+
+                        if self.session.config().desync_policy != DesyncPolicy::DetectAndReport {
+                            return;
+                        }
+                    }
+                    DigestVerifyOutcome::BasisMismatch { .. }
+                    | DigestVerifyOutcome::MissingLocalEntry => {}
                 }
             }
+        }
+    }
+
+    fn handle_desync_probe(&mut self, id: SessionId, probe: DesyncProbePacket) {
+        if probe.basis != self.session.basis().token {
+            return;
+        }
+        let sender = self.session.config().local_player as u8;
+        let now = self.frame_time;
+        let Some(PeerState::Bound(peer)) = self.peers.get_mut(&id) else {
+            return;
+        };
+        if !peer
+            .desync_responder
+            .allow_reply(probe.basis, probe.probe_id, now)
+        {
+            return;
+        }
+        let mtu = peer
+            .limits_for(self.driver.payload_limits(id))
+            .map_or(0, |l| l.max_unreliable_payload);
+        let mut entries = Vec::with_capacity(probe.ticks.len());
+        for &tick in &probe.ticks {
+            if !Self::digest_eligible(&self.session, peer.player, tick) {
+                continue;
+            }
+            if let Some((local_basis, prefix)) = self.session.settled_log().prefix_at(tick)
+                && local_basis == probe.basis
+            {
+                entries.push((tick, prefix));
+            }
+        }
+        let stages = if probe.want_stages
+            && probe.ticks.len() == 1
+            && let Some(&tick) = probe.ticks.first()
+            && Self::digest_eligible(&self.session, peer.player, tick)
+        {
+            self.session
+                .settled_log()
+                .stage_digests(tick)
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        if let Some(bytes) =
+            encode_desync_reply(sender, probe.basis, probe.probe_id, &entries, stages, mtu)
+        {
+            let _ = self
+                .driver
+                .try_send(id, OutboundMessage::fast_input(bytes, None), now);
+        }
+    }
+
+    fn finalize_bisect_report(
+        peer: &mut ArenaPeer<I>,
+        state: DesyncBisectState,
+        proven_tick: bool,
+        out: &mut Vec<ArenaRoomEvent>,
+    ) {
+        peer.desync_localized_basis = Some(state.basis_token);
+        let (local_digest, remote_digest, first_divergent_stage) = if proven_tick {
+            (
+                state.first_divergent_local_digest,
+                state.first_divergent_remote_digest,
+                state.first_divergent_stage,
+            )
+        } else {
+            (
+                state.detected_local_digest,
+                state.detected_remote_digest,
+                None,
+            )
+        };
+        out.push(ArenaRoomEvent::DesyncLocalized(DesyncReport {
+            peer: peer.identity(),
+            detected_tick: state.detected_tick,
+            last_matched_tick: state.last_matched,
+            first_divergent_tick: proven_tick.then_some(state.first_divergent),
+            local_digest,
+            remote_digest,
+            basis_token: state.basis_token,
+            first_divergent_stage,
+        }));
+    }
+
+    fn handle_desync_reply(
+        &mut self,
+        id: SessionId,
+        reply: DesyncReplyPacket,
+        out: &mut Vec<ArenaRoomEvent>,
+    ) {
+        if reply.basis != self.session.basis().token {
+            return;
+        }
+        let origin_frame = self.session.basis().origin_frame;
+        let digest_interval = self.session.config().digest_interval;
+        let Some(PeerState::Bound(peer)) = self.peers.get_mut(&id) else {
+            return;
+        };
+        let mtu = peer
+            .limits_for(self.driver.payload_limits(id))
+            .map_or(0, |l| l.max_unreliable_payload);
+        let Some(state) = peer.bisect.as_mut() else {
+            return;
+        };
+        if !state.awaiting_reply
+            || state.basis_token != reply.basis
+            || state.probe_id != reply.probe_id
+        {
+            return;
+        }
+
+        let old_bounds = (state.last_matched, state.probe_floor, state.first_divergent);
+        let reply_had_entries = !reply.entries.is_empty();
+        for (tick, remote_prefix) in reply.entries {
+            let Ok(idx) = state.active_probes.binary_search_by_key(&tick, |&(t, _)| t) else {
+                continue;
+            };
+            let Some(&(_, local_prefix)) = state.active_probes.get(idx) else {
+                continue;
+            };
+            if local_prefix == remote_prefix {
+                if tick < state.first_divergent && state.last_matched.is_none_or(|prev| tick > prev)
+                {
+                    state.last_matched = Some(tick);
+                }
+            } else if tick < state.first_divergent {
+                state.first_divergent = tick;
+                state.first_divergent_local_digest = local_prefix;
+                state.first_divergent_remote_digest = remote_prefix;
+                state.first_divergent_stage = None;
+            }
+        }
+        // If remote evicted the older probed ticks and returned zero entries, shift only
+        // `probe_floor` (never `last_matched`) so bisection still narrows newer overlapping ticks
+        // to the right of the gap without fabricating a match.
+        if !reply_had_entries
+            && !state.active_probe_wants_stages
+            && let Some(&(last_probed, _)) = state.active_probes.last()
+            && last_probed < state.first_divergent
+            && state.probe_floor.is_none_or(|prev| last_probed > prev)
+        {
+            state.probe_floor = Some(last_probed);
+        }
+
+        if state.active_probe_wants_stages
+            && state.active_probes.len() == 1
+            && state
+                .active_probes
+                .first()
+                .is_some_and(|&(t, _)| t == state.first_divergent)
+            && !reply.stages.is_empty()
+            && let Some(local_stages) = self
+                .session
+                .settled_log()
+                .stage_digests(state.first_divergent)
+        {
+            state.first_divergent_stage = crate::first_divergent_stage(local_stages, &reply.stages);
+        }
+
+        state.awaiting_reply = false;
+        state.retries_in_round = 0;
+        state.rounds_completed = state.rounds_completed.saturating_add(1);
+
+        let exact_first = Self::is_exact_first_divergent(
+            origin_frame,
+            digest_interval,
+            state.last_matched,
+            state.first_divergent,
+        );
+        let made_progress =
+            (state.last_matched, state.probe_floor, state.first_divergent) != old_bounds;
+        let has_more_ticks = !state.stage_probe_sent
+            && !exact_first
+            && made_progress
+            && state.rounds_completed < MAX_DESYNC_BISECT_ROUNDS
+            && self.session.settled_log().has_probe_candidates_between(
+                state.basis_token,
+                state.search_lower_bound(),
+                state.first_divergent,
+            );
+        if has_more_ticks {
+            return;
+        }
+        // Only issue a single-tick stage query when `first_divergent` is mathematically proven to
+        // be the earliest divergent sampled tick (never attribute stages on an unproven cascade tick).
+        if exact_first
+            && !state.stage_probe_sent
+            && state.first_divergent_stage.is_none()
+            && state.rounds_completed < MAX_DESYNC_BISECT_ROUNDS
+            && let Some(local_stages) = self
+                .session
+                .settled_log()
+                .stage_digests(state.first_divergent)
+            && !local_stages.is_empty()
+            && DESYNC_REPLY_HEADER_BYTES + 40 + 41 * local_stages.len() <= mtu
+        {
+            state.stage_probe_sent = true;
+            state.active_probe_wants_stages = true;
+            state.active_probes.clear();
+            state
+                .active_probes
+                .push((state.first_divergent, state.first_divergent_local_digest));
+            return;
+        }
+        if let Some(finished) = peer.bisect.take() {
+            Self::finalize_bisect_report(peer, finished, exact_first, out);
+        }
+    }
+
+    fn drive_desync_bisection(&mut self, now: Timestamp, out: &mut Vec<ArenaRoomEvent>) {
+        if !matches!(
+            self.session.status(),
+            SessionStatus::Running
+                | SessionStatus::WaitingForInputs
+                | SessionStatus::Halted
+                | SessionStatus::Resynchronizing(ResyncReason::Desync)
+        ) {
+            return;
+        }
+        let sender = self.session.config().local_player as u8;
+        let basis = self.session.basis().token;
+        let origin_frame = self.session.basis().origin_frame;
+        let digest_interval = self.session.config().digest_interval;
+        let mut selected_ticks = Vec::new();
+        for (&id, peer_state) in &mut self.peers {
+            let PeerState::Bound(peer) = peer_state else {
+                continue;
+            };
+            let mtu = peer
+                .limits_for(self.driver.payload_limits(id))
+                .map_or(0, |l| l.max_unreliable_payload);
+            let is_reliable_fallback = self
+                .driver
+                .capabilities(id)
+                .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback);
+            let retry_interval_us =
+                peer.sync
+                    .rtt()
+                    .srtt_us()
+                    .map_or(DESYNC_PROBE_MIN_RETRY_US, |srtt| {
+                        srtt.saturating_mul(2)
+                            .clamp(DESYNC_PROBE_MIN_RETRY_US, DESYNC_PROBE_MAX_RETRY_US)
+                    });
+            let Some(mut state) = peer.bisect.take() else {
+                continue;
+            };
+            if state.basis_token != basis {
+                continue;
+            }
+
+            // If dynamic path MTU shrank mid-round on a multi-tick probe, re-select probes at
+            // the new smaller MTU immediately instead of burning retries.
+            if state.awaiting_reply
+                && !state.active_probe_wants_stages
+                && DESYNC_PROBE_HEADER_BYTES + 8 * state.active_probes.len() > mtu
+            {
+                state.awaiting_reply = false;
+                state.retries_in_round = 0;
+            }
+
+            if !state.awaiting_reply {
+                let proven = Self::is_exact_first_divergent(
+                    origin_frame,
+                    digest_interval,
+                    state.last_matched,
+                    state.first_divergent,
+                );
+                if !state.stage_probe_sent {
+                    let max_probes = max_desync_probes_for_mtu(mtu);
+                    self.session.settled_log().select_probe_ticks(
+                        basis,
+                        state.search_lower_bound(),
+                        state.first_divergent,
+                        max_probes,
+                        &mut selected_ticks,
+                    );
+                    state.active_probes.clear();
+                    for &t in &selected_ticks {
+                        if let Some((b, prefix)) = self.session.settled_log().prefix_at(t)
+                            && b == basis
+                        {
+                            state.active_probes.push((t, prefix));
+                        }
+                    }
+                    state.active_probe_wants_stages = false;
+                    if state.active_probes.is_empty() {
+                        let can_probe_stages = proven
+                            && state.first_divergent_stage.is_none()
+                            && self
+                                .session
+                                .settled_log()
+                                .stage_digests(state.first_divergent)
+                                .is_some_and(|s| {
+                                    !s.is_empty()
+                                        && DESYNC_REPLY_HEADER_BYTES + 40 + 41 * s.len() <= mtu
+                                });
+                        if can_probe_stages {
+                            state.stage_probe_sent = true;
+                            state.active_probe_wants_stages = true;
+                            state
+                                .active_probes
+                                .push((state.first_divergent, state.first_divergent_local_digest));
+                        } else {
+                            Self::finalize_bisect_report(peer, state, proven, out);
+                            continue;
+                        }
+                    }
+                }
+                state.probe_id = state.probe_id.wrapping_add(1).max(1);
+                let bytes = encode_desync_probe(
+                    sender,
+                    basis,
+                    state.probe_id,
+                    state.active_probe_wants_stages,
+                    &state.active_probes,
+                );
+                if bytes.len() > mtu {
+                    Self::finalize_bisect_report(peer, state, proven, out);
+                    continue;
+                }
+                let _ = self
+                    .driver
+                    .try_send(id, OutboundMessage::fast_input(bytes, None), now);
+                state.awaiting_reply = true;
+                state.last_sent_at = Some(now);
+            } else if is_reliable_fallback {
+                // Zero double-ARQ on ReliableFallback: TCP/WebSocket already guarantees delivery,
+                // so only apply a generous dead-peer timeout.
+                if state
+                    .last_sent_at
+                    .is_some_and(|at| now.saturating_sub(at) >= DESYNC_RELIABLE_TIMEOUT_US)
+                {
+                    let proven = Self::is_exact_first_divergent(
+                        origin_frame,
+                        digest_interval,
+                        state.last_matched,
+                        state.first_divergent,
+                    );
+                    Self::finalize_bisect_report(peer, state, proven, out);
+                    continue;
+                }
+            } else if state
+                .last_sent_at
+                .is_some_and(|at| now.saturating_sub(at) >= retry_interval_us)
+            {
+                if state.retries_in_round >= MAX_DESYNC_PROBE_RETRIES {
+                    let proven = Self::is_exact_first_divergent(
+                        origin_frame,
+                        digest_interval,
+                        state.last_matched,
+                        state.first_divergent,
+                    );
+                    Self::finalize_bisect_report(peer, state, proven, out);
+                    continue;
+                }
+                state.retries_in_round = state.retries_in_round.saturating_add(1);
+                state.last_sent_at = Some(now);
+                let bytes = encode_desync_probe(
+                    sender,
+                    basis,
+                    state.probe_id,
+                    state.active_probe_wants_stages,
+                    &state.active_probes,
+                );
+                if bytes.len() <= mtu {
+                    let _ = self
+                        .driver
+                        .try_send(id, OutboundMessage::fast_input(bytes, None), now);
+                }
+            }
+            peer.bisect = Some(state);
         }
     }
 
@@ -1376,29 +1908,9 @@ where
             })
         }
     }
-    /// Retained diagnostics for a successful live or replay step.
+    /// Retained diagnostics for a speculative or settled step captured via `*_diagnosed`.
     pub fn stage_digests_at(&self, tick: CompletedTick) -> Option<&[crate::StageDigestEntry]> {
-        self.steps
-            .iter()
-            .find(|s| s.tick == tick)
-            .map(|s| s.stages.as_slice())
-    }
-    fn record_step(
-        steps: &mut VecDeque<DiagnosticStep>,
-        tick: CompletedTick,
-        entries: Option<&[crate::StageDigestEntry]>,
-    ) {
-        if let Some(entries) = entries
-            && entries.len() <= MAX_STAGES
-        {
-            if steps.len() >= 64 {
-                steps.pop_front();
-            }
-            steps.push_back(DiagnosticStep {
-                tick,
-                stages: entries.to_vec(),
-            });
-        }
+        self.session.stage_digests_at(tick)
     }
     /// Reconcile inbound corrections without sending or advancing live time.
     pub fn reconcile_pending<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
@@ -1407,31 +1919,28 @@ where
     ) -> Result<ReconcileOutcome, ArenaRoomError<B::Error>> {
         self.reconcile_with_stages(backend, |_| None)
     }
+    /// Reconcile inbound corrections while capturing per-stage [`crate::DeterminismDiagnostics`].
+    pub fn reconcile_pending_diagnosed<
+        B: RollbackBackend<Snapshot = S, Input = I, Effect = E> + crate::DeterminismDiagnostics,
+    >(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<ReconcileOutcome, ArenaRoomError<B::Error>> {
+        self.reconcile_with_stages(backend, |b| Some(b.stage_digests()))
+    }
     fn reconcile_with_stages<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
         &mut self,
         backend: &mut B,
-        stages: impl Fn(&B) -> Option<&[crate::StageDigestEntry]>,
+        stages: fn(&B) -> Option<&[crate::StageDigestEntry]>,
     ) -> Result<ReconcileOutcome, ArenaRoomError<B::Error>> {
         self.check_running()?;
         if self.needs_backfill {
             self.ensure_binding_history()?;
         }
         self.retry_future();
-        let pending = self.session.pending_rollback_frame();
-        let mut staged = VecDeque::new();
-        let outcome = self
-            .session
-            .reconcile_observed(backend, &self.predictor, &mut self.telemetry, |tick, b| {
-                Self::record_step(&mut staged, tick, stages(b));
-            })
-            .map_err(ArenaRoomError::RollbackAborted)?;
-        if let Some(bad) = pending {
-            self.steps.retain(|s| s.tick.get() < bad.get());
-            let excess = (self.steps.len() + staged.len()).saturating_sub(64);
-            self.steps.drain(..excess);
-            self.steps.append(&mut staged);
-        }
-        Ok(outcome)
+        self.session
+            .reconcile_with_stages(backend, &self.predictor, &mut self.telemetry, stages)
+            .map_err(ArenaRoomError::RollbackAborted)
     }
     /// Freeze the current delay-adjusted input without sending. Retries reuse the first value.
     pub fn submit_local_input(&mut self, input: I) -> Result<BeforeFrame, ArenaRoomError> {
@@ -1442,10 +1951,27 @@ where
         &mut self,
         backend: &mut B,
     ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
-        let reconciled = self.reconcile_pending(backend)?;
+        self.try_advance_with_stages(backend, |_| None)
+    }
+    /// Reconcile and step once after local submission while capturing per-stage
+    /// [`crate::DeterminismDiagnostics`].
+    pub fn try_advance_diagnosed<
+        B: RollbackBackend<Snapshot = S, Input = I, Effect = E> + crate::DeterminismDiagnostics,
+    >(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
+        self.try_advance_with_stages(backend, |b| Some(b.stage_digests()))
+    }
+    fn try_advance_with_stages<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
+        &mut self,
+        backend: &mut B,
+        stages: fn(&B) -> Option<&[crate::StageDigestEntry]>,
+    ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
+        let reconciled = self.reconcile_with_stages(backend, stages)?;
         self.prune_history();
         self.encode_delay_window()?;
-        self.finish_step(backend, reconciled)
+        self.finish_step(backend, reconciled, stages)
     }
     /// Send retained inputs and settled diagnostics, including while paused.
     pub fn flush_outbound(&mut self, now: Timestamp) -> Result<(), ArenaRoomError> {
@@ -1489,22 +2015,14 @@ where
         backend: &mut B,
         input: I,
         now: Timestamp,
-        stages: impl Fn(&B) -> Option<&[crate::StageDigestEntry]>,
+        stages: fn(&B) -> Option<&[crate::StageDigestEntry]>,
     ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
         self.frame_time = now;
         let result = (|| {
-            let reconciled = self.reconcile_with_stages(backend, &stages)?;
+            let reconciled = self.reconcile_with_stages(backend, stages)?;
             self.stage_local(input)?;
             self.send_inputs()?;
-            let outcome = self.finish_step(backend, reconciled)?;
-            if let AdvanceOutcome::Advanced {
-                stepped_frame,
-                digest: Some(_),
-                ..
-            } = outcome
-            {
-                Self::record_step(&mut self.steps, stepped_frame.after_step(), stages(backend));
-            }
+            let outcome = self.finish_step(backend, reconciled, stages)?;
             self.send_digest();
             Ok(outcome)
         })();
@@ -1516,6 +2034,7 @@ where
         &mut self,
         backend: &mut B,
         reconciled: ReconcileOutcome,
+        stages: fn(&B) -> Option<&[crate::StageDigestEntry]>,
     ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
         let current = self.session.current_frame();
         let target = current
@@ -1526,7 +2045,13 @@ where
             return Err(ArenaRoomError::InvalidSession);
         }
         self.session
-            .advance_reconciled(backend, &self.predictor, &mut self.telemetry, reconciled)
+            .advance_reconciled_with_stages(
+                backend,
+                &self.predictor,
+                &mut self.telemetry,
+                reconciled,
+                stages,
+            )
             .map_err(ArenaRoomError::RollbackAborted)
     }
     fn check_running<Err>(&self) -> Result<(), ArenaRoomError<Err>> {
@@ -1767,10 +2292,10 @@ where
         let sender = self.session.config().local_player as u8;
         if let Some(entry) = self.session.settled_log().latest() {
             let stages = self
-                .steps
-                .iter()
-                .find(|s| s.tick == entry.tick)
-                .map_or(&[] as &[crate::StageDigestEntry], |s| s.stages.as_slice());
+                .session
+                .settled_log()
+                .stage_digests(entry.tick)
+                .unwrap_or(&[]);
             for (&id, state) in &mut self.peers {
                 let PeerState::Bound(peer) = state else {
                     continue;

@@ -149,8 +149,110 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
         backend: &mut B,
         predictor: &impl InputPredictor<I>,
         telemetry: &mut impl TelemetrySink,
+        effects: EffectReconcile<'_, E>,
+        apply: impl FnMut(&[ConfirmationCut], &mut B) -> Result<(), B::Error>,
+    ) -> Result<PredictedPollReport<H>, PredictionError<B::Error>> {
+        self.poll_and_reconcile_inner(
+            now,
+            budget,
+            events,
+            backend,
+            predictor,
+            telemetry,
+            effects,
+            apply,
+            |session, backend, predictor, telemetry| {
+                session.execute_reconcile(backend, predictor, telemetry)
+            },
+            |session, backend, scopes, tick, apply_patch, policy, predictor, telemetry| {
+                session.execute_authoritative_reconcile_scopes(
+                    backend,
+                    scopes,
+                    tick,
+                    apply_patch,
+                    policy,
+                    predictor,
+                    telemetry,
+                )
+            },
+        )
+    }
+
+    /// Same as [`Self::poll_and_reconcile`], capturing per-stage [`crate::DeterminismDiagnostics`]
+    /// into the underlying [`AuthoritativeSession`] during reconciliation replays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_and_reconcile_diagnosed<
+        B: RollbackBackend<Snapshot = S, Input = I, Effect = E> + crate::DeterminismDiagnostics,
+    >(
+        &mut self,
+        now: Timestamp,
+        budget: PollBudget,
+        events: &mut Vec<ClientRoomEvent>,
+        backend: &mut B,
+        predictor: &impl InputPredictor<I>,
+        telemetry: &mut impl TelemetrySink,
+        effects: EffectReconcile<'_, E>,
+        apply: impl FnMut(&[ConfirmationCut], &mut B) -> Result<(), B::Error>,
+    ) -> Result<PredictedPollReport<H>, PredictionError<B::Error>> {
+        self.poll_and_reconcile_inner(
+            now,
+            budget,
+            events,
+            backend,
+            predictor,
+            telemetry,
+            effects,
+            apply,
+            |session, backend, predictor, telemetry| {
+                session.execute_reconcile_diagnosed(backend, predictor, telemetry)
+            },
+            |session, backend, scopes, tick, apply_patch, policy, predictor, telemetry| {
+                session.execute_authoritative_reconcile_scopes_diagnosed(
+                    backend,
+                    scopes,
+                    tick,
+                    apply_patch,
+                    policy,
+                    predictor,
+                    telemetry,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_and_reconcile_inner<
+        B: RollbackBackend<Snapshot = S, Input = I, Effect = E>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    >(
+        &mut self,
+        now: Timestamp,
+        budget: PollBudget,
+        events: &mut Vec<ClientRoomEvent>,
+        backend: &mut B,
+        predictor: &P,
+        telemetry: &mut T,
         mut effects: EffectReconcile<'_, E>,
         mut apply: impl FnMut(&[ConfirmationCut], &mut B) -> Result<(), B::Error>,
+        mut run_reconcile: impl FnMut(
+            &mut AuthoritativeSession<S, I, E>,
+            &mut B,
+            &P,
+            &mut T,
+        )
+            -> Result<crate::ReconcileOutcome, RollbackAbort<B::Error>>,
+        mut run_auth_reconcile: impl FnMut(
+            &mut AuthoritativeSession<S, I, E>,
+            &mut B,
+            &[ScopeId],
+            CompletedTick,
+            &mut dyn FnMut(CompletedTick, &mut B) -> Result<(), B::Error>,
+            EffectReconcile<'_, E>,
+            &P,
+            &mut T,
+        )
+            -> Result<crate::ReconcileOutcome, RollbackAbort<B::Error>>,
     ) -> Result<PredictedPollReport<H>, PredictionError<B::Error>> {
         self.sync_invalidations();
         let start = events.len();
@@ -189,8 +291,7 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
             }
         }
         if self.session.pending_rollback_frame().is_some() {
-            self.session
-                .execute_reconcile(backend, predictor, telemetry)
+            run_reconcile(&mut self.session, backend, predictor, telemetry)
                 .map_err(PredictionError::Rollback)?;
             self.sync_invalidations();
         }
@@ -225,17 +326,18 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
                 EffectReconcile::ClearTick => EffectReconcile::ClearTick,
                 EffectReconcile::Custom(f) => EffectReconcile::Custom(&mut **f),
             };
-            self.session
-                .execute_authoritative_reconcile_scopes(
-                    backend,
-                    &scopes,
-                    tick,
-                    |_, world| apply(group, world),
-                    policy,
-                    predictor,
-                    telemetry,
-                )
-                .map_err(PredictionError::Rollback)?;
+            let mut apply_group = |_t: CompletedTick, world: &mut B| apply(group, world);
+            run_auth_reconcile(
+                &mut self.session,
+                backend,
+                &scopes,
+                tick,
+                &mut apply_group,
+                policy,
+                predictor,
+                telemetry,
+            )
+            .map_err(PredictionError::Rollback)?;
             for cut in group {
                 if self.client.confirm_cut_applied(cut.token()) {
                     self.report.reconciled_cuts += 1;

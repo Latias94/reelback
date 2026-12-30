@@ -26,6 +26,10 @@ pub struct ArenaRoomConfig {
     pub divergence_threshold_ticks: u8,
     /// Upper bound on a single pause recommendation.
     pub max_wait_ticks: u8,
+    /// Automatically run bounded 16-way online prefix & stage bisection on `Lane::UnreliableFast`
+    /// when a desync is detected with unlocalized intermediate ticks, emitting
+    /// [`crate::ArenaRoomEvent::DesyncLocalized`] upon convergence (default `true`).
+    pub enable_online_desync_bisection: bool,
 }
 impl Default for ArenaRoomConfig {
     fn default() -> Self {
@@ -39,6 +43,7 @@ impl Default for ArenaRoomConfig {
             stall_threshold_ticks: 4,
             divergence_threshold_ticks: 10,
             max_wait_ticks: 2,
+            enable_online_desync_bisection: true,
         }
     }
 }

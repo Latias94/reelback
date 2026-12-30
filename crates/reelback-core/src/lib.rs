@@ -235,8 +235,9 @@ pub mod low_level {
         StateBatchSink, decode_compact_state_batch_datagram,
     };
     pub use crate::rollback::{
-        AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, InputQueue, SettledPrefixEntry,
-        SettledPrefixLog,
+        AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, DEFAULT_ROLLUP_CAPACITY,
+        DEFAULT_ROLLUP_STRIDE, DivergenceInterval, InputQueue, MAX_FORENSICS_STAGES,
+        RollupDivergence, SettledPrefixEntry, SettledPrefixLog, SettledRollupCheckpoint,
     };
     pub use crate::timeline::VerificationFrontier;
     pub use crate::transport::FastAckMessage;

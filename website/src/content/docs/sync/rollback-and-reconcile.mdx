@@ -14,6 +14,15 @@ snapshot. If a host step fails mid-replay, Reelback restores the rescue snapshot
 typed `RollbackAbort` — or fails closed into `SessionStatus::Poisoned` if rescue itself fails,
 guaranteeing you never silently simulate from corrupted half-replayed state.
 
+For side-channel audio, VFX, and forensics hosts, `RollbackBackend` also provides four optional,
+infallible lifecycle hooks — `on_transaction_begin(RollbackTransaction)`,
+`on_transaction_committed(RollbackCommit)`, `on_transaction_aborted(txn, disposition)`, and
+`on_frontier_committed(CompletedTick)` — strictly paired across `Reconcile`, `LiveAdvance`,
+`CheckpointInstall`, and `TemporaryCheckpointExport` (and forwarded with read-only `&Dim::World` +
+`&mut E` on `BaryxSimDriver`). When `execute_advance` commits a replay and then aborts on the live
+step, each transaction receives its own balanced bracket, and `on_frontier_committed` always fires
+strictly after `on_transaction_committed`.
+
 For a runnable example of replay recording and keyframe lookup, see [Host integration](/reelback/recipes/host-best-practices/#record-and-verify-a-replay).
 
 ## Configurable `digest_interval`

@@ -26,7 +26,10 @@ pub struct DesyncReport {
     pub peer: PeerId,
     /// Tick on which divergence was detected.
     pub detected_tick: CompletedTick,
-    /// Earliest tick proven divergent by cumulative settled prefix bisection (`None` until bisected).
+    /// Latest tick proven matching the remote peer on the same `basis_token` (`None` if unknown).
+    pub last_matched_tick: Option<CompletedTick>,
+    /// Earliest sampled/settled tick proven divergent by cumulative settled prefix bisection
+    /// or adjacent-tick proof (`None` until localized).
     pub first_divergent_tick: Option<CompletedTick>,
     /// Local 256-bit state digest.
     pub local_digest: [u8; 32],

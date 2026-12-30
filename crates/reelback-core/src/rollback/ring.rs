@@ -189,6 +189,13 @@ impl<V> FrameRing<V> {
             }
         }
     }
+    pub fn clear_from(&mut self, k: u64) {
+        for slot in &mut self.0 {
+            if slot.as_ref().is_some_and(|(tag, _)| *tag >= k) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

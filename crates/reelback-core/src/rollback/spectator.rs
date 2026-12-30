@@ -1,7 +1,7 @@
 //! Playback of irreversible inputs without a player slot or confirmation frontier.
 use super::{
-    ConfirmedEffectQueue, PortableCheckpoint, RollbackBackend, SettledFrame, SimulationPass,
-    StepContext,
+    AbortDisposition, ConfirmedEffectQueue, PortableCheckpoint, RollbackBackend, RollbackCommit,
+    RollbackTransaction, SettledFrame, SimulationPass, StepContext,
 };
 use crate::{
     BeforeFrame, CompletedTick, ReplaySegment, TelemetryEvent, TelemetrySink,
@@ -289,6 +289,7 @@ impl<S, I, E> SpectatorSession<S, I, E> {
             }
             (Some(old), rescue)
         };
+        backend.on_transaction_begin(RollbackTransaction::CheckpointInstall);
         let result = (|| {
             if backend
                 .decode_checkpoint(&anchor.payload)
@@ -310,8 +311,16 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                 false
             };
             backend.recycle_slot(&mut rescue);
-            if !rescued {
+            let disposition = if rescued {
+                AbortDisposition::RescuedToPrePlan
+            } else {
                 self.fault = Some(SpectatorError::Poisoned);
+                AbortDisposition::WorldMutated {
+                    live_tick: backend.tick().ok(),
+                }
+            };
+            backend.on_transaction_aborted(RollbackTransaction::CheckpointInstall, disposition);
+            if !rescued {
                 return Err(SpectatorError::Poisoned);
             }
             return Err(err);
@@ -322,6 +331,11 @@ impl<S, I, E> SpectatorSession<S, I, E> {
         self.last_known_digest = Some((anchor.tick, anchor.state_digest));
         self.next = next;
         self.fault = None;
+        backend.on_transaction_committed(RollbackCommit::CheckpointInstalled {
+            frame: next,
+            basis: None,
+            same_timeline: false,
+        });
         Ok(())
     }
     /// Play up to the catch-up limit while retaining `playback_delay_ticks` frames behind the live
@@ -379,31 +393,45 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                 self.fault = Some(SpectatorError::Poisoned);
                 break;
             };
+            let stepped_frame = self.next;
+            let row_tick = row.tick;
+            let row_digest = row.state_digest;
+            let txn = RollbackTransaction::LiveAdvance {
+                frame: stepped_frame,
+                pass: SimulationPass::Replay,
+            };
+            backend.on_transaction_begin(txn);
             let result = (|| {
                 backend.step(
-                    self.next,
+                    stepped_frame,
                     &row.inputs,
-                    &mut StepContext::new(self.next, SimulationPass::Replay, &mut self.effects),
+                    &mut StepContext::new(stepped_frame, SimulationPass::Replay, &mut self.effects),
                 )?;
                 if backend.tick()? != next {
                     return Ok(Some(SpectatorError::TickMismatch));
                 }
-                if let Some(expected) = row.state_digest
+                if let Some(expected) = row_digest
                     && backend.state_digest()? != expected
                 {
-                    return Ok(Some(SpectatorError::DigestMismatch(row.tick)));
+                    return Ok(Some(SpectatorError::DigestMismatch(row_tick)));
                 }
                 Ok(None)
             })();
             self.effects.discard_staged();
             if !matches!(result, Ok(None)) {
                 let rescued =
-                    backend.restore(snapshot).is_ok() && backend.tick().ok() == Some(self.next);
+                    backend.restore(snapshot).is_ok() && backend.tick().ok() == Some(stepped_frame);
                 backend.recycle_slot(&mut rescue);
                 telemetry.on_event(TelemetryEvent::RollbackAborted { rescued });
-                if !rescued {
+                let disposition = if rescued {
+                    AbortDisposition::RescuedToPrePlan
+                } else {
                     self.fault = Some(SpectatorError::Poisoned);
-                }
+                    AbortDisposition::WorldMutated {
+                        live_tick: backend.tick().ok(),
+                    }
+                };
+                backend.on_transaction_aborted(txn, disposition);
                 let fault = result?;
                 if rescued {
                     self.fault = fault;
@@ -411,12 +439,18 @@ impl<S, I, E> SpectatorSession<S, I, E> {
                 break;
             }
             backend.recycle_slot(&mut rescue);
-            if let Some(d) = row.state_digest {
-                self.last_known_digest = Some((row.tick, d));
+            if let Some(d) = row_digest {
+                self.last_known_digest = Some((row_tick, d));
             }
             self.queue.pop_front();
             self.next = next;
             steps += 1;
+            backend.on_transaction_committed(RollbackCommit::LiveAdvance {
+                stepped_frame,
+                pass: SimulationPass::Replay,
+                committed: Some(row_tick),
+            });
+            backend.on_frontier_committed(row_tick);
         }
         Ok(SpectatorAdvanceOutcome {
             steps,

@@ -2167,3 +2167,6 @@ mod timing;
 
 #[path = "arena_and_replay_oracles/streaming.rs"]
 mod streaming;
+
+#[path = "arena_and_replay_oracles/forensics_and_hooks.rs"]
+mod forensics_and_hooks;

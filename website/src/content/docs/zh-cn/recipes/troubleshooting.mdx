@@ -23,22 +23,42 @@ description: 排查模式不兼容、远端缺少状态、基线反复丢失及�
 
 ## 如何定位模式 A 的跨架构分歧？
 
-1. 设置 `RollbackConfig::digest_interval = NonZeroU32::new(1)` 逐帧检查，或设为 8 每八帧采样。把 `RemoteDigestSample` 传入 `DeterministicSession::verify_remote_digest`。
-2. 二分查找前，`DesyncReport::first_divergent_tick` 为 `None`。交换双方已结算的 `(tick, cumulative_prefix)`，按相同的基准调用 `locate_first_divergence` 找到最早分歧的采样帧。若间隔大于 1，再逐帧重放这段区间。
-3. 若使用 `reelback-baryx` 等三级适配器，提供 `DeterminismDiagnostics` 的 `sample.stage_digests`，通过 `DesyncReport::first_divergent_stage` 找到第一个出现差异的物理阶段。
+1. 设置 `RollbackConfig::digest_interval = NonZeroU32::new(1)` 逐帧检查（或设为 `8` 每八帧采样）；若后端实现三级 `DeterminismDiagnostics`（如 `reelback-baryx`），使用 `advance_local_frame_diagnosed` / `execute_advance_diagnosed` 步进。
+2. 在 `ArenaRoom` 中，只要相邻帧摘要已匹配，`ArenaRoomEvent::DesyncDetected` 即可零额外 RTT 直接给出 `last_matched_tick` 与 `first_divergent_tick`；若中间摘要丢包或按多帧抽样，`ArenaRoom` 会自动在 `Lane::UnreliableFast` 上运行有界 16 路在线二分（即使已触发 `DesyncPolicy::Halt` 或 `TriggerResync`），收口后发射 `ArenaRoomEvent::DesyncLocalized` 并给出精确的 `last_matched_tick`、`first_divergent_tick` 与 `first_divergent_stage`。
+3. 针对独立会话或数万帧长对局（36,000+ 帧），`SettledPrefixLog` 默认按 64 帧步长、1024 槽保留紧凑 `SettledRollupCheckpoint` 与顺序敏感分阶段 XOR 累计值：交换双方 `iter_rollups()`（附加 `current_rollup()` 闭合尾窗）并调用 `locate_rollup_divergence` 即可亚毫秒下钻到窗口与具体子系统，或调用 `locate_divergence` / `locate_first_divergence` 定位精确前缀分歧区间。
 
 ```rust
-use reelback::core::{CompletedTick, SettledPrefixLog};
+use reelback::core::{CompletedTick, DivergenceInterval, SettledPrefixLog, StageDigestEntry};
 
 fn main() {
-    let mut log = SettledPrefixLog::new(16);
+    let mut log_a = SettledPrefixLog::new(16);
+    let mut log_b = SettledPrefixLog::new(16);
     let expected_basis = 7;
-    let tick = CompletedTick(8);
-    let local = log.record_settled(tick, [1; 32], expected_basis).unwrap();
-    let mut other = local.cumulative_prefix;
-    other[0] ^= 1;
-    let remote_prefixes = [(tick, other)];
-    assert_eq!(log.locate_first_divergence(expected_basis, &remote_prefixes), Some(tick));
-    assert_eq!(log.locate_first_divergence(expected_basis + 1, &remote_prefixes), None);
+    for raw in 0..10u64 {
+        let tick = CompletedTick(raw);
+        let stage_a = [StageDigestEntry { step_index: raw, stage_id: 2, digest: [raw as u8; 32] }];
+        let mut stage_b = stage_a;
+        let mut state_b = [raw as u8; 32];
+        if raw == 8 {
+            stage_b[0].digest[0] ^= 1;
+            state_b[0] ^= 1;
+        }
+        log_a.record_settled_with_stages(tick, [raw as u8; 32], expected_basis, Some(&stage_a));
+        log_b.record_settled_with_stages(tick, state_b, expected_basis, Some(&stage_b));
+    }
+    let remote_prefixes: Vec<_> = (0..10u64)
+        .filter_map(|t| log_b.prefix_at(CompletedTick(t)).map(|(_, p)| (CompletedTick(t), p)))
+        .collect();
+    assert_eq!(
+        log_a.locate_divergence(expected_basis, &remote_prefixes),
+        Some(DivergenceInterval {
+            last_matched_tick: Some(CompletedTick(7)),
+            first_divergent_tick: CompletedTick(8),
+        })
+    );
+    let mut rollups_b: Vec<_> = log_b.iter_rollups().copied().collect();
+    rollups_b.push(log_b.current_rollup().unwrap());
+    let rollup_div = log_a.locate_rollup_divergence(expected_basis, &rollups_b).unwrap();
+    assert_eq!(rollup_div.first_divergent_stage, Some(2));
 }
 ```

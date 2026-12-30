@@ -59,6 +59,12 @@ pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
 pub const WIRE_TAG_ARENA_ACK_PING: u8 = 0x64;
 /// Mode A low-frequency frame clock and round-trip echo on the fast lane.
 pub const WIRE_TAG_ARENA_CLOCK_SYNC: u8 = 0x65;
+/// Mode A bounded online desync bisection probe requesting remote cumulative prefixes (and
+/// optional per-stage digests for a finalized single-tick query) on the fast lane.
+pub const WIRE_TAG_ARENA_DESYNC_PROBE: u8 = 0x66;
+/// Mode A bounded online desync bisection reply carrying matching-basis cumulative prefixes
+/// and optional per-stage digests on the fast lane.
+pub const WIRE_TAG_ARENA_DESYNC_REPLY: u8 = 0x67;
 
 /// Causally fenced gameplay message on `Lane::ReliableOrderedGameplay`.
 pub const WIRE_TAG_GAMEPLAY_EVENT: u8 = 0x59;

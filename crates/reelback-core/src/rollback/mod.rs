@@ -18,7 +18,9 @@ use crate::timeline::{BeforeFrame, CompletedTick};
 
 pub use input_queue::{InputPredictor, InputQueue, PredictionContext, RepeatLastInputPredictor};
 pub use prefix_log::{
-    AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog,
+    AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, DEFAULT_ROLLUP_CAPACITY,
+    DEFAULT_ROLLUP_STRIDE, DivergenceInterval, MAX_FORENSICS_STAGES, RollupDivergence,
+    SettledPrefixEntry, SettledPrefixLog, SettledRollupCheckpoint,
 };
 pub(crate) use ring::SnapshotRing;
 pub use session::{
@@ -429,6 +431,93 @@ pub enum DigestVerifyOutcome {
     MissingLocalEntry,
 }
 
+/// Transactional bracket delivered to [`RollbackBackend::on_transaction_begin`] and
+/// [`RollbackBackend::on_transaction_aborted`].
+///
+/// Every `on_transaction_begin` fires strictly after pre-flight validation and pre-plan rescue
+/// capture succeed (clean pre-mutation rejections never fire `begin` or `aborted`), and is paired
+/// with **exactly one** [`RollbackBackend::on_transaction_committed`] or
+/// [`RollbackBackend::on_transaction_aborted`] notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackTransaction {
+    /// Restoring `restore_frame` (when `restore_frame < end_frame`) and replaying
+    /// `[restore_frame, end_frame)` atomically, optionally applying a Mode B authoritative patch
+    /// at `restore_frame`.
+    Reconcile {
+        /// Historical frame restored and first frame replayed.
+        restore_frame: BeforeFrame,
+        /// Exclusive live boundary targeted by replay.
+        end_frame: BeforeFrame,
+        /// True when a Mode B authoritative patch closure runs at `restore_frame`.
+        has_authoritative_patch: bool,
+    },
+    /// Stepping one simulation frame forward (`frame -> frame + 1`).
+    LiveAdvance {
+        /// Pre-step frame being executed.
+        frame: BeforeFrame,
+        /// Simulation pass executed (`Live` for rollback sessions, `Replay` for [`SpectatorSession`]).
+        pass: SimulationPass,
+    },
+    /// Decoding and validating a portable checkpoint to replace the live host world.
+    CheckpointInstall,
+    /// Temporarily restoring `target_frame` to serialize a portable checkpoint, then restoring
+    /// the speculative live world back to `return_frame`.
+    ///
+    /// Hosts can distinguish temporary export restores from real simulation rollbacks so rollback
+    /// generation counters and presentation smoothing are not disturbed.
+    TemporaryCheckpointExport {
+        /// Settled checkpoint boundary temporarily restored for serialization.
+        target_frame: BeforeFrame,
+        /// Speculative live boundary restored before returning.
+        return_frame: BeforeFrame,
+    },
+}
+
+/// Committed outcome delivered to [`RollbackBackend::on_transaction_committed`] strictly after
+/// every fallible operation in the transaction succeeded and `reelback-core` published its
+/// snapshots, predictions, digests, and effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackCommit {
+    /// Replay reconciliation committed `[restore_frame, end_frame)` (`replayed_steps` steps).
+    Reconcile {
+        /// Historical frame restored.
+        restore_frame: BeforeFrame,
+        /// Exclusive live boundary reached after replay.
+        end_frame: BeforeFrame,
+        /// Number of deterministic replay steps executed (`end_frame - restore_frame`).
+        replayed_steps: u32,
+        /// True when a Mode B authoritative patch was applied at `restore_frame`.
+        has_authoritative_patch: bool,
+        /// Updated committed irreversible frontier after publishing, if any.
+        committed: Option<CompletedTick>,
+    },
+    /// Single-frame forward step committed (`stepped_frame -> stepped_frame + 1`).
+    LiveAdvance {
+        /// Pre-step frame just executed.
+        stepped_frame: BeforeFrame,
+        /// Simulation pass executed (`Live` for rollback sessions, `Replay` for [`SpectatorSession`]).
+        pass: SimulationPass,
+        /// Updated committed irreversible frontier after publishing, if any.
+        committed: Option<CompletedTick>,
+    },
+    /// Portable checkpoint committed at `frame`.
+    CheckpointInstalled {
+        /// Post-install pre-step boundary.
+        frame: BeforeFrame,
+        /// Active [`ChecksumBasis`] after install (`None` for standalone [`SpectatorSession`]).
+        basis: Option<ChecksumBasis>,
+        /// True when the checkpoint stayed on the previous timeline epoch.
+        same_timeline: bool,
+    },
+    /// Temporary restore/encode/restore completed and the live world is back at `return_frame`.
+    TemporaryCheckpointExport {
+        /// Settled checkpoint boundary serialized.
+        target_frame: BeforeFrame,
+        /// Speculative live boundary restored before returning.
+        return_frame: BeforeFrame,
+    },
+}
+
 /// Tier-2 Rollback simulation backend trait (ADR-0001, ADR-0004).
 ///
 /// Intentionally omits `Default`, `Clone`, `Serialize`, and `Send + Sync` so deterministic
@@ -471,6 +560,48 @@ pub trait RollbackBackend {
 
     /// Computes a deterministic 256-bit state digest (`BLAKE3`) at the current host boundary.
     fn state_digest(&self) -> Result<[u8; 32], Self::Error>;
+
+    /// Optional infallible lifecycle hook fired when a rollback, live-advance, checkpoint-install,
+    /// or temporary checkpoint-export transaction begins strictly after pre-plan rescue capture
+    /// succeeds.
+    ///
+    /// Every call is strictly paired with exactly one [`Self::on_transaction_committed`] or
+    /// [`Self::on_transaction_aborted`].
+    ///
+    /// **Determinism & snapshot discipline**: Implementations MUST NOT mutate deterministic
+    /// simulation state that contributes to [`Self::state_digest`]. Any side-channel observer
+    /// state (audio/VFX/forensics) mutated inside these hooks MUST be excluded from
+    /// [`Self::capture`] / [`Self::restore`] so transaction rollbacks or temporary export restores
+    /// do not overwrite hook state.
+    #[inline]
+    fn on_transaction_begin(&mut self, _txn: RollbackTransaction) {}
+
+    /// Optional infallible lifecycle hook fired strictly after a transaction succeeds and
+    /// `reelback-core` publishes its snapshots, predictions, digests, and effects.
+    ///
+    /// When a transaction also advances the irreversible committed frontier, this hook fires
+    /// strictly before [`Self::on_frontier_committed`]. Implementations MUST NOT mutate
+    /// deterministic simulation state that contributes to [`Self::state_digest`].
+    #[inline]
+    fn on_transaction_committed(&mut self, _commit: RollbackCommit) {}
+
+    /// Optional infallible lifecycle hook fired when an active transaction aborts, strictly after
+    /// off-ring rescue either restores pre-plan state (`RescuedToPrePlan`) or fails closed into
+    /// `Poisoned` (`WorldMutated`).
+    #[inline]
+    fn on_transaction_aborted(
+        &mut self,
+        _txn: RollbackTransaction,
+        _disposition: AbortDisposition,
+    ) {
+    }
+
+    /// Optional infallible lifecycle hook fired whenever the session's irreversible committed
+    /// frontier strictly advances (including on `ReconcileOutcome::UpToDate` and after a same-epoch
+    /// forward checkpoint install). Always fires strictly after [`Self::on_transaction_committed`]
+    /// when both occur in the same operation.
+    #[inline]
+    fn on_frontier_committed(&mut self, _committed: CompletedTick) {}
 }
 
 /// Outcome returned by a Tier-3 [`NonDestructiveReconcile`] operation.
@@ -566,15 +697,55 @@ pub trait DeterminismDiagnostics {
     fn parity_digest(&self) -> [u8; 32];
 }
 
-/// Compares local and remote stage digests for the same step, returning the earliest divergent `stage_id`.
+/// Compares local and remote stage digests for a common step, matching by `(step_index, stage_id)`
+/// across canonical stage ordinals `0..MAX_FORENSICS_STAGES` independent of slice ordering.
+///
+/// Returns the lowest `stage_id` where digests disagree, or where one side recorded that stage
+/// for the common step while the other omitted it (or recorded conflicting duplicates).
 #[must_use]
 pub fn first_divergent_stage(
     local: &[StageDigestEntry],
     remote: &[StageDigestEntry],
 ) -> Option<u8> {
-    for (l, r) in local.iter().zip(remote.iter()) {
-        if l.step_index == r.step_index && l.stage_id == r.stage_id && l.digest != r.digest {
-            return Some(l.stage_id);
+    let step = local.first()?.step_index;
+    if local.iter().any(|e| e.step_index != step)
+        || remote.is_empty()
+        || remote.iter().any(|e| e.step_index != step)
+    {
+        return None;
+    }
+    let mut l_slots: [Option<[u8; 32]>; MAX_FORENSICS_STAGES] = [None; MAX_FORENSICS_STAGES];
+    let mut r_slots: [Option<[u8; 32]>; MAX_FORENSICS_STAGES] = [None; MAX_FORENSICS_STAGES];
+    let mut l_dup_conflict = 0u16;
+    let mut r_dup_conflict = 0u16;
+    for e in local {
+        let idx = usize::from(e.stage_id);
+        if let Some(slot) = l_slots.get_mut(idx) {
+            if let Some(prev) = *slot
+                && prev != e.digest
+            {
+                l_dup_conflict |= 1u16 << u32::from(e.stage_id);
+            }
+            *slot = Some(e.digest);
+        }
+    }
+    for e in remote {
+        let idx = usize::from(e.stage_id);
+        if let Some(slot) = r_slots.get_mut(idx) {
+            if let Some(prev) = *slot
+                && prev != e.digest
+            {
+                r_dup_conflict |= 1u16 << u32::from(e.stage_id);
+            }
+            *slot = Some(e.digest);
+        }
+    }
+    for stage_id in 0..MAX_FORENSICS_STAGES {
+        let bit = 1u16 << (stage_id as u32);
+        let l = l_slots.get(stage_id).copied().flatten();
+        let r = r_slots.get(stage_id).copied().flatten();
+        if (l_dup_conflict & bit) != (r_dup_conflict & bit) || l != r {
+            return Some(stage_id as u8);
         }
     }
     None

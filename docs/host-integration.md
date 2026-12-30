@@ -225,9 +225,16 @@ host engine supports:
 | **Tier 2** | + `RollbackBackend` | Full transactional `DeterministicSession` (off-ring `pre_plan_rescue`, `AbortDisposition`, `Poisoned` fail-closed guard) | Jolt (`StateRecorder`), Box2D v3, Rapier, custom deterministic steppers |
 | **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match hot-join checkpoints (`BARYXWLD v1`), 6-stage desync bisection | First-party `reelback-baryx` (`baryx 0.6`, `BaryxAdapter` / `BaryxHost2d` / `BaryxHost3d`) or custom engines |
 
-- **Transactional rescue invariant**: `DeterministicSession::execute_reconcile` (and
-  `DeterministicSession::execute_advance`) captures an off-ring `pre_plan_rescue` snapshot before
-  mutating your host world. Always implement `RollbackBackend::capture` / `restore` to reuse
+- **Transactional rescue & balanced lifecycle hooks**: `DeterministicSession::execute_reconcile`,
+  `execute_advance`, `apply_portable_checkpoint`, `export_portable_checkpoint`, `AuthoritativeSession`,
+  and `SpectatorSession` capture an off-ring `pre_plan_rescue` snapshot before mutating your host
+  world and deliver strictly balanced `RollbackBackend::on_transaction_begin(RollbackTransaction)`
+  -> (`on_transaction_committed(RollbackCommit)` | `on_transaction_aborted(txn, disposition)`)
+  brackets plus monotonic `on_frontier_committed(CompletedTick)` notifications (strictly *after*
+  `on_transaction_committed`, and forwarded with read-only `&Dim::World` + `&mut E` on
+  `BaryxSimDriver`). Audio, VFX, and telemetry hosts can hook replay batches, half-success
+  `execute_advance` aborts, and `TemporaryCheckpointExport` restores directly without writing a
+  custom wrapper state machine. Always implement `RollbackBackend::capture` / `restore` to reuse
   pre-allocated snapshot slots (`recycle_slot`) so warm CoW physics captures and restores allocate
   zero heap bytes.
 - **Zero-wake sleeping stacks & `baryx 0.6` symmetry (Mode B)**: In Tier-3 reconciliation, classify
@@ -241,11 +248,19 @@ host engine supports:
   2D/3D `reserve_capacity_parity` and atomic `destroy_bodies_batch` quarantine reclamation, and pass
   `&Dim::World` into `PortableState<Dim>` so world-owned handles (such as `baryx_vehicle`'s
   `VehicleController3d::rebind`) rebind atomically inside `decode_checkpoint`.
-- **Periodic hashing** uses `RollbackConfig::digest_interval` of type `Option<NonZeroU32>`.
-  Set it to `None` to disable periodic hashing or `NonZeroU32::new(8)` to hash every eighth
-  settled frame. `SettledPrefixLog::locate_first_divergence` identifies the first divergent
-  *sampled* tick. For single-frame precision, replay the eight-tick window or set the interval
-  to `NonZeroU32::new(1)`.
+- **Periodic hashing, long-window rollups & online desync bisection**: `RollbackConfig::digest_interval`
+  (`Option<NonZeroU32>`) selects per-tick (`1`), sampled (`8`), or disabled (`None`) hashing.
+  Stepping through `*_diagnosed` entrypoints (`execute_advance_diagnosed`,
+  `advance_local_frame_diagnosed`, `poll_and_reconcile_diagnosed`) stores per-stage digests
+  transactionally in `SettledPrefixLog` and folds them into compact `Copy` long-window
+  `SettledRollupCheckpoint` snapshots (default stride `64`, capacity `1024`, covering 65,536 ticks)
+  with order-sensitive XOR stage accumulators for sub-millisecond `locate_rollup_divergence`
+  subsystem drilldown (append `current_rollup()` to cover the unaligned tail window). Inside
+  `ArenaRoom`, adjacent matched ticks prove `DesyncReport::first_divergent_tick` with zero extra
+  RTTs; when digest packets were dropped or sampled coarsely, `ArenaRoom` runs bounded 16-way
+  online bisection (even after `DesyncPolicy::Halt` / `TriggerResync`) and emits
+  `ArenaRoomEvent::DesyncLocalized` with exact `last_matched_tick`, `first_divergent_tick`, and
+  `first_divergent_stage`.
 
 ## Large Worlds, Interpolation & Teleport Hygiene
 

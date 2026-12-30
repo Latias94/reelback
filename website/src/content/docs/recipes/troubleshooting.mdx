@@ -41,29 +41,53 @@ inputs and app messages when `ClientRoomEvent::InGameConfirmed` changes the stag
 ## Pinpointing Mode A Desyncs Across Architectures
 
 1. Enable `RollbackConfig::digest_interval = NonZeroU32::new(1)` for exact single-frame coverage (or `8` for
-   sampled coverage every 8th tick) and pass `RemoteDigestSample` into
-   `DeterministicSession::verify_remote_digest`.
-2. Note that `verify_remote_digest` sets `DesyncReport::first_divergent_tick = None` until prefix
-   bisection runs: exchange the peer's settled `(tick, cumulative_prefix)` slice and call
-   `session.settled_log().locate_first_divergence(expected_basis, &remote_prefixes)` to locate the earliest
-   divergent sampled tick (with `digest_interval > 1`, replay that interval at `digest_interval = NonZeroU32::new(1)`
-   to isolate the exact frame).
-3. With Tier-3 `DeterminismDiagnostics` (`reelback-baryx`), supply `sample.stage_digests` to
-   `verify_remote_digest` to populate `DesyncReport::first_divergent_stage` and isolate which
-   physics pipeline stage diverged first.
+   sampled coverage every 8th tick) and step via `advance_local_frame_diagnosed` /
+   `execute_advance_diagnosed` when your backend implements Tier-3 `DeterminismDiagnostics` (`reelback-baryx`).
+2. Inside `ArenaRoom`, adjacent matched ticks prove `DesyncReport::first_divergent_tick` and
+   `last_matched_tick` with zero extra RTTs inside `ArenaRoomEvent::DesyncDetected`. When
+   intermediate digests were dropped or sampled coarsely, `ArenaRoom` automatically runs bounded
+   16-way online prefix & stage bisection on `Lane::UnreliableFast` (even after `DesyncPolicy::Halt`
+   or `TriggerResync`) and emits `ArenaRoomEvent::DesyncLocalized` with exact `last_matched_tick`,
+   `first_divergent_tick`, and `first_divergent_stage`.
+3. For standalone sessions or multi-minute matches (36,000+ ticks), `SettledPrefixLog` retains
+   compact `SettledRollupCheckpoint` snapshots (default stride `64`, capacity `1024`) with
+   order-sensitive per-stage XOR accumulators: exchange `iter_rollups()` (plus `current_rollup()`
+   for the active tail window) and call `locate_rollup_divergence` for sub-millisecond window +
+   subsystem attribution, or `locate_divergence` / `locate_first_divergence` for exact prefix
+   intervals.
 
 ```rust
-use reelback::core::{CompletedTick, SettledPrefixLog};
+use reelback::core::{CompletedTick, DivergenceInterval, SettledPrefixLog, StageDigestEntry};
 
 fn main() {
-    let mut log = SettledPrefixLog::new(16);
+    let mut log_a = SettledPrefixLog::new(16);
+    let mut log_b = SettledPrefixLog::new(16);
     let expected_basis = 7;
-    let tick = CompletedTick(8);
-    let local = log.record_settled(tick, [1; 32], expected_basis).unwrap();
-    let mut other = local.cumulative_prefix;
-    other[0] ^= 1;
-    let remote_prefixes = [(tick, other)];
-    assert_eq!(log.locate_first_divergence(expected_basis, &remote_prefixes), Some(tick));
-    assert_eq!(log.locate_first_divergence(expected_basis + 1, &remote_prefixes), None);
+    for raw in 0..10u64 {
+        let tick = CompletedTick(raw);
+        let stage_a = [StageDigestEntry { step_index: raw, stage_id: 2, digest: [raw as u8; 32] }];
+        let mut stage_b = stage_a;
+        let mut state_b = [raw as u8; 32];
+        if raw == 8 {
+            stage_b[0].digest[0] ^= 1;
+            state_b[0] ^= 1;
+        }
+        log_a.record_settled_with_stages(tick, [raw as u8; 32], expected_basis, Some(&stage_a));
+        log_b.record_settled_with_stages(tick, state_b, expected_basis, Some(&stage_b));
+    }
+    let remote_prefixes: Vec<_> = (0..10u64)
+        .filter_map(|t| log_b.prefix_at(CompletedTick(t)).map(|(_, p)| (CompletedTick(t), p)))
+        .collect();
+    assert_eq!(
+        log_a.locate_divergence(expected_basis, &remote_prefixes),
+        Some(DivergenceInterval {
+            last_matched_tick: Some(CompletedTick(7)),
+            first_divergent_tick: CompletedTick(8),
+        })
+    );
+    let mut rollups_b: Vec<_> = log_b.iter_rollups().copied().collect();
+    rollups_b.push(log_b.current_rollup().unwrap());
+    let rollup_div = log_a.locate_rollup_divergence(expected_basis, &rollups_b).unwrap();
+    assert_eq!(rollup_div.first_divergent_stage, Some(2));
 }
 ```
