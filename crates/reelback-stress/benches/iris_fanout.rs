@@ -451,28 +451,27 @@ impl BaryxSimDriver<Dim3d, ArenaExtra> for ArenaDriver {
 }
 
 impl RollbackState for ArenaExtra {
-    type Snapshot = Vec<u8>;
+    type Snapshot = baryx_character::CharacterSnapshot3d;
 
     fn capture_into(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
-        let buf = slot.get_or_insert_with(Vec::new);
-        buf.clear();
-        self.character.capture_state(buf);
+        self.character
+            .capture_snapshot(slot.get_or_insert_with(Default::default));
         Ok(())
     }
 
     fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), BaryxError> {
-        self.character.restore_state(snapshot)?;
+        self.character.restore_snapshot(snapshot)?;
         Ok(())
     }
 
     fn digest(&self) -> [u8; 32] {
-        [0; 32]
+        self.character.state_digest()
     }
 }
 
 impl PortableState<Dim3d> for ArenaExtra {
     fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
-        self.character.capture_state(out);
+        self.character.encode_binary_state(out);
         out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
         Ok(())
     }
@@ -493,7 +492,7 @@ impl PortableState<Dim3d> for ArenaExtra {
             .ok_or(BaryxError::MalformedCheckpointFrame)?;
         let rebound =
             VehicleController3d::rebind(world, id, baryx_vehicle::VehicleCallbacks3d::default())?;
-        self.character.restore_state(char_bytes)?;
+        self.character.decode_binary_state(char_bytes)?;
         self.vehicle = rebound;
         Ok(())
     }

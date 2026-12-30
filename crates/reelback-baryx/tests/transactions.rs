@@ -342,7 +342,7 @@ macro_rules! contracts {
 
             let mut h =
                 $host::with_extra($world::new(), PureDriver, PureExtra::default(), 1. / 60.);
-            h.set_determinism_log_enabled(true).unwrap();
+            h.set_determinism_log_enabled(true);
             let mut session =
                 DeterministicSession::new(RollbackConfig::new(2, 0, 8, 0), 0u8).unwrap();
             let pred = RepeatLastInputPredictor;
@@ -648,6 +648,30 @@ macro_rules! contracts {
             assert_eq!(h.extra().0, 0);
         }
         #[test]
+        fn reserved_body_capacity_is_enforced_symmetrically_and_aborts_stay_recoverable() {
+            let mut h = host();
+            h.reserve_capacity_parity(BaryxCapacityParity {
+                bodies: 1,
+                shapes: 4,
+                pairs: 8,
+                pages: 2,
+            })
+            .unwrap();
+            let k1 = EntityKey::new(NetworkEntityId::new(10).unwrap(), 0);
+            let k2 = EntityKey::new(NetworkEntityId::new(11).unwrap(), 0);
+            h.create_replicated_body(k1, $desc::dynamic_at($vec::ZERO))
+                .unwrap();
+            assert_eq!(
+                h.create_replicated_body(k2, $desc::dynamic_at($vec::X)),
+                Err(BaryxError::Physics(PhysicsError::CapacityExceeded))
+            );
+            // Normal transaction abort after failed creation remains recoverable (never RollbackRescueFailed).
+            assert_eq!(
+                h.shift_origin($vec::X * 2.),
+                Err(BaryxError::OriginShiftFailed)
+            );
+        }
+        #[test]
         fn capacity_parity_and_atomic_batch_reclaim_work_symmetrically() {
             let mut h = host();
             let parity = BaryxCapacityParity {
@@ -677,7 +701,7 @@ macro_rules! contracts {
         #[test]
         fn non_steps_preserve_restored_stage_digests() {
             let mut h = host();
-            h.set_determinism_log_enabled(true).unwrap();
+            h.set_determinism_log_enabled(true);
             h.create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
                 .unwrap();
             h.step(
@@ -811,7 +835,7 @@ macro_rules! contracts {
             h.extra_mut().0 = 255;
             h.encode_checkpoint(&mut bytes).unwrap();
             h.extra_mut().0 = 0;
-            h.set_determinism_log_enabled(true).unwrap();
+            h.set_determinism_log_enabled(true);
             for desc in [
                 $desc::static_at($vec::ZERO),
                 $desc::dynamic_at($vec::Y * 0.9),
@@ -887,9 +911,40 @@ mod dim2 {
         assert_eq!(h.world().events().quarantined.first().unwrap().body_id, id);
         assert_eq!(
             h.quarantine_entity(key(), CompletedTick(1)),
-            Err(BaryxError::Physics(PhysicsError::NonFinite))
+            Err(BaryxError::Physics(PhysicsError::InvalidParameter))
         );
         assert!(!h.quarantine().is_quarantined(key()));
+    }
+    #[cfg(feature = "character")]
+    #[test]
+    fn character_2d_rotation_deadband_matches_native_snap_threshold_at_1_ulp() {
+        use baryx_character::{CharacterSettings2d, CharacterVirtual2d};
+        let mut character =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO).unwrap();
+        let mut h = host();
+        let limit = f32::from_bits(0x3dcda3c1);
+        h.set_reconcile_policy(
+            ReconcilePolicy {
+                rotation_snap_threshold: limit,
+                ..Default::default()
+            },
+            0.,
+            limit,
+            0.,
+            true,
+        )
+        .unwrap();
+        let mut sample = target();
+        sample.rotation = [
+            0.,
+            0.,
+            f32::from_bits(0x3d4d8da5),
+            f32::from_bits(0x3f7fad6d),
+        ];
+        assert_eq!(
+            h.reconcile_character(&mut character, &sample),
+            Ok(NonDestructiveOutcome::RequiresHardRollback)
+        );
     }
     fn query(w: &World2d, hits: &mut Vec<baryx_2d::ShapeId>) {
         use baryx_2d::{Aabb2, QueryFilter2d};
@@ -900,7 +955,8 @@ mod dim2 {
             },
             QueryFilter2d::ALL,
             hits,
-        );
+        )
+        .unwrap();
     }
     contracts!(
         BaryxHost2d,
@@ -1014,7 +1070,7 @@ mod dim3 {
             let before = h.state_digest().unwrap();
             assert_eq!(
                 h.decode_checkpoint(&bytes),
-                Err(BaryxError::Physics(PhysicsError::InvalidParameter))
+                Err(BaryxError::Physics(PhysicsError::CapacityExceeded))
             );
             assert_eq!(h.state_digest().unwrap(), before);
             h.reserve_capacity_parity(BaryxCapacityParity { pairs: 2, ..parity })
@@ -1022,6 +1078,56 @@ mod dim3 {
             assert_eq!(h.decode_checkpoint(&bytes), Ok(tick));
             assert_eq!(h.world().stats().contact_pair_count, cached);
         }
+    }
+
+    #[test]
+    fn checkpoint_kinematic_boxes_overlapping_static_box_consume_pair_budget() {
+        let mut source = host();
+        let world = source.world_mut();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(4., 0.5, 4.)).unwrap(),
+                )),
+            )
+            .unwrap();
+        for x in [-1.5, 1.5] {
+            let id = world
+                .create_body(BodyDesc3d::kinematic_at(Vec3::new(x, 0.2, 0.)))
+                .unwrap();
+            world
+                .attach_shape(
+                    id,
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                )
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        let tick = source.encode_checkpoint(&mut bytes).unwrap();
+
+        let mut h = host();
+        let tight = BaryxCapacityParity {
+            bodies: 4,
+            shapes: 4,
+            pairs: 1,
+            pages: 2,
+        };
+        h.reserve_capacity_parity(tight).unwrap();
+        let before = h.state_digest().unwrap();
+        assert_eq!(
+            h.decode_checkpoint(&bytes),
+            Err(BaryxError::Physics(PhysicsError::CapacityExceeded))
+        );
+        assert_eq!(h.state_digest().unwrap(), before);
+
+        h.reserve_capacity_parity(BaryxCapacityParity { pairs: 2, ..tight })
+            .unwrap();
+        assert_eq!(h.decode_checkpoint(&bytes), Ok(tick));
+        h.world_mut().step(1. / 60.).unwrap();
     }
 
     #[test]
@@ -1156,13 +1262,30 @@ mod dim3 {
         sample.rotation = [0., 0., 0., 1.];
         sample.position[0] = 100_000.005;
         let mut before = Vec::new();
-        character.capture_state(&mut before);
+        character.encode_binary_state(&mut before);
         assert_eq!(
             h.reconcile_character(&mut character, &sample),
             Ok(NonDestructiveOutcome::RequiresHardRollback)
         );
         let mut after = Vec::new();
-        character.capture_state(&mut after);
+        character.encode_binary_state(&mut after);
+        assert_eq!(after, before);
+        // Standalone helper respects OverThresholdAction::RejectWithoutMutation natively too.
+        let reject_policy = ReconcilePolicy {
+            position_snap_threshold: 0.006,
+            on_exceed_threshold: baryx_3d::OverThresholdAction::RejectWithoutMutation,
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_character_3d(
+                &mut character,
+                Vec3::new(sample.position[0] as f32, 0., 0.),
+                Vec3::ZERO,
+                reject_policy,
+            ),
+            Ok(NonDestructiveOutcome::RequiresHardRollback)
+        );
+        character.encode_binary_state(&mut after);
         assert_eq!(after, before);
     }
 
@@ -1198,6 +1321,37 @@ mod dim3 {
             Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart { .. })
         ));
         assert_eq!(character.rotation(), q.normalize().canonical_hemisphere());
+    }
+
+    #[cfg(feature = "character")]
+    #[test]
+    fn character_3d_rotation_deadband_matches_native_snap_threshold_at_1_ulp() {
+        use baryx_3d::Quat;
+        use baryx_character::{CharacterSettings3d, CharacterVirtual3d};
+        let mut character =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::ZERO).unwrap();
+        character
+            .set_rotation(Quat::from_xyzw(0.5, 0.5, 0.5, 0.5))
+            .unwrap();
+        let mut h = host();
+        let limit = f32::from_bits(0x3dccce5d);
+        h.set_reconcile_policy(
+            ReconcilePolicy {
+                rotation_snap_threshold: limit,
+                ..Default::default()
+            },
+            0.,
+            limit,
+            0.,
+            true,
+        )
+        .unwrap();
+        let mut sample = target();
+        sample.rotation = [0x3f033e26, 0x3f08393e, 0x3ef8e0bc, 0x3eeee9b5].map(f32::from_bits);
+        assert_eq!(
+            h.reconcile_character(&mut character, &sample),
+            Ok(NonDestructiveOutcome::RequiresHardRollback)
+        );
     }
 
     #[cfg(feature = "vehicle")]
@@ -1286,6 +1440,115 @@ mod dim3 {
                 .unwrap();
         (h, vehicle)
     }
+    #[cfg(feature = "vehicle")]
+    #[test]
+    fn vehicle_reconcile_with_tolerance_and_atomic_sleep() {
+        use baryx_vehicle::{WheelCorrection3d, WheelReconcileTolerance};
+        let (mut h, mut vehicle) = registered_vehicle();
+        let pose = h.world().body_transform(vehicle.chassis()).unwrap();
+        let target = chassis_target(pose, Vec3::ZERO);
+        let base_wheels = [0, 1].map(|i| {
+            let w = vehicle.wheel_state(h.world(), i).unwrap();
+            WheelCorrection3d {
+                spin_angle: w.spin_angle,
+                angular_velocity: w.angular_velocity,
+                compression: w.compression,
+            }
+        });
+        let tol = WheelReconcileTolerance {
+            spin_angle: 0.05,
+            angular_velocity: 0.25,
+            compression: 0.02,
+        };
+        // Small wrapped spin/omega/compression jitter within tolerance skips with zero mutation.
+        let mut within = base_wheels;
+        within[0].spin_angle = core::f32::consts::TAU - 0.02;
+        within[0].angular_velocity = 0.2;
+        within[0].compression = 0.015;
+        let before = h.state_digest().unwrap();
+        assert_eq!(
+            h.reconcile_vehicle_with_tolerance(&mut vehicle, &target, &within, tol),
+            Ok(NonDestructiveOutcome::SkippedNoOp)
+        );
+        assert_eq!(h.state_digest().unwrap(), before);
+
+        // Delta beyond wheel tolerance applies cleanly.
+        let mut beyond = base_wheels;
+        beyond[1].compression = 0.08;
+        assert!(matches!(
+            h.reconcile_vehicle_with_tolerance(&mut vehicle, &target, &beyond, tol),
+            Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart { .. })
+        ));
+        assert!((vehicle.wheel_state(h.world(), 1).unwrap().compression - 0.08).abs() < 1e-6);
+
+        // Invalid negative or over-max compression is NEVER skipped even when tolerance is generous.
+        let mut bad = base_wheels;
+        bad[0].compression = -0.01;
+        assert!(
+            h.reconcile_vehicle_with_tolerance(&mut vehicle, &target, &bad, tol)
+                .is_err()
+        );
+        let huge_tol = WheelReconcileTolerance {
+            spin_angle: 10.0,
+            angular_velocity: 100.0,
+            compression: 2_000_000.0,
+        };
+        let mut over_max = base_wheels;
+        over_max[0].compression = 1_000_001.0;
+        assert!(
+            h.reconcile_vehicle_with_tolerance(&mut vehicle, &target, &over_max, huge_tol)
+                .is_err()
+        );
+
+        // Authoritative sleep stops wheels & sleeps chassis atomically when wheels are stationary,
+        // and rolls back atomically if spinning wheels veto sleep (both awake and already-sleeping).
+        let mut sleep_target = target;
+        sleep_target.authoritative_sleeping = true;
+        let mut spinning = base_wheels;
+        spinning[0].angular_velocity = 12.0;
+        let pre_veto = h.state_digest().unwrap();
+        assert!(
+            h.reconcile_vehicle_with_tolerance(
+                &mut vehicle,
+                &sleep_target,
+                &spinning,
+                WheelReconcileTolerance::ZERO,
+            )
+            .is_err()
+        );
+        assert_eq!(h.state_digest().unwrap(), pre_veto);
+        assert_eq!(h.world().is_body_awake(vehicle.chassis()), Some(true));
+
+        assert_eq!(
+            h.reconcile_vehicle_with_tolerance(
+                &mut vehicle,
+                &sleep_target,
+                &base_wheels,
+                WheelReconcileTolerance::ZERO,
+            ),
+            Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body: false })
+        );
+        assert_eq!(h.world().is_body_awake(vehicle.chassis()), Some(false));
+
+        // Even when the chassis is ALREADY sleeping, spinning wheels cannot bypass sleep veto!
+        let asleep_digest = h.state_digest().unwrap();
+        assert!(
+            h.reconcile_vehicle_with_tolerance(
+                &mut vehicle,
+                &sleep_target,
+                &spinning,
+                WheelReconcileTolerance::ZERO,
+            )
+            .is_err()
+        );
+        assert_eq!(h.state_digest().unwrap(), asleep_digest);
+        assert_eq!(h.world().is_body_awake(vehicle.chassis()), Some(false));
+        assert_eq!(
+            vehicle.wheel_state(h.world(), 0).unwrap().angular_velocity,
+            0.0
+        );
+    }
+
     #[cfg(feature = "vehicle")]
     #[test]
     fn vehicle_skips_disabled_quarantined_and_static_chassis_without_mutation() {

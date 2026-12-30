@@ -170,8 +170,8 @@ pub struct BaryxCapacityParity {
     pub bodies: usize,
     /// Reserved live shape capacity.
     pub shapes: usize,
-    /// Reserved broadphase pair capacity. Import checks cached contacts and current
-    /// awake AABB overlaps separately. Baryx 0.5 builds speculative pairs only on step.
+    /// Reserved broadphase pair capacity. Import validates both cached contacts and awake
+    /// broadphase candidate pairs natively via Baryx's `validate_rollback_capacity`.
     pub pairs: usize,
     /// Reserved sleeping/CoW page capacity.
     pub pages: usize,

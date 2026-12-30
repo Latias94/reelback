@@ -1,5 +1,8 @@
 //! Rollback, portable checkpoints and reconciliation shared by both local worlds.
-use crate::engine::{BaryxDim, BodyType, Engine, ReconcileOutcome, ReconcilePolicy};
+use crate::engine::{
+    BaryxDim, BodyType, Engine, OverThresholdAction, ReconcileOutcome, ReconcilePolicy,
+    TransactionError,
+};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use baryx_foundation::binary::BinaryLimits;
 use baryx_foundation::{error::PhysicsError, id::BodyId};
@@ -11,8 +14,8 @@ use reelback_core::{
 use verim::fp_guard::DeterministicFpGuard;
 
 use crate::metadata::{
-    Deadbands, Metadata, TxError, compose_state_digest, finish_reconcile, validate_bindings,
-    verify_step_index, verim_parity_digest,
+    Deadbands, Metadata, compose_state_digest, validate_bindings, verify_step_index,
+    verim_parity_digest,
 };
 use crate::origin::{
     BaryxCapacityParity, BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, EnvelopeEncodeInputs,
@@ -91,27 +94,30 @@ impl<Delta> OriginShiftable<Delta> for () {
     }
 }
 
-pub(crate) fn run_world_tx<Dim: BaryxDim, T, E: From<PhysicsError>>(
+pub(crate) fn run_world_tx<Dim: BaryxDim, T>(
     world: &mut Dim::World,
+    scratch: &mut Dim::TxScratch,
     parity: Option<BaryxCapacityParity>,
-    run: impl FnOnce(&mut Dim::World) -> Result<T, E>,
-) -> Result<T, TxError<E>> {
-    let result = world.transaction(|world| {
-        let value = run(world).map_err(TxError::Op)?;
-        // Reapply the local budget before publishing a replacement world. A failed
-        // reservation must still be able to roll back the entire operation.
-        world
-            .reserve_rollback_capacity(parity)
-            .map_err(|e| TxError::Op(e.into()))?;
+    run: impl FnOnce(&mut Dim::World) -> Result<T, BaryxError>,
+) -> Result<T, BaryxError> {
+    let result = world.transaction(scratch, |world| {
+        let value = run(world)?;
+        // Reapply the local budget before publishing so replacing worlds keep their parity cap
+        // and single-page CoW pools stay replenished when external ring snapshots pin pages.
+        world.reserve_rollback_capacity(parity)?;
         Ok(value)
     });
-    // Ensure local rollback reservations remain active even if the transaction aborted.
-    if result.is_err() {
-        world
-            .reserve_rollback_capacity(parity)
-            .map_err(TxError::Rescue)?;
+    match result {
+        Ok(value) => Ok(value),
+        Err(TransactionError::Operation(cause)) => {
+            // Ensure local rollback reservations remain active even if the transaction aborted.
+            world
+                .reserve_rollback_capacity(parity)
+                .map_err(|_| BaryxError::RollbackRescueFailed)?;
+            Err(cause)
+        }
+        Err(TransactionError::RescueFailed { .. }) => Err(BaryxError::RollbackRescueFailed),
     }
-    result
 }
 
 pub(crate) fn validate_kinematics(target: &ReconcileKinematics) -> Result<(), BaryxError> {
@@ -146,13 +152,14 @@ fn capture_extra<E: RollbackState>(
 // even if the engine failed to restore its own snapshot.
 fn run_composite_tx<Dim: BaryxDim, E: RollbackState>(
     world: &mut Dim::World,
+    scratch: &mut Dim::TxScratch,
     parity: Option<BaryxCapacityParity>,
     extra: &mut E,
     run: impl FnOnce(&mut Dim::World, &mut E) -> Result<(), BaryxError>,
 ) -> Result<(), BaryxError> {
     let mut before = None;
     let result = capture_extra(extra, &mut before).and_then(|()| {
-        let result = run_world_tx::<Dim, _, _>(world, parity, |world| run(world, extra));
+        let result = run_world_tx::<Dim, _>(world, scratch, parity, |world| run(world, extra));
         if result.is_err()
             && let Some(snapshot) = &before
         {
@@ -160,7 +167,7 @@ fn run_composite_tx<Dim: BaryxDim, E: RollbackState>(
                 .restore(snapshot)
                 .map_err(|_| BaryxError::RollbackRescueFailed)?;
         }
-        result.map_err(BaryxError::from)
+        result
     });
     if before.is_some() {
         extra.recycle_slot(&mut before);
@@ -308,6 +315,7 @@ pub struct BaryxAdapter<Dim: BaryxDim> {
     max_envelope_bytes: usize,
     reconcile_policy: ReconcilePolicy,
     recycled_pool: Vec<(Dim::WorldSnapshot, Vec<StageDigestEntry>)>,
+    tx_scratch: Dim::TxScratch,
 }
 
 impl<Dim: BaryxDim> BaryxAdapter<Dim> {
@@ -323,8 +331,12 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
             deadbands: Deadbands::default(),
             binary_limits: BinaryLimits::default(),
             max_envelope_bytes: DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES,
-            reconcile_policy: ReconcilePolicy::default(),
+            reconcile_policy: ReconcilePolicy {
+                on_exceed_threshold: OverThresholdAction::RejectWithoutMutation,
+                ..ReconcilePolicy::default()
+            },
             recycled_pool: Vec::new(),
+            tx_scratch: Dim::TxScratch::default(),
         }
     }
 
@@ -401,13 +413,10 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         Ok(())
     }
 
-    /// Enables or disables `baryx` 6-stage `DeterminismLog` capture.
-    pub fn set_determinism_log_enabled(
-        &mut self,
-        world: &mut Dim::World,
-        enabled: bool,
-    ) -> Result<(), BaryxError> {
-        Ok(world.set_log(enabled)?)
+    /// Enables or disables `baryx` 6-stage `DeterminismLog` capture in O(1) without re-validating
+    /// `SolverConfig`.
+    pub fn set_determinism_log_enabled(&mut self, world: &mut Dim::World, enabled: bool) {
+        world.set_log(enabled);
     }
 
     /// Returns the currently active `baryx` non-destructive [`ReconcilePolicy`].
@@ -415,8 +424,9 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         self.reconcile_policy
     }
 
-    // Use identical eligibility, deadband, wake and transaction rules for rigid bodies
-    // and registered vehicle chassis. Wheel state participates in the world transaction.
+    // Use identical eligibility, deadband, sleep and over-threshold rules for rigid bodies
+    // and registered vehicle chassis. Baryx 0.7 enforces RejectWithoutMutation with zero
+    // mutation and zero snapshot capture.
     pub(crate) fn reconcile_body(
         &self,
         world: &mut Dim::World,
@@ -427,6 +437,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
             &mut Dim::World,
             crate::engine::Correction<Dim>,
             ReconcilePolicy,
+            Option<bool>,
         ) -> Result<ReconcileOutcome, PhysicsError>,
     ) -> Result<NonDestructiveOutcome, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
@@ -451,63 +462,32 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         if let Some(outcome) = self.preflight(&correction, sleep_matches && auxiliary_matches) {
             return Ok(outcome);
         }
-        let db = &self.deadbands;
-        // Apply small velocities even when an authoritative wake breaks sleep.
-        let mut step_policy = self.reconcile_policy;
-        if is_dynamic && !was_awake && !target.authoritative_sleeping {
-            step_policy.preserve_sleep = false;
+        let outcome = apply(
+            world,
+            correction,
+            self.reconcile_policy,
+            is_dynamic.then_some(target.authoritative_sleeping),
+        )?;
+        if matches!(
+            outcome,
+            ReconcileOutcome::SoftReconciled | ReconcileOutcome::Teleported
+        ) {
+            // World state has already been mutated; a query-publication failure leaves the world
+            // mutated with stale queries, so fail closed instead of surfacing a recoverable error.
+            world
+                .sync_queries()
+                .map_err(|_| BaryxError::RollbackRescueFailed)?;
         }
-
-        let result = run_world_tx::<Dim, _, _>(world, self.reserved_parity, |world| {
-            let outcome = apply(world, correction, step_policy)?;
-            // Baryx normalizes again, which can move a rotation across the threshold.
-            db.check_outcome(outcome)?;
-            let sleep_changed =
-                is_dynamic && world.is_body_awake(id) == Some(target.authoritative_sleeping);
-            if sleep_changed {
-                world.set_body_sleeping(id, target.authoritative_sleeping)?;
-            }
-            if matches!(outcome, ReconcileOutcome::Skipped) && !sleep_changed {
-                return Ok(NonDestructiveOutcome::SkippedNoOp);
-            }
-            world.sync_queries()?;
-            Ok(match outcome {
-                ReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
-                _ => NonDestructiveOutcome::ReconciledPreservingWarmStart {
-                    woke_body: !was_awake && world.is_body_awake(id) == Some(true),
-                },
-            })
-        });
-        finish_reconcile(result)
+        let woke_body = !was_awake && world.is_body_awake(id) == Some(true);
+        Ok(map_reconcile_outcome(outcome, woke_body))
     }
 
-    // Preflight uses the original f64 target. CharacterVirtual 0.5 checks
-    // the narrowed pose instead. Back up only if that check can teleport,
-    // keeping ordinary soft updates allocation-free and the adapter Sync.
-    #[cfg(feature = "character")]
-    pub(crate) fn apply_character<C>(
-        &self,
-        character: &mut C,
-        local_pos_sq: f64,
-        angle: f32,
-        capture: impl FnOnce(&C, &mut Vec<u8>),
-        apply: impl FnOnce(&mut C) -> Result<ReconcileOutcome, PhysicsError>,
-        restore: impl FnOnce(&mut C, &[u8]) -> Result<(), PhysicsError>,
-    ) -> Result<NonDestructiveOutcome, BaryxError> {
-        let backup = (self.deadbands.escalate
-            && !self.reconcile_policy.allows_soft(local_pos_sq, angle))
-        .then(|| {
-            let mut bytes = Vec::new();
-            capture(character, &mut bytes);
-            bytes
-        });
-        let outcome = apply(character)?;
-        if self.deadbands.check_outcome(outcome).is_err() {
-            let bytes = backup.ok_or(BaryxError::RollbackRescueFailed)?;
-            restore(character, &bytes).map_err(|_| BaryxError::RollbackRescueFailed)?;
-            return Ok(NonDestructiveOutcome::RequiresHardRollback);
-        }
-        Ok(map_reconcile_outcome(outcome, false))
+    pub(crate) fn in_deadband(&self, c: &crate::engine::Correction<Dim>) -> bool {
+        let db = &self.deadbands;
+        c.pos_sq <= db.pos_sq
+            && c.angle <= db.thresholds.deadband_rot_rad
+            && c.vel_sq <= db.vel_sq
+            && c.ang_vel_sq <= db.ang_vel_sq
     }
 
     pub(crate) fn preflight(
@@ -515,16 +495,14 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         c: &crate::engine::Correction<Dim>,
         other_state_matches: bool,
     ) -> Option<NonDestructiveOutcome> {
-        let db = &self.deadbands;
-        if other_state_matches
-            && c.pos_sq <= db.pos_sq
-            && c.angle <= db.thresholds.deadband_rot_rad
-            && c.vel_sq <= db.vel_sq
-            && c.ang_vel_sq <= db.ang_vel_sq
-        {
+        if other_state_matches && self.in_deadband(c) {
             return Some(NonDestructiveOutcome::SkippedNoOp);
         }
-        if db.escalate && !self.reconcile_policy.allows_soft(c.pos_sq, c.angle) {
+        // Classify global f64 position before narrowing to f32; Baryx enforces post-narrowing
+        // position and exact rotation thresholds with zero mutation under RejectWithoutMutation.
+        if self.reconcile_policy.on_exceed_threshold == OverThresholdAction::RejectWithoutMutation
+            && !self.reconcile_policy.allows_soft(c.pos_sq, 0.0)
+        {
             return Some(NonDestructiveOutcome::RequiresHardRollback);
         }
         None
@@ -544,40 +522,40 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
     ///
     /// Sets both linear and angular velocity deadbands to `deadband_vel_mps` (use
     /// [`Self::set_deadband_ang_vel_rad_s`] afterwards if angular deadband should differ).
+    /// Synchronizes `policy.on_exceed_threshold` with `escalate_teleport_to_hard_rollback`.
     pub fn set_reconcile_policy(
         &mut self,
-        policy: ReconcilePolicy,
+        mut policy: ReconcilePolicy,
         deadband_pos_m: f32,
         deadband_rot_rad: f32,
         deadband_vel_mps: f32,
         escalate_teleport_to_hard_rollback: bool,
     ) -> Result<(), BaryxError> {
         policy.validate()?;
-        self.deadbands.update(
-            ReconcileThresholds {
-                deadband_pos_m,
-                deadband_rot_rad,
-                deadband_vel_mps,
-                deadband_ang_vel_rad_s: deadband_vel_mps,
-                hard_rollback_pos_m: policy.position_snap_threshold,
-                hard_rollback_rot_rad: policy.rotation_snap_threshold,
-                supports_non_destructive: policy.preserve_warm_start,
-            },
-            escalate_teleport_to_hard_rollback,
-        )?;
+        policy.on_exceed_threshold = if escalate_teleport_to_hard_rollback {
+            OverThresholdAction::RejectWithoutMutation
+        } else {
+            OverThresholdAction::Teleport
+        };
+        self.deadbands.update(ReconcileThresholds {
+            deadband_pos_m,
+            deadband_rot_rad,
+            deadband_vel_mps,
+            deadband_ang_vel_rad_s: deadband_vel_mps,
+            hard_rollback_pos_m: policy.position_snap_threshold,
+            hard_rollback_rot_rad: policy.rotation_snap_threshold,
+            supports_non_destructive: policy.preserve_warm_start,
+        })?;
         self.reconcile_policy = policy;
         Ok(())
     }
 
     /// Overrides the angular velocity deadband (rad/s) independently of linear velocity deadband.
     pub fn set_deadband_ang_vel_rad_s(&mut self, rad_s: f32) -> Result<(), BaryxError> {
-        self.deadbands.update(
-            ReconcileThresholds {
-                deadband_ang_vel_rad_s: rad_s,
-                ..self.deadbands.thresholds
-            },
-            self.deadbands.escalate,
-        )
+        self.deadbands.update(ReconcileThresholds {
+            deadband_ang_vel_rad_s: rad_s,
+            ..self.deadbands.thresholds
+        })
     }
 
     /// Configures defensive `BinaryLimits` enforced when decoding `BARYXWLD v1` checkpoints.
@@ -610,8 +588,9 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         self.recycled_pool.len()
     }
 
-    /// Creates a body in `Dim::World` while enforcing unique `EntityKey` binding and canonical
-    /// `user_data = entity.network_id.get()` so `ExactInternal` digests match across peers (ADR-0001).
+    /// Creates a body in `Dim::World` while enforcing unique `EntityKey` binding, reserved
+    /// hard body capacity symmetry across 2D/3D, and canonical `user_data = entity.network_id.get()`
+    /// so `ExactInternal` digests match across peers (ADR-0001).
     pub fn create_replicated_body(
         &mut self,
         world: &mut Dim::World,
@@ -620,6 +599,11 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
     ) -> Result<BodyId, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         self.meta.ensure_unbound(entity)?;
+        if let Some(p) = self.reserved_parity
+            && world.body_count() >= p.bodies
+        {
+            return Err(PhysicsError::CapacityExceeded.into());
+        }
         let id = world.create(desc, entity.network_id.get())?;
         self.meta.bind(entity, id);
         self.invalidate_bindings();
@@ -675,7 +659,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         let _guard = DeterministicFpGuard::enter();
         let id = self.meta.active_body(entity)?;
         self.check_live(world, id)?;
-        run_world_tx::<Dim, _, BaryxError>(world, self.reserved_parity, |world| {
+        run_world_tx::<Dim, _>(world, &mut self.tx_scratch, self.reserved_parity, |world| {
             world.destroy_body(id)?;
             Ok(world.sync_queries()?)
         })?;
@@ -710,7 +694,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         self.entities().get(&entity).copied()
     }
 
-    fn is_body_quarantined(&self, id: BodyId) -> bool {
+    pub(crate) fn is_body_quarantined(&self, id: BodyId) -> bool {
         self.meta
             .bindings
             .reverse
@@ -767,15 +751,11 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         id: BodyId,
         enabled: bool,
     ) -> Result<(), BaryxError> {
-        Ok(run_world_tx::<Dim, _, BaryxError>(
-            world,
-            self.reserved_parity,
-            |world| {
-                world.set_body_enabled(id, enabled)?;
-                world.sync_queries()?;
-                Ok(())
-            },
-        )?)
+        run_world_tx::<Dim, _>(world, &mut self.tx_scratch, self.reserved_parity, |world| {
+            world.set_body_enabled(id, enabled)?;
+            world.sync_queries()?;
+            Ok(())
+        })
     }
 
     /// Destroy eligible bindings atomically via `destroy_bodies_batch` after validating all handles.
@@ -796,7 +776,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
             self.check_live(world, id)?;
             bodies.push(id);
         }
-        run_world_tx::<Dim, _, BaryxError>(world, self.reserved_parity, |world| {
+        run_world_tx::<Dim, _>(world, &mut self.tx_scratch, self.reserved_parity, |world| {
             world.destroy_bodies_batch(&bodies)?;
             Ok(world.sync_queries()?)
         })?;
@@ -826,17 +806,23 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         }
         let next_origin = self.meta.origin.prepare_shift(delta_f64)?;
 
-        run_composite_tx::<Dim, _>(world, self.reserved_parity, extra, |world, extra| {
-            world
-                .shift_origin(delta)
-                .map_err(|_| BaryxError::OriginShiftFailed)?;
-            extra
-                .shift_origin(delta)
-                .map_err(|_| BaryxError::OriginShiftFailed)?;
-            world
-                .sync_queries()
-                .map_err(|_| BaryxError::OriginShiftFailed)
-        })?;
+        run_composite_tx::<Dim, _>(
+            world,
+            &mut self.tx_scratch,
+            self.reserved_parity,
+            extra,
+            |world, extra| {
+                world
+                    .shift_origin(delta)
+                    .map_err(|_| BaryxError::OriginShiftFailed)?;
+                extra
+                    .shift_origin(delta)
+                    .map_err(|_| BaryxError::OriginShiftFailed)?;
+                world
+                    .sync_queries()
+                    .map_err(|_| BaryxError::OriginShiftFailed)
+            },
+        )?;
         self.meta.origin = next_origin;
         Ok(next_origin.epoch())
     }
@@ -984,10 +970,11 @@ impl<Dim: BaryxDim, D, E> BaryxHost<Dim, D, E> {
         self.adapter
             .reserve_capacity_parity(&mut self.world, parity)
     }
-    /// Enables or disables `baryx` 6-stage `DeterminismLog` capture.
-    pub fn set_determinism_log_enabled(&mut self, enabled: bool) -> Result<(), BaryxError> {
+    /// Enables or disables `baryx` 6-stage `DeterminismLog` capture in O(1) without re-validating
+    /// `SolverConfig`.
+    pub fn set_determinism_log_enabled(&mut self, enabled: bool) {
         self.adapter
-            .set_determinism_log_enabled(&mut self.world, enabled)
+            .set_determinism_log_enabled(&mut self.world, enabled);
     }
     /// Returns the currently active `baryx` non-destructive [`ReconcilePolicy`].
     pub const fn reconcile_policy(&self) -> ReconcilePolicy {
@@ -1307,10 +1294,15 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveR
         target: &ReconcileKinematics,
     ) -> Result<NonDestructiveOutcome, Self::Error> {
         let id = self.adapter.meta.body(entity)?;
-        self.adapter
-            .reconcile_body(self.world, id, target, true, |world, correction, policy| {
-                world.reconcile(id, correction, policy)
-            })
+        self.adapter.reconcile_body(
+            self.world,
+            id,
+            target,
+            true,
+            |world, correction, policy, authoritative_sleeping| {
+                world.reconcile(id, correction, policy, authoritative_sleeping)
+            },
+        )
     }
 }
 
@@ -1328,17 +1320,23 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState<Dim>> PortableCh
         let registry = constraint_registry::<Dim, _, _>(self.driver, self.extra)?;
         let limits = self.adapter.binary_limits;
         let parity = self.adapter.reserved_parity;
-        run_composite_tx::<Dim, _>(self.world, parity, self.extra, |world, extra| {
-            world.decode(decoded.world_bytes, &registry, limits)?;
-            validate_bindings(&decoded.entities, &decoded.quarantine, |id| {
-                (world.is_body_enabled(id), world.body_user_data(id))
-            })
-            .map_err(|_| BaryxError::MalformedCheckpointFrame)?;
-            world.sync_queries()?;
-            Dim::validate_checkpoint_capacity(world, parity)?;
-            world.reserve_rollback_capacity(parity)?;
-            extra.decode_portable(world, decoded.extra_bytes)
-        })?;
+        run_composite_tx::<Dim, _>(
+            self.world,
+            &mut self.adapter.tx_scratch,
+            parity,
+            self.extra,
+            |world, extra| {
+                world.decode(decoded.world_bytes, &registry, limits)?;
+                validate_bindings(&decoded.entities, &decoded.quarantine, |id| {
+                    (world.is_body_enabled(id), world.body_user_data(id))
+                })
+                .map_err(|_| BaryxError::MalformedCheckpointFrame)?;
+                world.sync_queries()?;
+                world.validate_rollback_capacity(parity)?;
+                world.reserve_rollback_capacity(parity)?;
+                extra.decode_portable(world, decoded.extra_bytes)
+            },
+        )?;
         self.adapter.meta.commit_decoded_envelope(decoded);
         self.adapter.invalidate_bindings();
         self.world.stages(&mut self.adapter.meta.cached_stages);
@@ -1425,7 +1423,6 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState<Dim>> PortableCh
         self.as_backend_ref().decode_checkpoint(bytes)
     }
 }
-#[cfg(feature = "character")]
 pub(crate) fn map_reconcile_outcome(
     outcome: ReconcileOutcome,
     woke_body: bool,
@@ -1436,5 +1433,6 @@ pub(crate) fn map_reconcile_outcome(
             NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body }
         }
         ReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
+        ReconcileOutcome::ExceededThreshold => NonDestructiveOutcome::RequiresHardRollback,
     }
 }

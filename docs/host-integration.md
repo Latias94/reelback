@@ -223,7 +223,7 @@ host engine supports:
 | --- | --- | --- | --- |
 | **Tier 1** | `ReplicateShadow` | Mode B `PredictiveInterpolate`, `ShadowTable` bit-packing, Mode C shared relay | Any ECS, SlotMap, scene graph, kinematic-only server, or custom gameplay runtime |
 | **Tier 2** | + `RollbackBackend` | Full transactional `DeterministicSession` (off-ring `pre_plan_rescue`, `AbortDisposition`, `Poisoned` fail-closed guard) | Jolt (`StateRecorder`), Box2D v3, Rapier, custom deterministic steppers |
-| **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match hot-join checkpoints (`BARYXWLD v1`), 6-stage desync bisection | First-party `reelback-baryx` (`baryx 0.6`, `BaryxAdapter` / `BaryxHost2d` / `BaryxHost3d`) or custom engines |
+| **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match hot-join checkpoints (`BARYXWLD v1`), 6-stage desync bisection | First-party `reelback-baryx` (`baryx 0.7`, `BaryxAdapter` / `BaryxHost2d` / `BaryxHost3d`) or custom engines |
 
 - **Transactional rescue, external lifecycle hooks & speculative effects**: `DeterministicSession::execute_reconcile`,
   `execute_advance`, `apply_portable_checkpoint`, `export_portable_checkpoint`, `AuthoritativeSession`,
@@ -242,17 +242,22 @@ host engine supports:
   implement `RollbackBackend::capture`
   / `restore` to reuse pre-allocated snapshot slots (`recycle_slot`) so warm CoW physics captures
   and restores allocate zero heap bytes.
-- **Zero-wake sleeping stacks & `baryx 0.6` symmetry (Mode B)**: In Tier-3 reconciliation, classify
+- **Zero-wake sleeping stacks & `baryx 0.7` symmetry (Mode B)**: In Tier-3 reconciliation, classify
   divergence via `classify_reconcile_zone(&ReconcileSample { .. }, &host.reconcile_thresholds())`
   before touching physics bodies. `ReconcileThresholds::default()` matches
   `baryx::ReconcilePolicy::default()` (`0.1 m` / `0.1 rad`, zero dead zone), includes
   angular-velocity deadband (`0.02 rad/s`), and never returns `ReconcileZone::SkipNoOp` when
   `authoritative_sleeping != local_sleeping`. `BaryxAdapter<Dim>` / `BaryxHost2d` / `BaryxHost3d`
+  use native `OverThresholdAction::RejectWithoutMutation`, `reconcile_body_state_with_sleep`,
+  `reconcile_vehicle_with_tolerance`, `validate_rollback_capacity`, O(1)
+  `set_determinism_log_enabled`, and reusable `SyncTransactionScratch` (`TransactionError`),
   fold `adapter_metadata_digest()` into `RollbackBackend::state_digest()` (exposing raw physics via
   `world_state_digest()`), validate strict `+1` `step_index` progression per tick, support symmetric
   2D/3D `reserve_capacity_parity` and atomic `destroy_bodies_batch` quarantine reclamation, and pass
   `&Dim::World` into `PortableState<Dim>` so world-owned handles (such as `baryx_vehicle`'s
-  `VehicleController3d::rebind`) rebind atomically inside `decode_checkpoint`.
+  `VehicleController3d::rebind`) rebind atomically inside `decode_checkpoint`. For virtual
+  characters, pair typed zero-allocation `CharacterSnapshot2d`/`CharacterSnapshot3d` in
+  `RollbackState` with `encode_binary_state`/`decode_binary_state` in `PortableState`.
 - **Periodic hashing, long-window rollups & online desync bisection**: `RollbackConfig::digest_interval`
   (`Option<NonZeroU32>`) selects per-tick (`1`), sampled (`8`), or disabled (`None`) hashing.
   Inside `RollbackBackend::step`, check `ctx.wants_stage_digests()` and push subsystem hashes via

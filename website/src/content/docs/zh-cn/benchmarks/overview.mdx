@@ -52,7 +52,7 @@ description: 复现带宽、服务端帧预算、队头阻塞、跨平台一致�
 
 ### 4. 跨平台一致性与网络测试
 
-- Windows x86_64、macOS ARM64 和 Node.js V8 Wasm32 在 `baryx 0.6.0` + `verim 0.4.2` 上执行 180 tick 三维物理模拟，期间强制回滚 6 帧，并在第 90 个 tick 通过 `BARYXWLD v1` 中途加入与原子载具重绑。三端 BLAKE3 摘要逐位一致。
+- Windows x86_64、macOS ARM64 和 Node.js V8 Wasm32 在 `baryx 0.7.0` + `verim 0.4.3` 上执行 180 tick 三维物理模拟，期间强制回滚 6 帧，并在第 90 个 tick 通过 `BARYXWLD v1` 中途加入与原子载具重绑。三端 BLAKE3 摘要逐位一致。
 - Wasm32 的 64 实体解码预算为每 tick 2.00 ms，演示包 gzip 体积预算为 192 KiB。
 - 无头 Chromium 在无需 COOP/COEP 的独立 Worker 中验证原生 WT 六通道回显、证书引导、WT 和 WS 连接后的 `AuthRejected` 停机、WT 不可达时回退到 WS、标签页可见性重同步以及 32 KiB 大块数据回显（19/19 通过）。
 - `udp_net_stress` 在 150 ms RTT、2 Mbit/s 限速下并发传输 256 KiB 数据与 60 Hz 快速消息。快速通道交付率为 95.2%，最多连续丢 1 包，排队延迟 15.6 ms，有序消息 64/64 按序到达。

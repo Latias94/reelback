@@ -956,28 +956,23 @@ mod tests_3d_extensions {
         }
     }
     impl reelback_baryx::RollbackState for ArenaState {
-        type Snapshot = Vec<u8>;
+        type Snapshot = baryx_character::CharacterSnapshot3d;
         fn capture_into(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
             self.character
-                .capture_state(slot.get_or_insert_with(Vec::new));
+                .capture_snapshot(slot.get_or_insert_with(Default::default));
             Ok(())
         }
         fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), BaryxError> {
-            self.character.restore_state(snapshot)?;
+            self.character.restore_snapshot(snapshot)?;
             Ok(())
         }
         fn digest(&self) -> [u8; 32] {
-            let mut raw = Vec::new();
-            self.character.capture_state(&mut raw);
-            let mut h = blake3::Hasher::new();
-            h.update(b"arena.char_full.v1");
-            h.update(&raw);
-            *h.finalize().as_bytes()
+            self.character.state_digest()
         }
     }
     impl reelback_baryx::PortableState<Dim3d> for ArenaState {
         fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
-            self.character.capture_state(out);
+            self.character.encode_binary_state(out);
             out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
             Ok(())
         }
@@ -1001,34 +996,36 @@ mod tests_3d_extensions {
                 id,
                 baryx_vehicle::VehicleCallbacks3d::default(),
             )?;
-            self.character.restore_state(char_bytes)?;
+            self.character.decode_binary_state(char_bytes)?;
             self.vehicle = rebound;
             Ok(())
         }
     }
 
     #[test]
-    fn warm_character_capture_keeps_the_existing_allocation() {
+    fn warm_character_capture_reuses_typed_snapshot_slot() {
         let mut world = World3d::new();
         let key = EntityKey::new(NetworkEntityId::new(17).unwrap(), 0);
         let (state, _) = ArenaState::setup(&mut world, key);
         let mut host = BaryxHost3d::with_extra(world, ArenaStep, state, 1. / 60.);
         let mut slot = None;
         host.capture(&mut slot).unwrap();
-        let original = slot.as_ref().unwrap().extra().unwrap();
-        let allocation = (original.as_ptr(), original.capacity());
+        let first_digest = host.state_digest().unwrap();
         for velocity in [Vec3::X, Vec3::Y, Vec3::ZERO] {
             host.extra_mut()
                 .character
                 .set_relative_velocity(velocity)
                 .unwrap();
+            let expected_digest = host.state_digest().unwrap();
             host.as_backend_ref().capture(&mut slot).unwrap();
-            let bytes = slot.as_ref().unwrap().extra().unwrap();
-            assert_eq!((bytes.as_ptr(), bytes.capacity()), allocation);
-            let mut expected = Vec::new();
-            host.extra().character.capture_state(&mut expected);
-            assert_eq!(bytes, &expected);
+            host.extra_mut()
+                .character
+                .set_relative_velocity(Vec3::Z)
+                .unwrap();
+            host.restore(slot.as_ref().unwrap()).unwrap();
+            assert_eq!(host.state_digest().unwrap(), expected_digest);
         }
+        assert_eq!(host.state_digest().unwrap(), first_digest);
     }
 
     #[test]
@@ -1122,7 +1119,7 @@ mod tests_3d_extensions {
                 }
             }
             host.reserve_capacity_parity(parity).unwrap();
-            host.set_determinism_log_enabled(true).unwrap();
+            host.set_determinism_log_enabled(true);
             host
         };
 
@@ -1417,7 +1414,7 @@ mod tests_2d {
         use reelback_core::DeterminismDiagnostics;
 
         let mut host = BaryxHost2d::new(World2d::new(), SimpleDriver2d, 1.0 / 60.0);
-        host.set_determinism_log_enabled(true).unwrap();
+        host.set_determinism_log_enabled(true);
 
         let k1 = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
         let id1 = host

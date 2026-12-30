@@ -46,7 +46,7 @@ sweeps via `REELBACK_DST_SEEDS=<N>` or reproduce one seed via `REELBACK_DST_SEED
   engine or ECS dependency. Integrate physics engines exclusively through orthogonal traits
   (`ReplicateShadow`, `RollbackBackend`, and optional `NonDestructiveReconcile`,
   `PortableCheckpoint`, `DeterminismDiagnostics`) in separate adapter crates (`reelback-baryx` for
-  Tier-3 `baryx 0.6` integration; host engines own their own adapters).
+  Tier-3 `baryx 0.7` integration; host engines own their own adapters).
 - **Zero-panic library discipline.** Return typed errors (`EncodeError`, `DecodeError`,
   `SessionError`, `TransportError`) on untrusted input, capacity limits, or host failures; keep
   `unwrap`, `expect`, `panic`, and unchecked `indexing_slicing` denied in library crates.

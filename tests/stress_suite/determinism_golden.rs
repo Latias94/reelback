@@ -31,12 +31,13 @@ use reelback_baryx::{
 const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
-// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.6.0` + `verim 0.4.2`
-// with composite `adapter_metadata_digest` (`RBBX3D02`) folded into `RollbackBackend::state_digest`
-// and atomic `PortableState<Dim3d>` vehicle handle rebinding (verified on Windows x86_64 MSVC,
+// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.7.0` + `verim 0.4.3`
+// with composite `adapter_metadata_digest` (`RBBX3D02`) folded into `RollbackBackend::state_digest`,
+// typed `CharacterSnapshot3d` / `CharacterVirtual3d::state_digest()`, and atomic
+// `PortableState<Dim3d>` vehicle handle rebinding (verified on Windows x86_64 MSVC,
 // wasm32-unknown-unknown, and macOS ARM64).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("0fcb96615e731043a8ee1f5ebbe73120e7b5daab9505368507beeb1d69ac328e");
+    Some("bd04610156f83db69049a60f7ff28a252cf576bce648722d22b59d468899de88");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {
@@ -186,33 +187,27 @@ impl BaryxSimDriver<Dim3d, GoldenExtra> for GoldenDriver {
 }
 
 impl RollbackState for GoldenExtra {
-    type Snapshot = Vec<u8>;
+    type Snapshot = baryx_character::CharacterSnapshot3d;
 
     fn capture_into(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
-        let buf = slot.get_or_insert_with(Vec::new);
-        buf.clear();
-        self.character.capture_state(buf);
+        self.character
+            .capture_snapshot(slot.get_or_insert_with(Default::default));
         Ok(())
     }
 
     fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), BaryxError> {
-        self.character.restore_state(snapshot)?;
+        self.character.restore_snapshot(snapshot)?;
         Ok(())
     }
 
     fn digest(&self) -> [u8; 32] {
-        let mut raw = Vec::new();
-        self.character.capture_state(&mut raw);
-        let mut h = blake3::Hasher::new();
-        h.update(b"reelback.golden.char.v1");
-        h.update(&raw);
-        *h.finalize().as_bytes()
+        self.character.state_digest()
     }
 }
 
 impl PortableState<Dim3d> for GoldenExtra {
     fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
-        self.character.capture_state(out);
+        self.character.encode_binary_state(out);
         out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
         Ok(())
     }
@@ -233,7 +228,7 @@ impl PortableState<Dim3d> for GoldenExtra {
             .ok_or(BaryxError::MalformedCheckpointFrame)?;
         let rebound =
             VehicleController3d::rebind(world, id, baryx_vehicle::VehicleCallbacks3d::default())?;
-        self.character.restore_state(char_bytes)?;
+        self.character.decode_binary_state(char_bytes)?;
         self.vehicle = rebound;
         Ok(())
     }

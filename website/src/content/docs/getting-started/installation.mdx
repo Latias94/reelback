@@ -21,7 +21,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
 | `simnet` | Deterministic `reelback::simnet` weak-network conditioner | Zero sockets; ideal in `[dev-dependencies]` for 100×-speed chaos testing in `cargo nextest`. |
 | `derive` | `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` macros | Generates static `ComponentSchema` and zero-panic `ReplicateShadow` codecs. |
 | `verim` | `verim 0.4` deterministic math quantization helpers | Keeps `reelback-wire` cross-ISA bit-exact. |
-| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` (`baryx 0.6`) physics adapters | Symmetric 2D/3D CoW rollback, zero-wake sleeping reconcile, atomic batch reclaim, `BARYXWLD v1` checkpoints. |
+| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` (`baryx 0.7`) physics adapters | Symmetric 2D/3D CoW rollback, zero-wake sleeping reconcile, atomic batch reclaim, `BARYXWLD v1` checkpoints. |
 
 ## Isolated Transport & Relay Crates
 

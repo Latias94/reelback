@@ -396,6 +396,91 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
         allocs, 0,
         "warm BaryxHost3d capture/restore/sleeping-reconcile must perform 0 heap allocations (saw {allocs} allocs, {bytes} bytes)"
     );
+
+    // Also prove Baryx 0.7 zero-allocation Mode B soft reconcile and over-threshold rejection
+    // (previously every soft reconcile captured a full world snapshot inside try_sync_transaction).
+    let mut soft_target = target;
+    soft_target.position[0] += 0.04;
+    soft_target.authoritative_sleeping = false;
+    // Wake body once outside the measured loop so the awake slab is warm.
+    assert!(matches!(
+        host.reconcile_entity(sleep_key, &soft_target).unwrap(),
+        NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+
+    let mut reject_pos_target = soft_target;
+    reject_pos_target.position[0] += 5.0;
+    let big_q = baryx_3d::Quat::from_axis_angle(Vec3::Y, 1.0);
+    let mut reject_rot_target = soft_target;
+    reject_rot_target.rotation = [big_q.x, big_q.y, big_q.z, big_q.w];
+
+    // Also warm a typed CharacterVirtual3d + CharacterSnapshot3d slot for zero-alloc rollback and
+    // reconciliation verification.
+    let mut character = baryx_character::CharacterVirtual3d::new(
+        baryx_character::CharacterSettings3d::default(),
+        Vec3::new(0.0, 2.0, 0.0),
+    )
+    .unwrap();
+    let mut char_snap = baryx_character::CharacterSnapshot3d::default();
+    character.capture_snapshot(&mut char_snap);
+    character.restore_snapshot(&char_snap).unwrap();
+    let char_soft_target = ReconcileKinematics {
+        position: [0.03, 2.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        linear_velocity: [0.1, 0.0, 0.0],
+        angular_velocity: [0.0; 3],
+        authoritative_sleeping: false,
+    };
+    let char_rot_reject_target = ReconcileKinematics {
+        position: [0.03, 2.0, 0.0],
+        rotation: [big_q.x, big_q.y, big_q.z, big_q.w],
+        linear_velocity: [0.1, 0.0, 0.0],
+        angular_velocity: [0.0; 3],
+        authoritative_sleeping: false,
+    };
+
+    let (_, allocs_reconcile, bytes_reconcile) = measure_allocs(|| {
+        for i in 0..64u64 {
+            // 1a. Position pre-narrowing over-threshold rejection: 0 allocs!
+            assert_eq!(
+                host.reconcile_entity(sleep_key, &reject_pos_target)
+                    .unwrap(),
+                NonDestructiveOutcome::RequiresHardRollback
+            );
+            // 1b. Pure-rotation over-threshold rejection (exercises baryx-3d native ExceededThreshold): 0 allocs!
+            assert_eq!(
+                host.reconcile_entity(sleep_key, &reject_rot_target)
+                    .unwrap(),
+                NonDestructiveOutcome::RequiresHardRollback
+            );
+            // 2. Mutating soft reconcile preserving warm-start: 0 allocs (no whole-world tx)!
+            let mut cur_target = soft_target;
+            cur_target.position[0] += if i % 2 == 0 { 0.02 } else { 0.0 };
+            assert!(matches!(
+                host.reconcile_entity(sleep_key, &cur_target).unwrap(),
+                NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+            ));
+            // 3. Typed CharacterSnapshot3d capture/restore/digest + character soft & pure-rotation reject: 0 allocs!
+            character.capture_snapshot(&mut char_snap);
+            let _ = character.state_digest();
+            assert!(matches!(
+                host.reconcile_character(&mut character, &char_soft_target)
+                    .unwrap(),
+                NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+                    | NonDestructiveOutcome::SkippedNoOp
+            ));
+            assert_eq!(
+                host.reconcile_character(&mut character, &char_rot_reject_target)
+                    .unwrap(),
+                NonDestructiveOutcome::RequiresHardRollback
+            );
+            character.restore_snapshot(&char_snap).unwrap();
+        }
+    });
+    assert_eq!(
+        allocs_reconcile, 0,
+        "Baryx 0.7 rigid/character soft reconcile, native ExceededThreshold reject, and typed CharacterSnapshot3d capture/restore must perform 0 heap allocations (saw {allocs_reconcile} allocs, {bytes_reconcile} bytes)"
+    );
 }
 
 fn check_spatial_grid_zero_alloc() {

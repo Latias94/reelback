@@ -5,10 +5,8 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use baryx_foundation::{error::PhysicsError, id::BodyId};
-use reelback_core::{
-    EntityKey, NonDestructiveOutcome, QuarantineTable, ReconcileThresholds, StageDigestEntry,
-};
+use baryx_foundation::id::BodyId;
+use reelback_core::{EntityKey, QuarantineTable, ReconcileThresholds, StageDigestEntry};
 use verim::simd::SimdMode;
 
 // Keep the large binding maps independent of more frequent AOI transitions.
@@ -97,42 +95,30 @@ impl Metadata {
 /// Cache squared distances for the hot path. The public thresholds stay in f32.
 pub(crate) struct Deadbands {
     pub thresholds: ReconcileThresholds,
-    pub escalate: bool,
     pub pos_sq: f64,
     pub vel_sq: f32,
     pub ang_vel_sq: f32,
 }
 impl Default for Deadbands {
     fn default() -> Self {
-        Self::new(ReconcileThresholds::default(), true)
+        Self::new(ReconcileThresholds::default())
     }
 }
 impl Deadbands {
-    pub fn check_outcome(
-        &self,
-        outcome: crate::engine::ReconcileOutcome,
-    ) -> Result<(), ReconcileAbort> {
-        if self.escalate && matches!(outcome, crate::engine::ReconcileOutcome::Teleported) {
-            return Err(ReconcileAbort::Teleport);
-        }
-        Ok(())
-    }
-
-    pub fn new(thresholds: ReconcileThresholds, escalate: bool) -> Self {
+    pub fn new(thresholds: ReconcileThresholds) -> Self {
         let pos = f64::from(thresholds.deadband_pos_m);
         let vel = thresholds.deadband_vel_mps;
         let angular = thresholds.deadband_ang_vel_rad_s;
         Self {
             thresholds,
-            escalate,
             pos_sq: pos * pos,
             vel_sq: vel * vel,
             ang_vel_sq: angular * angular,
         }
     }
-    pub fn update(&mut self, t: ReconcileThresholds, escalate: bool) -> Result<(), BaryxError> {
+    pub fn update(&mut self, t: ReconcileThresholds) -> Result<(), BaryxError> {
         t.validate().map_err(|_| BaryxError::InvalidKinematics)?;
-        let next = Self::new(t, escalate);
+        let next = Self::new(t);
         if !next.vel_sq.is_finite() || !next.ang_vel_sq.is_finite() {
             return Err(BaryxError::InvalidKinematics);
         }
@@ -176,52 +162,6 @@ pub(crate) fn verim_parity_digest() -> [u8; 32] {
     h.update(&verim::parity_digest(SimdMode::Auto).to_le_bytes());
     h.update(&verim::parity_digest_f64(SimdMode::Auto).to_le_bytes());
     *h.finalize().as_bytes()
-}
-
-/// Only the engine's snapshot rescue may use the implicit PhysicsError conversion.
-/// Wrap the entire operation result explicitly, including its own physics errors.
-pub(crate) enum TxError<E> {
-    Op(E),
-    Rescue(PhysicsError),
-}
-
-impl<E> From<PhysicsError> for TxError<E> {
-    fn from(err: PhysicsError) -> Self {
-        Self::Rescue(err)
-    }
-}
-
-impl From<TxError<BaryxError>> for BaryxError {
-    fn from(err: TxError<BaryxError>) -> Self {
-        match err {
-            TxError::Op(err) => err,
-            TxError::Rescue(_cause) => Self::RollbackRescueFailed,
-        }
-    }
-}
-
-pub(crate) fn finish_reconcile(
-    result: Result<NonDestructiveOutcome, TxError<ReconcileAbort>>,
-) -> Result<NonDestructiveOutcome, BaryxError> {
-    match result {
-        Ok(outcome) => Ok(outcome),
-        Err(TxError::Op(ReconcileAbort::Teleport)) => {
-            Ok(NonDestructiveOutcome::RequiresHardRollback)
-        }
-        Err(TxError::Op(ReconcileAbort::Physics(err))) => Err(err.into()),
-        Err(TxError::Rescue(_)) => Err(BaryxError::RollbackRescueFailed),
-    }
-}
-
-/// A teleport is a transaction abort even when the engine reports success.
-pub(crate) enum ReconcileAbort {
-    Teleport,
-    Physics(PhysicsError),
-}
-impl From<PhysicsError> for ReconcileAbort {
-    fn from(error: PhysicsError) -> Self {
-        Self::Physics(error)
-    }
 }
 
 pub(crate) fn validate_bindings(

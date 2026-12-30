@@ -1,12 +1,10 @@
 use crate::engine::{Correction, Hooks};
-use crate::{
-    BaryxCapacityParity, BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics,
-};
+use crate::{BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics};
 #[cfg(feature = "character")]
 use crate::{NonDestructiveOutcome, engine::ReconcilePolicy, host::map_reconcile_outcome};
 use baryx_2d::{
-    BodyDesc2d, BodyId, CustomConstraintRegistry2d, PhysicsError, Rot2, Transform2, Vec2, World2d,
-    World2dSnapshot,
+    BodyDesc2d, BodyId, CustomConstraintRegistry2d, Rot2, SyncTransactionScratch2d, Transform2,
+    Vec2, World2d, World2dSnapshot,
 };
 #[cfg(feature = "character")]
 use verim::fp_guard::DeterministicFpGuard;
@@ -24,6 +22,7 @@ pub type BaryxBackendRef2d<'a, D, E = ()> = crate::BaryxBackendRef<'a, Dim2d, D,
 impl BaryxDim for Dim2d {
     type World = World2d;
     type WorldSnapshot = World2dSnapshot;
+    type TxScratch = SyncTransactionScratch2d;
     type BodyDesc = BodyDesc2d;
     type ConstraintRegistry = CustomConstraintRegistry2d;
     type ShiftDelta = Vec2;
@@ -33,21 +32,6 @@ impl BaryxDim for Dim2d {
     const DOMAIN: &'static [u8] = b"reelback.baryx2d.state_digest.v2";
 }
 impl Hooks<Dim2d> for Dim2d {
-    fn validate_checkpoint_capacity(
-        world: &World2d,
-        parity: Option<BaryxCapacityParity>,
-    ) -> Result<(), PhysicsError> {
-        let Some(p) = parity else { return Ok(()) };
-        let stats = world.stats();
-        if stats.contact_pair_count > p.pairs {
-            return Err(PhysicsError::InvalidParameter);
-        }
-        let n = stats.shape_count as u64;
-        if n.saturating_mul(n.saturating_sub(1)) / 2 <= p.pairs as u64 {
-            return Ok(());
-        }
-        validate_awake_pairs(world, p.pairs)
-    }
     fn displacement(delta: Vec2) -> [f64; 3] {
         [delta.x.into(), delta.y.into(), 0.]
     }
@@ -65,45 +49,6 @@ impl Hooks<Dim2d> for Dim2d {
     }
 }
 
-fn validate_awake_pairs(world: &World2d, mut remaining: usize) -> Result<(), PhysicsError> {
-    use alloc::{collections::BTreeSet, vec::Vec};
-    use baryx_2d::QueryFilter2d;
-
-    let mut visited = BTreeSet::new();
-    let mut hits = Vec::new();
-    let mut result = Ok(());
-    world.visit_shapes(|id, body, desc| {
-        if result.is_err() || world.is_body_awake(body) != Some(true) {
-            return;
-        }
-        let Some(pose) = world.body_transform(body) else {
-            result = Err(PhysicsError::InvalidHandle);
-            return;
-        };
-        let world_tf = Transform2 {
-            p: pose.transform_point(desc.local_transform.p),
-            q: pose.q * desc.local_transform.q,
-        };
-        let aabb = desc.shape.compute_aabb(world_tf);
-        let filter = QueryFilter2d {
-            collision: desc.filter,
-            exclude_body: Some(body),
-            ..QueryFilter2d::ALL
-        };
-        world.query_aabb(aabb, filter, &mut hits);
-        visited.insert(id);
-        let new_pairs = hits
-            .iter()
-            .filter(|other| !visited.contains(*other))
-            .count();
-        if new_pairs > remaining {
-            result = Err(PhysicsError::InvalidParameter);
-        } else {
-            remaining -= new_pairs;
-        }
-    });
-    result
-}
 fn correction(
     cur: Transform2,
     lv: Vec2,
@@ -200,11 +145,10 @@ impl BaryxAdapter2d {
     ) -> Result<NonDestructiveOutcome, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         crate::host::validate_kinematics(target)?;
-        let position = character.position();
         let rotation = character.rotation();
         let mut c = correction(
             Transform2 {
-                p: position,
+                p: character.position(),
                 q: rotation,
             },
             character.linear_velocity(),
@@ -212,28 +156,20 @@ impl BaryxAdapter2d {
             self.origin().global_to_local(target.position),
             target,
         )?;
+        // Match CharacterVirtual2d's post-validation rotation distance so deadband_rot_rad
+        // never returns SkippedNoOp when Baryx's rotation_snap_threshold would reject.
         let rel = c.pose.q.normalize().inv_mul(rotation);
         c.angle = verim::math::atan2(rel.sin, rel.cos).abs();
         c.ang_vel_sq = 0.;
         if let Some(outcome) = self.preflight(&c, true) {
             return Ok(outcome);
         }
-        let dx = f64::from(c.pose.p.x) - f64::from(position.x);
-        let dy = f64::from(c.pose.p.y) - f64::from(position.y);
-        self.apply_character(
-            character,
-            dx * dx + dy * dy,
-            c.angle,
-            |character, out| character.capture_state(out),
-            |character| {
-                character.reconcile_state_with_rotation(
-                    c.pose.p,
-                    c.pose.q,
-                    c.linear,
-                    self.reconcile_policy(),
-                )
-            },
-            |character, bytes| character.restore_state(bytes),
-        )
+        let outcome = character.reconcile_state_with_rotation(
+            c.pose.p,
+            c.pose.q,
+            c.linear,
+            self.reconcile_policy(),
+        )?;
+        Ok(map_reconcile_outcome(outcome, false))
     }
 }

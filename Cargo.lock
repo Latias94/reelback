@@ -116,9 +116,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-2d"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1ef988160a3d68a56b5ce6dbd0cefdc46a7d0aa2d3a11b51ea35523f3d8ce83"
+checksum = "df5aad18cbbfe64846a98d8c9ba9447af3b98c92dcf8f13c75c794c81f3b797c"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -127,9 +127,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06828ae501c391c05ac5fb568b938fc2c6f51c90dd5ec1e5d65d88961bd101d9"
+checksum = "e5033b6b4a5dc8e47650c7f48fb08fbcd608054add31082ddf4db654eaff320c"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -138,9 +138,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adaa21fe1f9302f0112b8d95fd7298778f615caf7ffeecc74baa3c71e185dacd"
+checksum = "fa528c4dd4a413275fdc1dfddf501b9ba6f7222fa63f1af9835155ff2750c622"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -152,18 +152,18 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e62ef7f76abbfbf60de174986ed0390665ff2ac64683f2fa130af6ab98206f23"
+checksum = "f728fd0b6f2b80c54e87982d966a10f52ae3e4770024cf633a68d70bdb60236e"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ce53cd68f0f5a0b964c8a5209dd4957de25a2d5cd5c5b243a2e7e53cf03833e"
+checksum = "48af30a7bd63b43ca0253f84514d57504694f849786c36c190d565545704feae"
 dependencies = [
  "blake3",
  "verim",
@@ -171,27 +171,27 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92a4fb54dc9212cc0649bc3b4d9d790d6b12ca813c92296926052b917c0f7b12"
+checksum = "a83dd25d8ea42cf69de219a74327d01b809199b0160e41f6be665ce31f6f237d"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eac585ea0a2db3537b8d5746666f381e7b62d4aa11b574080b60bae2b8a04ad7"
+checksum = "2f8312e39651e01d13c118341112758ff0340a99068271b295d0a239d284d585"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-vehicle"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b96b1bc3d1f1974a5fada02ea45f9d7cc0cbeb11392c61341230bd3d5d3dabc"
+checksum = "0fad8e073c2bbea96087fb5f7f5d87cf65e34da2863dbe8fa8b12bd7742641d3"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -2221,9 +2221,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "verim"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5ebcdd61f6f51f5fdfb01198f4e974abaf5e147b9a161a24ef481d88c893380"
+checksum = "aba05e37c23e731cb3b9de23c0b895979bca01878b69eaa72b0037aa59e72433"
 
 [[package]]
 name = "wasi"

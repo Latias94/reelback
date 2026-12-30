@@ -24,7 +24,7 @@
 //!   `reelback-webrtc`, `reelback-steam`) multiplexed via [`core::TransportMux`] and
 //!   RFC 8305 Happy Eyeballs [`core::FallbackTransportDriver`] (with browser visibility
 //!   passthrough and typed [`core::AuthRejectReason`] fail-closed stops).
-//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.6` +
+//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.7` +
 //!   `verim` adapters (`BaryxAdapter` / `BaryxHost` / `PortableState<Dim>`) with zero-alloc CoW
 //!   snapshots, atomic `destroy_bodies_batch` AOI quarantine, and 100 km swept lag compensation.
 //!

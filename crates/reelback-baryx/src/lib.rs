@@ -6,10 +6,13 @@
 //! checkpoints, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, zero-phantom-wall
 //! AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` `Bvh4Tree3d` lag compensation.
 //!
-//! Both hosts use local `f32` physics with an `f64` global origin and share symmetric Baryx 0.6
-//! rollback capacity reservation (`reserve_capacity_parity`) and atomic `destroy_bodies_batch`
-//! quarantine reclamation. The `f64-world` feature forwards Baryx support for its separate
-//! double-precision types; neither adapter wraps those types directly.
+//! Both hosts use local `f32` physics with an `f64` global origin and share symmetric Baryx 0.7
+//! rollback capacity reservation (`reserve_capacity_parity`), native broadphase capacity
+//! validation (`validate_rollback_capacity`), zero-allocation `SyncTransactionScratch`
+//! transactions (`TransactionError`), zero-mutation `OverThresholdAction::RejectWithoutMutation`
+//! reconciliation, O(1) `DeterminismLog` toggles, and atomic `destroy_bodies_batch` quarantine
+//! reclamation. The `f64-world` feature forwards Baryx support for its separate double-precision
+//! types; neither adapter wraps those types directly.
 //!
 //! Portable envelopes retain the `RBBX2D02` and `RBBX3D02` layouts and v2 digest domains.
 //! Both 2D and 3D checkpoint imports preserve the receiver's capacity budget and fail atomically

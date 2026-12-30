@@ -19,7 +19,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
 | `simnet` | 导出 `reelback::simnet` | 推荐放在 `[dev-dependencies]`，用虚拟时间复现延迟和丢包，无需打开套接字。 |
 | `derive` | 导出 `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` | 自动生成 `ComponentSchema` 和 `ReplicateShadow` 编解码实现。 |
 | `verim` | `verim 0.4` 确定性数值量化 | 需要跨指令集保持位级一致时使用。 |
-| `baryx-2d` / `baryx-3d` | 三级 `baryx 0.6` 物理适配器 | 需要 2D/3D 对称写时复制回滚、休眠物体无唤醒纠偏、原子批回收或 `BARYXWLD v1` 检查点时使用。 |
+| `baryx-2d` / `baryx-3d` | 三级 `baryx 0.7` 物理适配器 | 需要 2D/3D 对称写时复制回滚、休眠物体无唤醒纠偏、原子批回收或 `BARYXWLD v1` 检查点时使用。 |
 
 ## 传输与中继依赖
 

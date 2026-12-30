@@ -1,10 +1,14 @@
-//! Static dispatch over Baryx 0.6's symmetric 2D and 3D world APIs.
+//! Static dispatch over Baryx 0.7's symmetric 2D and 3D world APIs.
 use crate::{BaryxCapacityParity, BaryxError, ReconcileKinematics, StageDigestEntry};
 use alloc::vec::Vec;
 #[cfg(feature = "2d")]
-pub(crate) use baryx_2d::{BodyType, DigestMode, ReconcileOutcome, ReconcilePolicy};
+pub(crate) use baryx_2d::{
+    BodyType, DigestMode, OverThresholdAction, ReconcileOutcome, ReconcilePolicy, TransactionError,
+};
 #[cfg(not(feature = "2d"))]
-pub(crate) use baryx_3d::{BodyType, DigestMode, ReconcileOutcome, ReconcilePolicy};
+pub(crate) use baryx_3d::{
+    BodyType, DigestMode, OverThresholdAction, ReconcileOutcome, ReconcilePolicy, TransactionError,
+};
 use baryx_foundation::{binary::BinaryLimits, error::PhysicsError, id::BodyId};
 
 /// Sealed dimension of a local f32 Baryx host. Both engines share foundation `BodyId`.
@@ -13,6 +17,8 @@ pub trait BaryxDim: Sized + Hooks<Self> {
     type World: Engine<Self>;
     /// Reusable engine snapshot.
     type WorldSnapshot: Default;
+    /// Reusable zero-allocation transaction scratch buffer.
+    type TxScratch: Default;
     /// Replicated body descriptor.
     type BodyDesc;
     /// Registry for solver extension codecs.
@@ -41,10 +47,6 @@ pub struct Correction<D: BaryxDim> {
 
 // Private supertrait seals the dimension and keeps internal operations off the public API.
 pub trait Hooks<D: BaryxDim> {
-    fn validate_checkpoint_capacity(
-        world: &D::World,
-        parity: Option<BaryxCapacityParity>,
-    ) -> Result<(), PhysicsError>;
     fn displacement(delta: D::ShiftDelta) -> [f64; 3];
     fn correction(
         world: &D::World,
@@ -52,26 +54,40 @@ pub trait Hooks<D: BaryxDim> {
         local: [f64; 3],
         target: &ReconcileKinematics,
     ) -> Result<Correction<D>, BaryxError>;
+    /// Supplemental broadphase budget check for pairs not yet counted by upstream
+    /// `validate_rollback_capacity` (e.g. baryx-3d 0.7.0 non-sensor kinematic vs solid static/kinematic).
+    fn validate_extra_candidate_pairs(
+        _world: &D::World,
+        _remaining_pairs: usize,
+    ) -> Result<(), PhysicsError> {
+        Ok(())
+    }
 }
 
 // Only forward identical inherent operations here. All transaction and rollback policy lives in host.
 pub trait Engine<D: BaryxDim>: Sized {
-    fn transaction<T, E: From<PhysicsError>>(
+    fn transaction<T, E>(
         &mut self,
+        scratch: &mut D::TxScratch,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
-    ) -> Result<T, E>;
+    ) -> Result<T, TransactionError<E>>;
     fn digest(&self) -> Result<[u8; 32], PhysicsError>;
     fn sync_queries(&mut self) -> Result<(), PhysicsError>;
     fn reserve_rollback_capacity(
         &mut self,
         parity: Option<BaryxCapacityParity>,
     ) -> Result<(), PhysicsError>;
+    fn validate_rollback_capacity(
+        &self,
+        parity: Option<BaryxCapacityParity>,
+    ) -> Result<(), PhysicsError>;
     fn capture_snapshot(&mut self, out: &mut D::WorldSnapshot);
     fn restore_snapshot(&mut self, snap: &D::WorldSnapshot) -> Result<(), PhysicsError>;
     fn recycle_snapshot(&mut self, snap: &mut D::WorldSnapshot);
     fn step_index(&self) -> u64;
-    fn set_log(&mut self, enabled: bool) -> Result<(), PhysicsError>;
+    fn set_log(&mut self, enabled: bool);
     fn stages(&self, out: &mut Vec<StageDigestEntry>);
+    fn body_count(&self) -> usize;
     fn create(&mut self, desc: D::BodyDesc, user_data: u64) -> Result<BodyId, PhysicsError>;
     fn destroy_body(&mut self, id: BodyId) -> Result<(), PhysicsError>;
     fn destroy_bodies_batch(&mut self, ids: &[BodyId]) -> Result<(), PhysicsError>;
@@ -81,13 +97,13 @@ pub trait Engine<D: BaryxDim>: Sized {
     fn set_body_enabled(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError>;
     fn body_type(&self, id: BodyId) -> Option<BodyType>;
     fn is_body_awake(&self, id: BodyId) -> Option<bool>;
-    fn set_body_sleeping(&mut self, id: BodyId, sleep: bool) -> Result<(), PhysicsError>;
     fn shift_origin(&mut self, delta: D::ShiftDelta) -> Result<(), PhysicsError>;
     fn reconcile(
         &mut self,
         id: BodyId,
         c: Correction<D>,
         policy: ReconcilePolicy,
+        authoritative_sleeping: Option<bool>,
     ) -> Result<ReconcileOutcome, PhysicsError>;
     fn encode(
         &self,
@@ -105,11 +121,12 @@ pub trait Engine<D: BaryxDim>: Sized {
 macro_rules! impl_engine {
     ($dim:ty, $world:ty) => {
         impl Engine<$dim> for $world {
-            fn transaction<T, E: From<PhysicsError>>(
+            fn transaction<T, E>(
                 &mut self,
+                scratch: &mut <$dim as BaryxDim>::TxScratch,
                 run: impl FnOnce(&mut Self) -> Result<T, E>,
-            ) -> Result<T, E> {
-                self.try_sync_transaction(run)
+            ) -> Result<T, TransactionError<E>> {
+                self.try_sync_transaction_with_scratch(scratch, run)
             }
             fn digest(&self) -> Result<[u8; 32], PhysicsError> {
                 self.state_digest(DigestMode::ExactInternal)
@@ -124,6 +141,25 @@ macro_rules! impl_engine {
                 if let Some(p) = parity {
                     <$world>::reserve_rollback_capacity(
                         self, p.bodies, p.shapes, p.pairs, p.pages,
+                    )?;
+                }
+                Ok(())
+            }
+            fn validate_rollback_capacity(
+                &self,
+                parity: Option<BaryxCapacityParity>,
+            ) -> Result<(), PhysicsError> {
+                if let Some(p) = parity {
+                    if self.stats().contact_pair_count > p.pairs {
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
+                    <$world>::validate_rollback_capacity(
+                        self, p.bodies, p.shapes, p.pairs, p.pages,
+                    )?;
+                    let native_pairs = self.count_awake_candidate_pairs_up_to(p.pairs)?;
+                    <$dim as Hooks<$dim>>::validate_extra_candidate_pairs(
+                        self,
+                        p.pairs.saturating_sub(native_pairs),
                     )?;
                 }
                 Ok(())
@@ -143,10 +179,8 @@ macro_rules! impl_engine {
             fn step_index(&self) -> u64 {
                 self.step_index()
             }
-            fn set_log(&mut self, enabled: bool) -> Result<(), PhysicsError> {
-                let mut cfg = *self.config();
-                cfg.enable_determinism_log = enabled;
-                self.set_config(cfg)
+            fn set_log(&mut self, enabled: bool) {
+                self.set_determinism_log_enabled(enabled);
             }
             fn stages(&self, out: &mut Vec<StageDigestEntry>) {
                 out.clear();
@@ -156,7 +190,7 @@ macro_rules! impl_engine {
                         .entries()
                         .iter()
                         .filter_map(|entry| {
-                            // Baryx 0.6 stamps `entry.step_index` with post-step `world.step_index()` (`F + 1`).
+                            // Baryx stamps `entry.step_index` with post-step `world.step_index()` (`F + 1`).
                             // Normalize to Reelback's canonical `CompletedTick(F)` (`F`) and reject stale entries.
                             let tick = entry.step_index.checked_sub(1)?;
                             (Some(tick) == completed).then_some(StageDigestEntry {
@@ -166,6 +200,9 @@ macro_rules! impl_engine {
                             })
                         }),
                 );
+            }
+            fn body_count(&self) -> usize {
+                self.body_count()
             }
             fn create(
                 &mut self,
@@ -199,9 +236,6 @@ macro_rules! impl_engine {
             fn is_body_awake(&self, id: BodyId) -> Option<bool> {
                 self.is_body_awake(id)
             }
-            fn set_body_sleeping(&mut self, id: BodyId, sleep: bool) -> Result<(), PhysicsError> {
-                self.set_body_sleeping(id, sleep)
-            }
             fn shift_origin(
                 &mut self,
                 delta: <$dim as BaryxDim>::ShiftDelta,
@@ -213,8 +247,16 @@ macro_rules! impl_engine {
                 id: BodyId,
                 c: Correction<$dim>,
                 policy: ReconcilePolicy,
+                authoritative_sleeping: Option<bool>,
             ) -> Result<ReconcileOutcome, PhysicsError> {
-                self.reconcile_body_state(id, c.pose, c.linear, c.angular, policy)
+                self.reconcile_body_state_with_sleep(
+                    id,
+                    c.pose,
+                    c.linear,
+                    c.angular,
+                    policy,
+                    authoritative_sleeping,
+                )
             }
             fn encode(
                 &self,
