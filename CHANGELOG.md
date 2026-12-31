@@ -4,6 +4,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Compile-time explicit TLS policy (`reelback-ws`)**: Unified `WebSocketClientDriver::connect` and `connect_with_tls_config` into a single `WebSocketClientDriver::connect(url, tls: WebSocketTlsConfig, auth_payload, config, rt)` signature where `WebSocketTlsConfig::Plaintext` (`ws://`), `#[cfg(feature = "native-roots")] NativeRoots` (`wss://`), `#[cfg(feature = "webpki-roots")] WebPkiRoots` (`wss://`), and `#[cfg(feature = "tls")] Custom(Arc<rustls::ClientConfig>)` (`wss://`) enforce TLS feature enablement at compile time, reject mismatched `ws://`/`wss://` schemes fail-closed, and prevent Cargo feature unification from implicitly merging root stores.
+
+### Changed
+
+- **Direct `tokio-rustls` TLS pipeline & dependency deduplication (`reelback-ws`)**: Replaced `tokio-tungstenite` TLS feature edges with direct `tokio-rustls` (`ring` + `tls12`) wrapping over `TcpStream`, added a standalone root-store-free `tls` feature, and eliminated the duplicate `webpki-roots 0.26` dependency from the workspace lockfile and `deny.toml`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Breaking Changes

@@ -14,7 +14,9 @@ use reelback_webtransport_native::{
     WebTransportServerDriver,
 };
 use reelback_ws::protocol::{encode_data_frame, encode_handshake_ok, encode_handshake_request};
-use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
+use reelback_ws::{
+    WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver, WebSocketTlsConfig,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -123,8 +125,14 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
 
     // 1. Auth rejection returns exact code 401.
-    let mut bad_cli =
-        WebSocketClientDriver::connect(url.clone(), b"bad".to_vec(), cfg, rt.handle()).unwrap();
+    let mut bad_cli = WebSocketClientDriver::connect(
+        url.clone(),
+        WebSocketTlsConfig::Plaintext,
+        b"bad".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
     let bad_ev = poll_client_until(&mut bad_cli, Duration::from_secs(5), |ev| {
         matches!(
             ev,
@@ -139,8 +147,14 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     drop(bad_cli);
 
     // 2. Valid client connects and advertises ReliableFallback + redundancy clamp == 1.
-    let mut client =
-        WebSocketClientDriver::connect(url, b"ws-pass".to_vec(), cfg, rt.handle()).unwrap();
+    let mut client = WebSocketClientDriver::connect(
+        url,
+        WebSocketTlsConfig::Plaintext,
+        b"ws-pass".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
     let cli_ev = poll_client_until(&mut client, Duration::from_secs(5), |ev| {
         matches!(ev, ClientTransportEvent::Connected { .. })
     })
@@ -327,8 +341,14 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
         rt.handle(),
     )
     .unwrap();
-    let mut ws_client =
-        WebSocketClientDriver::connect(ws_url, b"mux-token".to_vec(), ws_cfg, rt.handle()).unwrap();
+    let mut ws_client = WebSocketClientDriver::connect(
+        ws_url,
+        WebSocketTlsConfig::Plaintext,
+        b"mux-token".to_vec(),
+        ws_cfg,
+        rt.handle(),
+    )
+    .unwrap();
 
     assert!(
         poll_client_until(&mut wt_client, Duration::from_secs(5), |ev| {
@@ -479,8 +499,14 @@ fn drop_of_unpolled_ws_server_terminates_active_client_promptly() {
     .unwrap();
     let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
 
-    let mut client =
-        WebSocketClientDriver::connect(url, b"ws-drop".to_vec(), cfg, rt.handle()).unwrap();
+    let mut client = WebSocketClientDriver::connect(
+        url,
+        WebSocketTlsConfig::Plaintext,
+        b"ws-drop".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
     assert!(
         poll_client_until(&mut client, Duration::from_secs(5), |ev| {
             matches!(ev, ClientTransportEvent::Connected { .. })
@@ -533,8 +559,14 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
 
     // 1. Client mounted in TransportMux with pre-registered outbound session surfaces AuthRejected!
     let bad_cli = ClientAsDriver::new(
-        WebSocketClientDriver::connect(url.clone(), b"nope".to_vec(), cli_cfg, rt.handle())
-            .unwrap(),
+        WebSocketClientDriver::connect(
+            url.clone(),
+            WebSocketTlsConfig::Plaintext,
+            b"nope".to_vec(),
+            cli_cfg,
+            rt.handle(),
+        )
+        .unwrap(),
     );
     let bad_local_sid = bad_cli.session_id();
     let mut cli_mux = TransportMux::new();
@@ -567,8 +599,14 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
     );
 
     // 2. Asymmetric configs negotiate shared minimum (32 KiB reliable, 800 B fast) on BOTH ends!
-    let mut client =
-        WebSocketClientDriver::connect(url, b"sym-ok".to_vec(), cli_cfg, rt.handle()).unwrap();
+    let mut client = WebSocketClientDriver::connect(
+        url,
+        WebSocketTlsConfig::Plaintext,
+        b"sym-ok".to_vec(),
+        cli_cfg,
+        rt.handle(),
+    )
+    .unwrap();
     let cli_connected = poll_client_until(&mut client, Duration::from_secs(5), |ev| {
         matches!(ev, ClientTransportEvent::Connected { .. })
     })
@@ -632,9 +670,14 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
 
     // 1. Client `LocalClose(42)` -> Server observes `RemoteClose(42)` (never `TransportFault(15)`).
-    let mut c1 =
-        WebSocketClientDriver::connect(url.clone(), b"close-ws".to_vec(), cfg, rt.handle())
-            .unwrap();
+    let mut c1 = WebSocketClientDriver::connect(
+        url.clone(),
+        WebSocketTlsConfig::Plaintext,
+        b"close-ws".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
     assert!(
         poll_client_until(&mut c1, Duration::from_secs(5), |ev| {
             matches!(ev, ClientTransportEvent::Connected { .. })
@@ -662,9 +705,14 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     );
 
     // 2. Server `LocalClose(77)` -> Client observes `RemoteClose(77)`.
-    let mut c2 =
-        WebSocketClientDriver::connect(url.clone(), b"close-ws".to_vec(), cfg, rt.handle())
-            .unwrap();
+    let mut c2 = WebSocketClientDriver::connect(
+        url.clone(),
+        WebSocketTlsConfig::Plaintext,
+        b"close-ws".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
     let _ = poll_client_until(&mut c2, Duration::from_secs(5), |ev| {
         matches!(ev, ClientTransportEvent::Connected { .. })
     })
@@ -693,8 +741,14 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     );
 
     // 3. Server `Drop` -> Client observes `RemoteClose(0)` cleanly.
-    let mut c3 =
-        WebSocketClientDriver::connect(url, b"close-ws".to_vec(), cfg, rt.handle()).unwrap();
+    let mut c3 = WebSocketClientDriver::connect(
+        url,
+        WebSocketTlsConfig::Plaintext,
+        b"close-ws".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
     let _ = poll_client_until(&mut c3, Duration::from_secs(5), |ev| {
         matches!(ev, ClientTransportEvent::Connected { .. })
     })
@@ -798,6 +852,7 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
     let mut server = loopback_server(config);
     let mut client = WebSocketClientDriver::connect(
         format!("ws://{}/", server.local_addr()),
+        WebSocketTlsConfig::Plaintext,
         b"oracle".to_vec(),
         config,
         &Handle::current(),
@@ -1167,6 +1222,7 @@ mod rfc6455 {
         for auth_code in [409u16, 0x5343u16] {
             let mut client = WebSocketClientDriver::connect(
                 url.clone(),
+                WebSocketTlsConfig::Plaintext,
                 b"oracle".to_vec(),
                 WebSocketConfig::default(),
                 &rt,
@@ -1230,6 +1286,7 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
     let mut server = loopback_server(cfg);
     let mut client = WebSocketClientDriver::connect(
         format!("ws://{}/", server.local_addr()),
+        WebSocketTlsConfig::Plaintext,
         b"oracle".to_vec(),
         cfg,
         &Handle::current(),
@@ -1284,7 +1341,16 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         WebSocketServerDriver::bind_deferred_auth((Ipv4Addr::LOCALHOST, 0).into(), cfg, &rt)
             .unwrap();
     let url = format!("ws://{}/", server.local_addr());
-    let connect = |payload| WebSocketClientDriver::connect(url.clone(), payload, cfg, &rt).unwrap();
+    let connect = |payload| {
+        WebSocketClientDriver::connect(
+            url.clone(),
+            WebSocketTlsConfig::Plaintext,
+            payload,
+            cfg,
+            &rt,
+        )
+        .unwrap()
+    };
     let exercise = async {
         let mut rejected = connect(vec![1]);
         let mut client = connect(vec![2]);

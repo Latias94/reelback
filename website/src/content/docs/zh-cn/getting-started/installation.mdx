@@ -33,7 +33,7 @@ reelback = { version = "0.2", features = ["std", "simnet", "derive", "relay"] }
 - `reelback-driver-tokio` 提供 `reelback-webtransport-native` 与 `reelback-ws` 共享的有界 Tokio 队列、延迟鉴权与遥测底座。
 - `reelback-webtransport-native` 基于 `wtransport` 和 `rustls` 提供原生 QUIC 与 WebTransport，支持固定多路流池和 10–13 天的自签名开发证书（含 `CertBootstrapServer`）。
 - `reelback-webtransport-web` 在浏览器的独立 Worker 中运行 WT 和 WS，无需 COOP/COEP。
-- `reelback-ws` 支持 `ws://` 和 `wss://`（默认 `native-roots`，可选 `webpki-roots` 或关闭默认特性用于纯 `ws://`），回退时自动将输入冗余度限制为 1。
+- `reelback-ws` 支持 `ws://` 和 `wss://`，通过编译期门控的 `WebSocketTlsConfig` 选择信任策略（默认 `native-roots`，可选 `webpki-roots`、独立 `tls` 或关闭默认特性仅留 `Plaintext`），回退时自动将输入冗余度限制为 1。
 - `reelback-webrtc` 通过 `str0m` 提供 ICE-Lite、DTLS 和六通道 SCTP 数据通道，无需 `tokio`。
 - `reelback-steam` 通过 Valve GameNetworkingSockets 和 Steam SDR 接入六通道传输。
 - `reelback-relay` 提供 `#![no_std]` 模式 C 无物理协作中继 `RoomRelayServer` 与 `RelayClient`。

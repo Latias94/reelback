@@ -134,6 +134,7 @@ fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
     .unwrap();
     let mut ws_cli = WebSocketClientDriver::connect(
         format!("ws://{}", ws_srv.local_addr()),
+        reelback_ws::WebSocketTlsConfig::Plaintext,
         Vec::new(),
         WebSocketConfig::default(),
         rt.handle(),
@@ -387,6 +388,7 @@ fn live_anti_priority_inversion_and_ws_reliable_fallback_admission() {
     .unwrap();
     let mut ws_cli = WebSocketClientDriver::connect(
         format!("ws://{}", ws_srv.local_addr()),
+        reelback_ws::WebSocketTlsConfig::Plaintext,
         Vec::new(),
         ws_cfg,
         rt.handle(),
@@ -841,8 +843,14 @@ fn live_telemetry_non_none_and_server_room_egress_adapts() {
             "ws",
             ClientRoom::new(
                 Box::new(
-                    WebSocketClientDriver::connect(ws_url, Vec::new(), ws_cfg, rt.handle())
-                        .unwrap(),
+                    WebSocketClientDriver::connect(
+                        ws_url,
+                        reelback_ws::WebSocketTlsConfig::Plaintext,
+                        Vec::new(),
+                        ws_cfg,
+                        rt.handle(),
+                    )
+                    .unwrap(),
                 ),
                 schemas.clone(),
                 ClientRoomConfig::default(),

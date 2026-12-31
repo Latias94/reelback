@@ -62,8 +62,9 @@ Use `ArenaRollbackPreset` for Mode A, `AuthoritativePreset` for Mode B and the `
   selective-ARQ reliable lanes, `UdpSocketBridge::from_socket`, zero `tokio`), shared native Tokio
   core (`reelback-driver-tokio`), native QUIC WebTransport (with 14-day `CertBootstrapServer`),
   browser Wasm32 Dedicated Worker WebTransport + `WebSocketWebDriver` fallback (zero COOP/COEP),
-  `wss://` `ReliableFallback` (`WebSocketConfig::wan_fallback()`, optional `native-roots` default
-  / `webpki-roots` or `default-features = false` for plain `ws://`), WebRTC DataChannels (`str0m`),
+  `wss://` `ReliableFallback` (`WebSocketConfig::wan_fallback()`, explicit compile-time
+  `WebSocketTlsConfig` with `native-roots` default / `webpki-roots` / standalone `tls` or
+  `default-features = false` for plain `ws://`), WebRTC DataChannels (`str0m`),
   and Steam SDR/GNS (`SteamworksGnsBackend`) inside one room with two-phase deferred server auth
   (`poll_auth_requests` / `complete_auth`) and zero double-ARQ. Wrap ordered candidates (`UDP -> WT -> WS`
   or Browser `WT -> WS`) in `FallbackTransportDriver` with visibility/resync passthrough

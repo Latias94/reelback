@@ -38,14 +38,10 @@ use tokio::net::TcpSocket;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-#[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-use tokio_tungstenite::client_async_tls_with_config;
-#[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig as TungsteniteConfig};
-use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
+use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async_with_config};
 
 use crate::protocol::{
     HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES, decode_data_frame, decode_handshake_request,
@@ -401,6 +397,31 @@ impl WebSocketServerDriver {
 
 reelback_driver_tokio::delegate_endpoints!(WebSocketClientDriver, WebSocketServerDriver);
 delegate_transport_driver!(WebSocketServerDriver, core);
+/// Explicit transport security and TLS trust policy for [`WebSocketClientDriver`].
+///
+/// Mirrors [`reelback_webtransport_native::ClientTlsConfig`](https://docs.rs/reelback-webtransport-native)
+/// so missing TLS features in a workspace (`default-features = false`) fail at **compile time**
+/// at the call site rather than returning a runtime `InvalidConfig` error on `wss://`, and Cargo
+/// feature unification never merges trust stores implicitly.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum WebSocketTlsConfig {
+    /// Plaintext `ws://` for dev/LAN/loopback use (fails closed on `wss://` URLs).
+    Plaintext,
+    /// System/OS trust store via `rustls-native-certs` (MIT/Apache-2.0; requires `native-roots`).
+    /// Fails closed on `ws://` URLs.
+    #[cfg(feature = "native-roots")]
+    NativeRoots,
+    /// Bundled Mozilla roots via `webpki-roots` 1.x (hermetic/minimal containers; requires
+    /// `webpki-roots`). Fails closed on `ws://` URLs.
+    #[cfg(feature = "webpki-roots")]
+    WebPkiRoots,
+    /// Caller-supplied [`rustls::ClientConfig`] (custom CA, certificate pinning, or mTLS;
+    /// requires `tls`). Fails closed on `ws://` URLs.
+    #[cfg(feature = "tls")]
+    Custom(Arc<rustls::ClientConfig>),
+}
+
 /// Native `ws://` / `wss://` client implementing [`reelback_core::TransportDriver`] (`ReliableFallback`).
 pub struct WebSocketClientDriver {
     session_id: SessionId,
@@ -408,64 +429,15 @@ pub struct WebSocketClientDriver {
 }
 
 impl WebSocketClientDriver {
-    /// Connects asynchronously to `url` (`ws://` or `wss://`), sends `auth_payload` during
-    /// handshake, and emits `TransportEvent::Connected` upon acceptance.
+    /// Connects asynchronously to `url` (`ws://` or `wss://`) using the explicit transport
+    /// security policy `tls`, sends `auth_payload` during handshake, and emits
+    /// `TransportEvent::Connected` upon acceptance.
     ///
-    /// For `wss://`, builds a Rustls connector using the enabled root-store feature
-    /// (`native-roots` by default, or opt-in `webpki-roots`). To supply a custom certificate
-    /// store or pinning verifier, call `WebSocketClientDriver::connect_with_tls_config`
-    /// (available when `native-roots` or `webpki-roots` is enabled).
+    /// Scheme and policy must agree (`WebSocketTlsConfig::Plaintext` requires `ws://`; any TLS
+    /// variant requires `wss://`) or this fails closed with [`WebSocketError::InvalidConfig`].
     pub fn connect(
         url: String,
-        auth_payload: Vec<u8>,
-        config: WebSocketConfig,
-        rt: &Handle,
-    ) -> Result<Self, WebSocketError> {
-        let encrypted = url.starts_with("wss://");
-        #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-        let connector = encrypted.then(default_tls_connector).transpose()?;
-        #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-        let connector: Option<()> = {
-            if encrypted {
-                return Err(WebSocketError::InvalidConfig(
-                    "wss:// requires the `native-roots` or `webpki-roots` feature on reelback-ws",
-                ));
-            }
-            None
-        };
-        Self::connect_inner(url, connector, auth_payload, config, rt)
-    }
-
-    /// Connects asynchronously to `wss://` using a caller-supplied [`rustls::ClientConfig`]
-    /// (e.g. custom CA bundle, certificate pinning, or private root store).
-    #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-    pub fn connect_with_tls_config(
-        url: String,
-        tls_config: Arc<rustls::ClientConfig>,
-        auth_payload: Vec<u8>,
-        config: WebSocketConfig,
-        rt: &Handle,
-    ) -> Result<Self, WebSocketError> {
-        if !url.starts_with("wss://") {
-            return Err(WebSocketError::InvalidConfig(
-                "connect_with_tls_config requires a wss:// url",
-            ));
-        }
-        Self::connect_inner(
-            url,
-            Some(tokio_tungstenite::Connector::Rustls(tls_config)),
-            auth_payload,
-            config,
-            rt,
-        )
-    }
-
-    fn connect_inner(
-        url: String,
-        #[cfg(any(feature = "native-roots", feature = "webpki-roots"))] connector: Option<
-            tokio_tungstenite::Connector,
-        >,
-        #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))] _connector: Option<()>,
+        tls: WebSocketTlsConfig,
         auth_payload: Vec<u8>,
         config: WebSocketConfig,
         rt: &Handle,
@@ -476,6 +448,55 @@ impl WebSocketClientDriver {
                 "url must begin with ws:// or wss://",
             ));
         }
+        let is_wss = url.starts_with("wss://");
+        #[cfg(feature = "tls")]
+        let tls_config: Option<Arc<rustls::ClientConfig>> = match tls {
+            WebSocketTlsConfig::Plaintext => {
+                if is_wss {
+                    return Err(WebSocketError::InvalidConfig(
+                        "WebSocketTlsConfig::Plaintext requires a ws:// url",
+                    ));
+                }
+                None
+            }
+            #[cfg(feature = "native-roots")]
+            WebSocketTlsConfig::NativeRoots => {
+                if !is_wss {
+                    return Err(WebSocketError::InvalidConfig(
+                        "WebSocketTlsConfig::NativeRoots requires a wss:// url",
+                    ));
+                }
+                Some(native_roots_tls_config()?)
+            }
+            #[cfg(feature = "webpki-roots")]
+            WebSocketTlsConfig::WebPkiRoots => {
+                if !is_wss {
+                    return Err(WebSocketError::InvalidConfig(
+                        "WebSocketTlsConfig::WebPkiRoots requires a wss:// url",
+                    ));
+                }
+                Some(webpki_roots_tls_config()?)
+            }
+            WebSocketTlsConfig::Custom(cfg) => {
+                if !is_wss {
+                    return Err(WebSocketError::InvalidConfig(
+                        "WebSocketTlsConfig::Custom requires a wss:// url",
+                    ));
+                }
+                Some(cfg)
+            }
+        };
+        #[cfg(not(feature = "tls"))]
+        let tls_config: Option<()> = match tls {
+            WebSocketTlsConfig::Plaintext => {
+                if is_wss {
+                    return Err(WebSocketError::InvalidConfig(
+                        "WebSocketTlsConfig::Plaintext requires a ws:// url",
+                    ));
+                }
+                None
+            }
+        };
         if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
             return Err(WebSocketError::InvalidConfig(
                 "auth_payload exceeds MAX_AUTH_PAYLOAD_BYTES",
@@ -493,8 +514,10 @@ impl WebSocketClientDriver {
         let conn_task = rt.spawn(async move {
             run_client_ws_session(
                 url,
-                #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-                connector,
+                #[cfg(feature = "tls")]
+                tls_config,
+                #[cfg(not(feature = "tls"))]
+                tls_config,
                 auth_payload,
                 session_id,
                 config,
@@ -511,34 +534,14 @@ impl WebSocketClientDriver {
 }
 
 #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-fn build_root_cert_store(
-    #[cfg(feature = "native-roots")] native_certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-) -> Result<rustls::RootCertStore, WebSocketError> {
-    let mut roots = rustls::RootCertStore::empty();
-    #[cfg(feature = "native-roots")]
-    {
-        let _ = roots.add_parsable_certificates(native_certs);
-    }
-    #[cfg(feature = "webpki-roots")]
-    {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
+fn build_rustls_client_config(
+    roots: rustls::RootCertStore,
+) -> Result<Arc<rustls::ClientConfig>, WebSocketError> {
     if roots.is_empty() {
         return Err(WebSocketError::InvalidConfig(
             "no trusted TLS root certificates loaded",
         ));
     }
-    Ok(roots)
-}
-
-#[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-fn default_tls_connector() -> Result<tokio_tungstenite::Connector, WebSocketError> {
-    #[cfg(feature = "native-roots")]
-    let native_certs = rustls_native_certs::load_native_certs().certs;
-    let roots = build_root_cert_store(
-        #[cfg(feature = "native-roots")]
-        native_certs,
-    )?;
     // Ring is the explicitly selected provider for this crate.
     #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -548,7 +551,34 @@ fn default_tls_connector() -> Result<tokio_tungstenite::Connector, WebSocketErro
     .map_err(|_| WebSocketError::InvalidConfig("invalid TLS protocol versions"))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+    Ok(Arc::new(config))
+}
+
+#[cfg(feature = "native-roots")]
+fn build_native_root_store(
+    native_certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+) -> Result<rustls::RootCertStore, WebSocketError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let _ = roots.add_parsable_certificates(native_certs);
+    if roots.is_empty() {
+        return Err(WebSocketError::InvalidConfig(
+            "no trusted native TLS root certificates loaded",
+        ));
+    }
+    Ok(roots)
+}
+
+#[cfg(feature = "native-roots")]
+fn native_roots_tls_config() -> Result<Arc<rustls::ClientConfig>, WebSocketError> {
+    let native_certs = rustls_native_certs::load_native_certs().certs;
+    build_rustls_client_config(build_native_root_store(native_certs)?)
+}
+
+#[cfg(feature = "webpki-roots")]
+fn webpki_roots_tls_config() -> Result<Arc<rustls::ClientConfig>, WebSocketError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    build_rustls_client_config(roots)
 }
 
 async fn close_handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -712,7 +742,7 @@ fn configured_socket(addr: SocketAddr, send_buffer: Option<u32>) -> std::io::Res
 async fn connect_tcp(
     url: &str,
     send_buffer: Option<u32>,
-) -> std::io::Result<tokio::net::TcpStream> {
+) -> std::io::Result<(tokio::net::TcpStream, String)> {
     use std::io::{Error, ErrorKind};
     use tokio_tungstenite::tungstenite::http::Uri;
     let uri = url
@@ -721,7 +751,8 @@ async fn connect_tcp(
     let host = uri
         .host()
         .ok_or(ErrorKind::InvalidInput)?
-        .trim_matches(['[', ']']);
+        .trim_matches(['[', ']'])
+        .to_owned();
     let port = uri
         .port_u16()
         .unwrap_or(if uri.scheme_str() == Some("wss") {
@@ -729,8 +760,11 @@ async fn connect_tcp(
         } else {
             80
         });
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await?
+        .collect();
     let mut last_error = Error::from(ErrorKind::AddrNotAvailable);
-    for addr in tokio::net::lookup_host((host, port)).await? {
+    for addr in addrs {
         let result = async {
             let socket = configured_socket(addr, send_buffer)?;
             let stream = socket.connect(addr).await?;
@@ -739,7 +773,7 @@ async fn connect_tcp(
         }
         .await;
         match result {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return Ok((stream, host)),
             Err(error) => last_error = error,
         }
     }
@@ -768,9 +802,8 @@ fn client_response(
 #[allow(clippy::too_many_arguments)]
 async fn run_client_ws_session(
     url: String,
-    #[cfg(any(feature = "native-roots", feature = "webpki-roots"))] connector: Option<
-        tokio_tungstenite::Connector,
-    >,
+    #[cfg(feature = "tls")] tls_config: Option<Arc<rustls::ClientConfig>>,
+    #[cfg(not(feature = "tls"))] _tls_config: Option<()>,
     auth_payload: Vec<u8>,
     session_id: SessionId,
     config: WebSocketConfig,
@@ -780,19 +813,58 @@ async fn run_client_ws_session(
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(config.handshake_timeout_ms);
     let ws_cfg = config.tungstenite_config();
-    #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-    let encrypted = connector.is_some();
-    #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-    let encrypted = false;
+    #[cfg(feature = "tls")]
+    if let Some(tls_cfg) = tls_config {
+        let connect_fut = async {
+            let (tcp, host) = connect_tcp(&url, config.tcp_send_buffer_bytes)
+                .await
+                .map_err(|_| ())?;
+            let server_name = rustls::pki_types::ServerName::try_from(host).map_err(|_| ())?;
+            let tls_stream = tokio_rustls::TlsConnector::from(tls_cfg)
+                .connect(server_name, tcp)
+                .await
+                .map_err(|_| ())?;
+            client_async_with_config(&url, tls_stream, Some(ws_cfg))
+                .await
+                .map_err(|_| ())
+        };
+        let ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
+            Ok((s, _)) => s,
+            Err(error) => {
+                report_handshake_error(
+                    error,
+                    &event_tx,
+                    session_id,
+                    reelback_core::TransportFaultKind::ConnectFailed,
+                )
+                .await;
+                return;
+            }
+        };
+        run_client_ws_handshake(
+            ws,
+            true,
+            deadline,
+            auth_payload,
+            session_id,
+            config,
+            shutdown_rx,
+            event_tx,
+            rt,
+        )
+        .await;
+        return;
+    }
+
     let connect_fut = async {
-        let stream = connect_tcp(&url, config.tcp_send_buffer_bytes).await?;
-        #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-        let result = client_async_tls_with_config(&url, stream, Some(ws_cfg), connector).await;
-        #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-        let result = client_async_with_config(&url, stream, Some(ws_cfg)).await;
-        result
+        let (tcp, _host) = connect_tcp(&url, config.tcp_send_buffer_bytes)
+            .await
+            .map_err(|_| ())?;
+        client_async_with_config(&url, tcp, Some(ws_cfg))
+            .await
+            .map_err(|_| ())
     };
-    let mut ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
+    let ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
         Ok((s, _)) => s,
         Err(error) => {
             report_handshake_error(
@@ -805,7 +877,34 @@ async fn run_client_ws_session(
             return;
         }
     };
+    run_client_ws_handshake(
+        ws,
+        false,
+        deadline,
+        auth_payload,
+        session_id,
+        config,
+        shutdown_rx,
+        event_tx,
+        rt,
+    )
+    .await;
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn run_client_ws_handshake<S>(
+    mut ws: WebSocketStream<S>,
+    encrypted: bool,
+    deadline: Instant,
+    auth_payload: Vec<u8>,
+    session_id: SessionId,
+    config: WebSocketConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+    event_tx: EventSender,
+    rt: Handle,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let cli_max_rel = u32::try_from(config.max_reliable_message).unwrap_or(u32::MAX);
     let cli_max_unrel = u32::try_from(config.max_unreliable_payload).unwrap_or(u32::MAX);
     let Ok(req_bytes) = encode_handshake_request(cli_max_rel, cli_max_unrel, &auth_payload) else {

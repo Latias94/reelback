@@ -477,8 +477,10 @@ fn main() {
     fresh driver/Worker per dial or fallback attempt).
   - **`reelback-ws`** (backed by **`reelback-driver-tokio`**): native `ws://`/`wss://` `ReliableFallback`
     using `WebSocketConfig::wan_fallback()` (Latest-Wins `UnreliableLatest` coalescing +
-    `tcp_send_buffer_bytes: Some(16 * 1024)`). Defaults to `native-roots` (zero `CDLA-Permissive-2.0`),
-    with optional `webpki-roots` or `default-features = false` for plain `ws://`/TLS-proxy setups.
+    `tcp_send_buffer_bytes: Some(16 * 1024)`). `WebSocketClientDriver::connect` takes a compile-time
+    feature-gated `WebSocketTlsConfig` (`NativeRoots` via default `native-roots` with zero
+    `CDLA-Permissive-2.0`, `WebPkiRoots` via `webpki-roots`, `Custom(Arc<rustls::ClientConfig>)`
+    via standalone `tls`, or `Plaintext` with `default-features = false` for plain `ws://`/TLS-proxy setups).
   - **`reelback-webrtc`** (`str0m`, zero `tokio`, six SCTP DataChannels) & **`reelback-steam`**
     (`#![no_std]` Valve GNS / `SteamworksGnsBackend<S>`).
   - **Non-blocking server authentication**: All server drivers support synchronous `AuthHook` as

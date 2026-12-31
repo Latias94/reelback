@@ -279,7 +279,14 @@ fn main() {
                 .unwrap(),
             ),
             TransportKind::Ws => Box::new(
-                WebSocketClientDriver::connect(ws_url.clone(), token, ws_cfg, rt.handle()).unwrap(),
+                WebSocketClientDriver::connect(
+                    ws_url.clone(),
+                    reelback_ws::WebSocketTlsConfig::Plaintext,
+                    token,
+                    ws_cfg,
+                    rt.handle(),
+                )
+                .unwrap(),
             ),
             TransportKind::WebRtc => Box::new(
                 UdpWebRtcClientAdapter::connect_loopback(

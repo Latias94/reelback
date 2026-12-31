@@ -48,6 +48,7 @@ fn ws_client(rt: &Runtime, url: &str) -> Box<dyn ClientTransport> {
     Box::new(
         WebSocketClientDriver::connect(
             url.to_owned(),
+            reelback_ws::WebSocketTlsConfig::Plaintext,
             Vec::new(),
             WebSocketConfig::default(),
             rt.handle(),
@@ -444,6 +445,7 @@ fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_ws() {
     check_post_connect_rejections(&mut game, WS, |_| {
         WebSocketClientDriver::connect(
             url.clone(),
+            reelback_ws::WebSocketTlsConfig::Plaintext,
             Vec::new(),
             WebSocketConfig::default(),
             rt.handle(),
@@ -524,6 +526,7 @@ fn current_thread_fallback_disconnect_flushes_ws_close_code_to_server() {
                 Ok(Box::new(
                     WebSocketClientDriver::connect(
                         url.clone(),
+                        reelback_ws::WebSocketTlsConfig::Plaintext,
                         Vec::new(),
                         WebSocketConfig::default(),
                         &handle,

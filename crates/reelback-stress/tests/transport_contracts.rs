@@ -953,9 +953,23 @@ mod loopback_contracts {
         let url = format!("ws://{}", s.local_addr());
         reject(
             &rt,
-            WebSocketClientDriver::connect(url.clone(), vec![3], cfg, rt.handle()).unwrap(),
+            WebSocketClientDriver::connect(
+                url.clone(),
+                reelback_ws::WebSocketTlsConfig::Plaintext,
+                vec![3],
+                cfg,
+                rt.handle(),
+            )
+            .unwrap(),
         );
-        let c = WebSocketClientDriver::connect(url, vec![1], cfg, rt.handle()).unwrap();
+        let c = WebSocketClientDriver::connect(
+            url,
+            reelback_ws::WebSocketTlsConfig::Plaintext,
+            vec![1],
+            cfg,
+            rt.handle(),
+        )
+        .unwrap();
         exercise(&rt, s, vec![c], Pressure::Credits);
     }
     #[test]

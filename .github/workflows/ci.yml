@@ -94,6 +94,10 @@ jobs:
           cargo check --locked -p reelback --no-default-features --features baryx-character
           cargo check --locked -p reelback --no-default-features --features baryx-2d,baryx-character
           cargo clippy --locked -p reelback-baryx --no-default-features -- -D warnings
+          cargo test --locked -p reelback-ws --no-default-features --lib
+          cargo test --locked -p reelback-ws --no-default-features --features tls --lib
+          cargo test --locked -p reelback-ws --no-default-features --features native-roots --lib
+          cargo test --locked -p reelback-ws --no-default-features --features webpki-roots --lib
           cargo package --locked --workspace --exclude reelback-stress --list
           cargo publish --locked --dry-run -p reelback-wire
 

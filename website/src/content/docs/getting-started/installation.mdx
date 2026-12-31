@@ -36,7 +36,7 @@ never pollute your simulation or Wasm build graph:
 - `reelback-driver-tokio` — Shared bounded Tokio queues, non-blocking deferred auth, and telemetry core backing `reelback-webtransport-native` and `reelback-ws`.
 - `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed stream pool, 10–13 day self-signed certs + `CertBootstrapServer`).
 - `reelback-webtransport-web` — Browser Wasm32 WebTransport + WebSocket zero-COOP/COEP Dedicated Worker.
-- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` (`native-roots` default, optional `webpki-roots` or `default-features = false` for plain `ws://`, automatic `input_redundancy = 1` clamping).
+- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` with compile-time `WebSocketTlsConfig` (`native-roots` default, optional `webpki-roots` or standalone `tls`, or `default-features = false` for plain `ws://`, automatic `input_redundancy = 1` clamping).
 - `reelback-webrtc` — Sans-IO ICE-Lite + DTLS + SCTP six-lane DataChannels (`str0m`, zero `tokio`).
 - `reelback-steam` — `#![no_std]` Valve GameNetworkingSockets / Steam SDR six-lane driver.
 - `reelback-relay` — `#![no_std]` Mode C zero-physics co-op `RoomRelayServer` and `RelayClient`.

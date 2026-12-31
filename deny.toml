@@ -31,7 +31,6 @@ skip = [
     { name = "rand_core", version = "0.9" },
     { name = "syn", version = "2" },
     { name = "synstructure", version = "0.13" },
-    { name = "webpki-roots", version = "0.26" },
     { name = "windows-link", version = "0.2" },
     { name = "windows-sys", version = "0.52" },
 ]

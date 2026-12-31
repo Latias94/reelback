@@ -2,12 +2,15 @@
 //! implementation for Reelback (ADR-0003).
 //!
 //! # Key Guarantees
-//! - Pure Rust TLS (`native-roots` enabled by default using `rustls` + `rustls-native-certs`,
-//!   optional `webpki-roots` feature, or custom `rustls::ClientConfig` via
-//!   `WebSocketClientDriver::connect_with_tls_config`) with zero `openssl-sys` or
-//!   `CDLA-Permissive-2.0` default dependencies.
-//! - Disable default features (`default-features = false`) for plain `ws://` / TLS-proxy deployments
-//!   without pulling any root certificate store crate.
+//! - **Compile-time TLS policy via [`WebSocketTlsConfig`]**: callers pass
+//!   [`WebSocketTlsConfig::Plaintext`] for `ws://`, or a feature-gated TLS variant (`NativeRoots`
+//!   via default `native-roots`, `WebPkiRoots` via `webpki-roots`, or
+//!   `Custom(Arc<rustls::ClientConfig>)` via `tls`) for `wss://`. Workspace
+//!   `default-features = false` misconfigurations fail at **compile time** at the call site
+//!   instead of at runtime, Cargo feature unification never merges trust stores implicitly, and
+//!   mismatched `ws://`/`wss://` schemes fail closed.
+//! - Zero `openssl-sys` and zero `CDLA-Permissive-2.0` default dependencies (`native-roots` uses
+//!   MIT/Apache-2.0 `rustls` + `tokio-rustls` + `rustls-native-certs` with `ring`).
 //! - Server endpoints support serial `AuthHook` (`bind`), bounded concurrent logins
 //!   (`bind_concurrent`), or two-phase non-blocking deferred auth (`bind_deferred_auth` via
 //!   `ServerTransport::{poll_auth_requests, complete_auth}`).
@@ -26,20 +29,28 @@
 //! ```rust,no_run
 //! use std::net::Ipv4Addr;
 //! use reelback_core::PeerId;
-//! use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
+//! use reelback_ws::{
+//!     WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver, WebSocketTlsConfig,
+//! };
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let rt = tokio::runtime::Runtime::new()?;
 //! let cfg = WebSocketConfig::wan_fallback();
 //! let server = WebSocketServerDriver::bind(
 //!     (Ipv4Addr::LOCALHOST, 0).into(),
-//!     cfg.clone(),
+//!     cfg,
 //!     |token: &[u8]| if token == b"ok" { Ok(PeerId(1)) } else { Err(401) },
 //!     rt.handle(),
 //! )?;
 //!
 //! let url = format!("ws://{}", server.local_addr());
-//! let _client = WebSocketClientDriver::connect(url, b"ok".to_vec(), cfg, rt.handle())?;
+//! let _client = WebSocketClientDriver::connect(
+//!     url,
+//!     WebSocketTlsConfig::Plaintext,
+//!     b"ok".to_vec(),
+//!     cfg,
+//!     rt.handle(),
+//! )?;
 //! # Ok(())
 //! # }
 //! ```
@@ -60,7 +71,10 @@
 pub mod driver;
 pub mod protocol;
 
-pub use driver::{WebSocketClientDriver, WebSocketConfig, WebSocketError, WebSocketServerDriver};
+pub use driver::{
+    WebSocketClientDriver, WebSocketConfig, WebSocketError, WebSocketServerDriver,
+    WebSocketTlsConfig,
+};
 pub use protocol::{
     HandshakeRequest, HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES, ProtocolError, WS_PROTOCOL_VERSION,
 };

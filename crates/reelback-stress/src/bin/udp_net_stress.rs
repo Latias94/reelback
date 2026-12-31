@@ -256,6 +256,7 @@ fn run_fairness(
     let mut ws_comp: Option<(WebSocketClientDriver, bool, usize, usize)> = if tcp_competitor {
         let drv = WebSocketClientDriver::connect(
             format!("ws://{server_ip}:{ws_port}/"),
+            reelback_ws::WebSocketTlsConfig::Plaintext,
             b"tcp-comp".to_vec(),
             ws_config(),
             rt.handle(),

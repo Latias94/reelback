@@ -262,70 +262,127 @@ async fn continuously_busy_lanes_each_win_once_in_three_frames()
     Ok(())
 }
 
-#[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
 #[test]
-fn explicit_tls_connector_builds_rustls_client_config() {
-    assert!(matches!(
-        default_tls_connector(),
-        Ok(tokio_tungstenite::Connector::Rustls(_))
-    ));
-    #[cfg(all(feature = "native-roots", not(feature = "webpki-roots")))]
-    {
-        assert!(matches!(
-            build_root_cert_store(Vec::new()),
-            Err(WebSocketError::InvalidConfig(_))
-        ));
-    }
-    #[cfg(feature = "webpki-roots")]
-    {
-        assert!(
-            build_root_cert_store(
-                #[cfg(feature = "native-roots")]
-                Vec::new(),
-            )
-            .is_ok()
-        );
-        assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
-        assert!(
-            webpki_roots::TLS_SERVER_ROOTS
-                .iter()
-                .any(|r| r.name_constraints.is_some())
-        );
-    }
-}
-
-#[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-#[tokio::test]
-async fn connect_with_tls_config_rejects_plaintext_ws_scheme()
--> Result<(), Box<dyn std::error::Error>> {
-    #[allow(deprecated)]
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
-    let res = WebSocketClientDriver::connect_with_tls_config(
-        "ws://127.0.0.1:9".to_string(),
-        Arc::new(config),
-        Vec::new(),
-        WebSocketConfig::default(),
-        &Handle::current(),
-    );
-    assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
-    Ok(())
-}
-
-#[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-#[tokio::test]
-async fn plaintext_only_build_rejects_wss_without_root_store_feature() {
+fn plaintext_config_rejects_wss_scheme() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let Ok(rt) = rt else {
+        return;
+    };
     let res = WebSocketClientDriver::connect(
         "wss://127.0.0.1:9".to_string(),
+        WebSocketTlsConfig::Plaintext,
+        Vec::new(),
+        WebSocketConfig::default(),
+        rt.handle(),
+    );
+    assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
+}
+
+#[cfg(feature = "native-roots")]
+#[tokio::test]
+async fn native_roots_is_isolated_from_webpki_and_rejects_plaintext_ws() {
+    // Even when `webpki-roots` is simultaneously enabled via Cargo feature unification,
+    // an empty native cert list must fail closed instead of silently merging Mozilla roots.
+    assert!(matches!(
+        build_native_root_store(Vec::new()),
+        Err(WebSocketError::InvalidConfig(_))
+    ));
+    assert!(native_roots_tls_config().is_ok());
+    let res = WebSocketClientDriver::connect(
+        "ws://127.0.0.1:9".to_string(),
+        WebSocketTlsConfig::NativeRoots,
         Vec::new(),
         WebSocketConfig::default(),
         &Handle::current(),
     );
     assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
+}
+
+#[cfg(feature = "webpki-roots")]
+#[tokio::test]
+async fn webpki_roots_builds_mozilla_store_and_rejects_plaintext_ws() {
+    assert!(webpki_roots_tls_config().is_ok());
+    assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
+    assert!(
+        webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .any(|r| r.name_constraints.is_some())
+    );
+    let res = WebSocketClientDriver::connect(
+        "ws://127.0.0.1:9".to_string(),
+        WebSocketTlsConfig::WebPkiRoots,
+        Vec::new(),
+        WebSocketConfig::default(),
+        &Handle::current(),
+    );
+    assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn custom_tls_config_rejects_plaintext_ws_and_fails_closed_against_non_tls_peer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use reelback_core::{ClientTransport, ClientTransportEvent};
+    #[allow(deprecated)]
+    let tls_config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth(),
+    );
+    let res = WebSocketClientDriver::connect(
+        "ws://127.0.0.1:9".to_string(),
+        WebSocketTlsConfig::Custom(Arc::clone(&tls_config)),
+        Vec::new(),
+        WebSocketConfig::default(),
+        &Handle::current(),
+    );
+    assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
+
+    // Dialing a plain TCP listener with `WebSocketTlsConfig::Custom` runs a real tokio-rustls
+    // handshake and fails closed with ConnectFailed when the peer closes/sends non-TLS bytes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let accept_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::AsyncWriteExt;
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let mut client = WebSocketClientDriver::connect(
+        format!("wss://{addr}"),
+        WebSocketTlsConfig::Custom(tls_config),
+        Vec::new(),
+        WebSocketConfig::default(),
+        &Handle::current(),
+    )?;
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let terminal = loop {
+        events.clear();
+        let _ = client.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
+        if let Some(ev) = events.pop() {
+            break Some(ev);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    accept_task.abort();
+    assert_eq!(
+        terminal,
+        Some(ClientTransportEvent::Disconnected {
+            reason: DisconnectReason::TransportFault(
+                reelback_core::TransportFaultKind::ConnectFailed
+            ),
+        })
+    );
+    Ok(())
 }
 
 #[tokio::test]

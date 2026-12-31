@@ -267,15 +267,34 @@ def check_crate_dag(errors: list[str]) -> None:
 
 
 def check_default_license_purity(errors: list[str]) -> None:
-    """Ensure default feature trees never pull CDLA-Permissive-2.0 (`webpki-roots`)."""
+    """Ensure default and narrow feature trees honor license and TLS feature boundaries."""
     offline = "--offline" in sys.argv[1:]
-    for crate in ("reelback", "reelback-baryx", "reelback-ws", "reelback-udp"):
+    feature_checks: list[tuple[str, list[str], set[str], str]] = [
+        ("reelback", [], {"webpki-roots"}, "default features must not pull CDLA-Permissive-2.0"),
+        ("reelback-baryx", [], {"webpki-roots"}, "default features must not pull CDLA-Permissive-2.0"),
+        ("reelback-ws", [], {"webpki-roots"}, "default features must not pull CDLA-Permissive-2.0"),
+        ("reelback-udp", [], {"webpki-roots"}, "default features must not pull CDLA-Permissive-2.0"),
+        (
+            "reelback-ws",
+            ["--no-default-features"],
+            {"rustls", "tokio-rustls", "rustls-native-certs", "webpki-roots"},
+            "`--no-default-features` must stay free of TLS crates",
+        ),
+        (
+            "reelback-ws",
+            ["--no-default-features", "--features", "tls"],
+            {"rustls-native-certs", "webpki-roots"},
+            "`tls` feature must stay free of root-store crates",
+        ),
+    ]
+    for crate, extra_flags, forbidden, reason in feature_checks:
         cmd = [
             "cargo",
             "tree",
             "--locked",
             "-p",
             crate,
+            *extra_flags,
             "--edges",
             "normal,build",
             "--prefix",
@@ -296,14 +315,14 @@ def check_default_license_purity(errors: list[str]) -> None:
         )
         if proc.returncode != 0:
             stderr = (proc.stderr or "").strip()
-            errors.append(f"[LICENSE] `cargo tree` failed for default features of `{crate}`: {stderr}")
+            errors.append(
+                f"[LICENSE] `cargo tree` failed for `{crate}` ({' '.join(extra_flags) or 'default'}): {stderr}"
+            )
             continue
         for line in (proc.stdout or "").splitlines():
             pkg = line.strip().split(" ", 1)[0]
-            if pkg == "webpki-roots":
-                errors.append(
-                    f"[LICENSE] default features of `{crate}` must not pull `webpki-roots` (CDLA-Permissive-2.0)"
-                )
+            if pkg in forbidden:
+                errors.append(f"[LICENSE] `{crate}` ({reason}): forbidden dependency `{pkg}`")
                 break
 
 

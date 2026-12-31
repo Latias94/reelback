@@ -39,9 +39,10 @@ Mode B sends client inputs on `Lane::UnreliableFast` in `0x4A` bundles. A single
   automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
   `Lane::UnreliableLatest` payloads under send-queue backpressure. On public WANs, use
   `WebSocketConfig::wan_fallback()` (Latest-Wins snapshot coalescing plus a tight
-  `tcp_send_buffer_bytes: Some(16 * 1024)` kernel `SO_SNDBUF` cap). `reelback-ws` defaults to
-  `native-roots` (optional `webpki-roots`, or `default-features = false` for plain `ws://`
-  / TLS-proxy deployments).
+  `tcp_send_buffer_bytes: Some(16 * 1024)` kernel `SO_SNDBUF` cap). `WebSocketClientDriver::connect`
+  takes an explicit compile-time feature-gated `WebSocketTlsConfig` (`NativeRoots` default via
+  `native-roots`, `WebPkiRoots` via `webpki-roots`, `Custom` via standalone `tls`, or `Plaintext`
+  with `default-features = false` for plain `ws://` / TLS-proxy deployments).
 - **Automatic Transport Fallback, Visibility & `AuthRejectReason` Symmetry**: `FallbackTransportDriver`
   dials ordered `ClientTransport` candidates (`UDP -> WebTransport -> WebSocket` on native,
   `WebTransportWebDriver -> WebSocketWebDriver` in browsers) with Happy Eyeballs stagger and

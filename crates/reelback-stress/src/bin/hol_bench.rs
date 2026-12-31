@@ -363,8 +363,14 @@ fn run_client_process(
     {
         let ws_cfg = ws_config();
         let url = format!("ws://{server_ip}:{ws_port}/");
-        let mut cli =
-            WebSocketClientDriver::connect(url, b"hol-ws".to_vec(), ws_cfg, rt.handle()).unwrap();
+        let mut cli = WebSocketClientDriver::connect(
+            url,
+            reelback_ws::WebSocketTlsConfig::Plaintext,
+            b"hol-ws".to_vec(),
+            ws_cfg,
+            rt.handle(),
+        )
+        .unwrap();
         results.push(run_client_side("WebSocket (TCP 1-Stream)", &mut cli));
     }
     print_table(&results);

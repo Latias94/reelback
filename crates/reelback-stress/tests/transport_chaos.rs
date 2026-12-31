@@ -446,7 +446,14 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 .unwrap(),
             ),
             2 => Box::new(
-                WebSocketClientDriver::connect(ws_url.clone(), token, ws_cfg, rt.handle()).unwrap(),
+                WebSocketClientDriver::connect(
+                    ws_url.clone(),
+                    reelback_ws::WebSocketTlsConfig::Plaintext,
+                    token,
+                    ws_cfg,
+                    rt.handle(),
+                )
+                .unwrap(),
             ),
             _ => Box::new(
                 UdpWebRtcClientAdapter::connect_loopback(

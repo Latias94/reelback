@@ -345,7 +345,7 @@ fn main() {
   - **`reelback-udp`**：`#![no_std]` Sans-IO Noise-NKpsk 前向保密 ChaCha20-Poly1305 + BLAKE3 抗放大 Cookie + 4 路独立选择性 ARQ 可靠窗口 + GNS 1-MTU 平滑 + 延迟/丢包/ALR 拥塞控制（`CongestionConfig`）+ RFC 8899 黑洞 PMTU 降级（`1200 -> 1024 -> 576`）；开启 `std` 提供零 `tokio` 的非阻塞 `UdpServerDriver`/`UdpClientDriver`/`UdpSocketBridge::from_socket`。
   - **`reelback-webtransport-native`**（复用 **`reelback-driver-tokio`**）：原生 QUIC/WebTransport，固定 `2..=4` 多路流池（`Ordered`、`Gameplay`、`Unordered`、`Bulk`）、10–13 天自签证书 `SelfSignedIdentity` 与 HTTP `/cert-hash` `CertBootstrapServer`。
   - **`reelback-webtransport-web`**：`#![no_std]` Wasm32 `WebTransportWebDriver` + `WebSocketWebDriver`，共享零 COOP/COEP 内嵌 Dedicated Worker（`WORKER_SCRIPT_SOURCE`；每次拨号或回退必须创建新驱动与独立 Worker，严禁复用）。
-  - **`reelback-ws`**（复用 **`reelback-driver-tokio`**）：原生 `ws://`/`wss://` `ReliableFallback`，使用 `WebSocketConfig::wan_fallback()`（Latest-Wins 覆盖 `UnreliableLatest` + `tcp_send_buffer_bytes: Some(16 * 1024)`）；默认 `native-roots`（零 `CDLA-Permissive-2.0`），可选 `webpki-roots` 或 `default-features = false` 用于纯 `ws://` / 反代。
+  - **`reelback-ws`**（复用 **`reelback-driver-tokio`**）：原生 `ws://`/`wss://` `ReliableFallback`，使用 `WebSocketConfig::wan_fallback()`（Latest-Wins 覆盖 `UnreliableLatest` + `tcp_send_buffer_bytes: Some(16 * 1024)`）；`WebSocketClientDriver::connect` 要求显式传入编译期受检的 `WebSocketTlsConfig`（默认 `native-roots` 零 `CDLA-Permissive-2.0`、可选 `webpki-roots`、独立 `tls` 传入 `Custom`，或 `default-features = false` 仅开放 `Plaintext` / 反代服务端）。
   - **`reelback-webrtc`**（基于 `str0m`、零 `tokio`、6 条 SCTP 数据通道）与 **`reelback-steam`**（`#![no_std]` Valve GNS / `SteamworksGnsBackend<S>`）。
   - **非阻塞服务端鉴权**：全部服务端驱动均同时支持同步 `AuthHook` 与两阶段异步延迟鉴权（`ServerTransport::{poll_auth_requests, complete_auth}`），查库或验票绝不阻塞固定模拟帧。
 - **自动回退、可见性透传与公网出口预算**：
