@@ -659,9 +659,9 @@ fn main() {
             let key = EntityKey::new(NetworkEntityId::new(1 + i).unwrap(), 0);
             let x = (i % 20) as f32 * 2.0 - 20.0;
             let z = (i / 20) as f32 * 2.0 - 10.0;
-            let id = host
-                .create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, z)))
-                .unwrap();
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, z));
+            desc.angular_damping = 0.2;
+            let id = host.create_replicated_body(key, desc).unwrap();
             host.world_mut()
                 .attach_shape(
                     id,
@@ -670,7 +670,7 @@ fn main() {
                 .unwrap();
             keys.push(key);
         }
-        for t in 0..260u64 {
+        for t in 0..600u64 {
             host.step(
                 BeforeFrame(t),
                 &[],
@@ -681,12 +681,26 @@ fn main() {
                 ),
             )
             .unwrap();
+            if keys.iter().all(|&k| {
+                !host
+                    .world()
+                    .is_body_awake(host.body_id(k).unwrap())
+                    .unwrap()
+            }) {
+                break;
+            }
         }
         let targets: Vec<(EntityKey, ReconcileKinematics)> = keys
             .iter()
             .map(|&k| {
                 let id = host.body_id(k).unwrap();
-                assert!(!host.world().is_body_awake(id).unwrap());
+                assert!(
+                    !host.world().is_body_awake(id).unwrap(),
+                    "body {k:?} ({id:?}) still awake after settling: pos={:?}, vel={:?}, sleep_time={:?}",
+                    host.world().body_transform(id),
+                    host.world().body_velocity(id),
+                    host.world().body_sleep_time(id),
+                );
                 let tf = host.world().body_transform(id).unwrap();
                 (
                     k,
