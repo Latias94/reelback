@@ -6,9 +6,11 @@ use crate::engine::{Correction, Hooks};
 #[cfg(any(feature = "character", feature = "vehicle"))]
 use crate::host::map_reconcile_outcome;
 use crate::{BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics};
+#[cfg(feature = "vehicle")]
+use baryx_3d::BodyType;
 use baryx_3d::{
-    BodyDesc3d, BodyId, BodyPose3d, BodyType, CustomConstraintRegistry3d, PhysicsError, Quat,
-    SyncTransactionScratch3d, Vec3, World3d, World3dSnapshot,
+    BodyDesc3d, BodyId, BodyPose3d, CustomConstraintRegistry3d, Quat, SyncTransactionScratch3d,
+    Vec3, World3d, World3dSnapshot,
 };
 #[cfg(any(feature = "character", feature = "vehicle"))]
 use verim::fp_guard::DeterministicFpGuard;
@@ -51,84 +53,6 @@ impl Hooks<Dim3d> for Dim3d {
         let (lv, av) = world.body_velocity(id).ok_or(BaryxError::UnknownBody(id))?;
         correction(cur, lv, av, local, target)
     }
-    fn validate_extra_candidate_pairs(
-        world: &World3d,
-        remaining_pairs: usize,
-    ) -> Result<(), PhysicsError> {
-        validate_kinematic_solid_pairs(world, remaining_pairs)
-    }
-}
-
-// Baryx 0.7.0's `count_awake_candidate_pairs_up_to` skips non-sensor Kinematic vs non-Dynamic
-// non-HalfSpace overlaps, whereas broadphase ingestion + `detect` still budget them before
-// narrowphase filtering. Count only this disjoint pair subset so checkpoint imports never pass
-// capacity validation and immediately fail on their first step.
-fn validate_kinematic_solid_pairs(
-    world: &World3d,
-    mut remaining: usize,
-) -> Result<(), PhysicsError> {
-    use alloc::{collections::BTreeSet, vec::Vec};
-    use baryx_3d::{QueryFilter3d, Shape3d, Transform3, WorldPos3};
-
-    let spec = world.config().speculative_distance;
-    let mut non_dyn_solids = BTreeSet::new();
-    world.visit_shapes(|id, body, desc| {
-        if !desc.is_sensor
-            && !desc.shape.is_empty()
-            && !matches!(desc.shape.baked(), Shape3d::HalfSpace(_))
-            && world.is_body_enabled(body) == Some(true)
-            && world.body_type(body) != Some(BodyType::Dynamic)
-        {
-            non_dyn_solids.insert(id);
-        }
-    });
-    if non_dyn_solids.is_empty() {
-        return Ok(());
-    }
-    let mut visited = BTreeSet::new();
-    let mut hits = Vec::new();
-    let mut result = Ok(());
-    world.visit_shapes(|id, body, desc| {
-        if result.is_err()
-            || desc.is_sensor
-            || desc.shape.is_empty()
-            || world.body_type(body) != Some(BodyType::Kinematic)
-            || world.is_body_awake(body) != Some(true)
-        {
-            return;
-        }
-        let Some(pose) = world.body_transform(body) else {
-            result = Err(PhysicsError::InvalidHandle);
-            return;
-        };
-        let local = desc.shape.compute_aabb(Transform3 {
-            p: pose.q.rotate(desc.local_transform.p),
-            q: pose.q * desc.local_transform.q,
-        });
-        let mut aabb = pose.p.conservative_world_aabb(local);
-        let pad = Vec3::splat(spec);
-        aabb.min -= pad;
-        aabb.max += pad;
-        let filter = QueryFilter3d {
-            collision: desc.filter,
-            exclude_body: Some(body),
-            ..QueryFilter3d::ALL
-        };
-        result = world.query_aabb(aabb, filter, &mut hits);
-        if result.is_ok() {
-            visited.insert(id);
-            let extra = hits
-                .iter()
-                .filter(|other| non_dyn_solids.contains(*other) && !visited.contains(*other))
-                .count();
-            if extra > remaining {
-                result = Err(PhysicsError::CapacityExceeded);
-            } else {
-                remaining -= extra;
-            }
-        }
-    });
-    result
 }
 fn correction(
     cur: BodyPose3d<Vec3>,
@@ -268,25 +192,6 @@ impl BaryxAdapter3d {
         let is_dynamic = body_type == Some(BodyType::Dynamic);
         let sleep_matches = !is_dynamic || was_awake != target.authoritative_sleeping;
 
-        // Guard already-sleeping vehicles against spinning wheel samples: baryx-3d 0.7.0's
-        // `set_body_sleeping(true)` returns early when already asleep without re-running
-        // `VehicleConstraint::prevents_sleep()` (0.17 rad/s wheel spin threshold).
-        if is_dynamic
-            && !was_awake
-            && target.authoritative_sleeping
-            && wheels.len() == vehicle.descriptor().wheels.len()
-            && wheels.iter().all(|w| {
-                w.spin_angle.is_finite()
-                    && w.angular_velocity.is_finite()
-                    && w.compression.is_finite()
-            })
-            && wheels
-                .iter()
-                .any(|w| baryx_foundation::math::abs_f32(w.angular_velocity) > 0.17)
-        {
-            return Err(PhysicsError::InvalidParameter.into());
-        }
-
         let policy = self.reconcile_policy();
         let chassis_in_deadband = sleep_matches && self.in_deadband(&c);
         if !chassis_in_deadband
@@ -297,9 +202,11 @@ impl BaryxAdapter3d {
         }
 
         // Delegate 100% of wheel validation (compression bounds, locked differentials, tracked
-        // banks) and `wheel_tolerance` classification directly to `baryx-vehicle`. When the
-        // chassis is inside Reelback's deadband, supply its current pose/velocities so `baryx`
-        // skips chassis mutation while still validating and applying wheel-only updates.
+        // banks), sleep-veto checks, and `wheel_tolerance` classification directly to
+        // `baryx-vehicle`. When the chassis is inside Reelback's deadband, supply its current
+        // pose/velocities so `baryx` skips chassis mutation while still validating and applying
+        // wheel-only updates and authoritative sleep invariants.
+        let authoritative_sleeping = is_dynamic.then_some(target.authoritative_sleeping);
         let outcome = if chassis_in_deadband {
             let wheel_only_policy = ReconcilePolicy {
                 preserve_warm_start: true,
@@ -313,7 +220,7 @@ impl BaryxAdapter3d {
                 cur_av,
                 wheels,
                 wheel_only_policy,
-                None,
+                authoritative_sleeping,
                 wheel_tolerance,
             )?
         } else {
@@ -324,7 +231,7 @@ impl BaryxAdapter3d {
                 c.angular,
                 wheels,
                 policy,
-                is_dynamic.then_some(target.authoritative_sleeping),
+                authoritative_sleeping,
                 wheel_tolerance,
             )?
         };

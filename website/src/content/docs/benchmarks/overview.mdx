@@ -57,8 +57,8 @@ traffic:
 ### 4. Cross-platform parity and network tests
 
 - **3-way bit-exact parity (`tools/check_wasm_budget.py`)**: Windows `x86_64` == macOS `ARM64` ==
-  Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics (`baryx 0.7.0` +
-  `verim 0.4.3`) + 6-frame forced rollbacks + tick-90 `BARYXWLD v1` hot-join with atomic vehicle
+  Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics (`baryx 0.8.0` +
+  `verim 0.4.4`) + 6-frame forced rollbacks + tick-90 `BARYXWLD v1` hot-join with atomic vehicle
   handle rebinding.
 - **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.016–0.040 ms/tick`** (`<= 2.00 ms`
   budget); full 3-scene client+server+simnet browser demo compresses to **`176.2 KiB` gzip**

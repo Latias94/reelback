@@ -16,7 +16,7 @@
 //! # Feature Flags
 //! - `alloc` *(default)*: Enables owned schema tables, [`ProtocolManifest`], and heap-backed helpers.
 //! - `std`: Enables `std::error::Error` and standard-library conversions (implies `alloc`).
-//! - `verim`: Enables `verim 0.4.3` deterministic fixed-point quantization helpers in [`quant`].
+//! - `verim`: Enables `verim 0.4.4` deterministic fixed-point quantization helpers in [`quant`].
 //!
 //! # Example
 //!

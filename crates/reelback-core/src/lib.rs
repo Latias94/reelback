@@ -52,7 +52,7 @@
 //! # Feature Flags
 //! - `std` *(default)*: Enables `std` support in `reelback-core` and `reelback-wire` (disable for `#![no_std]` / Wasm32).
 //! - `parallel`: Enables zero-dependency worker-pool parallel peer packing inside `ServerRoom` (implies `std`).
-//! - `verim`: Enables `verim 0.4.3` deterministic fixed-point quantization helpers.
+//! - `verim`: Enables `verim 0.4.4` deterministic fixed-point quantization helpers.
 //!
 //! # Example — Listen-Server Room & Application RPC
 //!

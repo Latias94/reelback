@@ -10,6 +10,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Changed
 
+- **Tier-3 physics & deterministic math upgrade (`reelback-baryx`, workspace)**: Upgraded `baryx-{foundation,2d,3d,character,vehicle}` to `0.8.0` and `verim` to `0.4.4`, removed the obsolete `baryx 0.7.0` compatibility workarounds in `reelback-baryx` (`validate_kinematic_solid_pairs` broadphase recounting and the hardcoded `0.17 rad/s` already-sleeping vehicle wheel-spin guard, both now enforced natively upstream by `baryx-3d 0.8.0` and `baryx-vehicle 0.8.0`), and refreshed the 3-way `x86_64 == ARM64 == wasm32` determinism golden digest.
 - **Direct `tokio-rustls` TLS pipeline & dependency deduplication (`reelback-ws`)**: Replaced `tokio-tungstenite` TLS feature edges with direct `tokio-rustls` (`ring` + `tls12`) wrapping over `TcpStream`, added a standalone root-store-free `tls` feature, and eliminated the duplicate `webpki-roots 0.26` dependency from the workspace lockfile and `deny.toml`.
 
 ## [0.2.0] - 2026-12-30

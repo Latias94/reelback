@@ -1,4 +1,4 @@
-//! First-party Tier-3 `baryx 0.7.0` + `verim 0.4.3` physics adapter for Reelback (ADR-0001, ADR-0005).
+//! First-party Tier-3 `baryx 0.8.0` + `verim 0.4.4` physics adapter for Reelback (ADR-0001, ADR-0005).
 //!
 //! Connects `baryx-3d` (and optional `baryx-2d`, `baryx-character`, `baryx-vehicle`) to
 //! `reelback-core`'s capability-tiered traits with zero-allocation CoW snapshot reuse +
@@ -10,7 +10,7 @@
 //! zero-phantom-wall AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` 2D/3D lag
 //! compensation (`LagCompRing2d` / `LagCompRing3d`).
 //!
-//! Both hosts use local `f32` physics with an `f64` global origin and share symmetric Baryx 0.7.0
+//! Both hosts use local `f32` physics with an `f64` global origin and share symmetric Baryx 0.8.0
 //! rollback capacity reservation (`reserve_capacity_parity`), native broadphase capacity
 //! validation (`validate_rollback_capacity`), zero-allocation `SyncTransactionScratch2d`/`3d`
 //! transactions (`TransactionError`), zero-mutation `OverThresholdAction::RejectWithoutMutation`

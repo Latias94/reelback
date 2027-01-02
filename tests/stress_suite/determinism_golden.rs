@@ -31,13 +31,13 @@ use reelback_baryx::{
 const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
-// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.7.0` + `verim 0.4.3`
+// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.8.0` + `verim 0.4.4`
 // with composite `adapter_metadata_digest` (`RBBX3D01` / `state_digest.v1`) folded into
 // `RollbackBackend::state_digest`, typed `CharacterSnapshot3d` / `CharacterVirtual3d::state_digest()`,
 // and atomic `PortableState<Dim3d>` vehicle handle rebinding (verified on Windows x86_64 MSVC,
 // wasm32-unknown-unknown, and macOS ARM64).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("d25ddaa43f7239ca9e8e55bcf21454136fa307acec310742d438a8019f459551");
+    Some("ab5033f63fdafe05a99f8eb95611916d372eca1c118bf21888d277f0369cc49f");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {

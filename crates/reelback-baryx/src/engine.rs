@@ -1,4 +1,4 @@
-//! Static dispatch over Baryx 0.7's symmetric 2D and 3D world APIs.
+//! Static dispatch over Baryx 0.8's symmetric 2D and 3D world APIs.
 use crate::{BaryxCapacityParity, BaryxError, ReconcileKinematics, StageDigestEntry};
 use alloc::vec::Vec;
 #[cfg(feature = "2d")]
@@ -54,14 +54,6 @@ pub trait Hooks<D: BaryxDim> {
         local: [f64; 3],
         target: &ReconcileKinematics,
     ) -> Result<Correction<D>, BaryxError>;
-    /// Supplemental broadphase budget check for pairs not yet counted by upstream
-    /// `validate_rollback_capacity` (e.g. baryx-3d 0.7.0 non-sensor kinematic vs solid static/kinematic).
-    fn validate_extra_candidate_pairs(
-        _world: &D::World,
-        _remaining_pairs: usize,
-    ) -> Result<(), PhysicsError> {
-        Ok(())
-    }
 }
 
 // Only forward identical inherent operations here. All transaction and rollback policy lives in host.
@@ -155,11 +147,6 @@ macro_rules! impl_engine {
                     }
                     <$world>::validate_rollback_capacity(
                         self, p.bodies, p.shapes, p.pairs, p.pages,
-                    )?;
-                    let native_pairs = self.count_awake_candidate_pairs_up_to(p.pairs)?;
-                    <$dim as Hooks<$dim>>::validate_extra_candidate_pairs(
-                        self,
-                        p.pairs.saturating_sub(native_pairs),
                     )?;
                 }
                 Ok(())

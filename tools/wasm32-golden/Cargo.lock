@@ -13,9 +13,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-2d"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df5aad18cbbfe64846a98d8c9ba9447af3b98c92dcf8f13c75c794c81f3b797c"
+checksum = "5bb2f947eec651882e16b75874752814960355ef78bf681999e5336be4cb8a47"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -24,9 +24,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5033b6b4a5dc8e47650c7f48fb08fbcd608054add31082ddf4db654eaff320c"
+checksum = "7d361c82020ef085cf70bb3354c9c53f4c568a0b7e6fc12393264d7012370a6c"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -35,9 +35,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa528c4dd4a413275fdc1dfddf501b9ba6f7222fa63f1af9835155ff2750c622"
+checksum = "bc46045d9027b9f25c89dc4c73153dfeec10279edfff99f4f41f885d8fc3ded6"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -48,18 +48,18 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f728fd0b6f2b80c54e87982d966a10f52ae3e4770024cf633a68d70bdb60236e"
+checksum = "20b165671f04844cd72e08971d9ec0696f275f031e24da6748987bd65cc2e6ae"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48af30a7bd63b43ca0253f84514d57504694f849786c36c190d565545704feae"
+checksum = "bbad4f8135a6400e5257531a1e3debbc073180547eeceaa46e499183835f87cc"
 dependencies = [
  "blake3",
  "verim",
@@ -67,27 +67,27 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a83dd25d8ea42cf69de219a74327d01b809199b0160e41f6be665ce31f6f237d"
+checksum = "7b96c8905662bcde2c6e41be978b815fb2390cc8aa124c3d814f27887d03a37f"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f8312e39651e01d13c118341112758ff0340a99068271b295d0a239d284d585"
+checksum = "0a0f13f29c8ba33e930a0ccc6f028fa5ade686e8fe3a7cae2fa99d7b1e6c3e01"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-vehicle"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fad8e073c2bbea96087fb5f7f5d87cf65e34da2863dbe8fa8b12bd7742641d3"
+checksum = "90e512c96ac81df9870edfa1275553358734b1bbceed19882a57264ea463b2cc"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -117,9 +117,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -151,9 +151,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "libc"
@@ -227,9 +227,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "verim"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aba05e37c23e731cb3b9de23c0b895979bca01878b69eaa72b0037aa59e72433"
+checksum = "1d052fd36a10a36efa8da52a110c6439e6c6caf63437f1acfe9577ee7428ce88"
 
 [[package]]
 name = "zeroize"

@@ -335,7 +335,7 @@ Implement only the capability tier your engine supports:
 | --- | --- | --- | --- |
 | **Tier 1** | `ReplicateShadow` | Mode B `PredictiveInterpolate`, `&ShadowTable` bit-packing, Mode C relay | Any ECS, SlotMap, scene graph, kinematic server |
 | **Tier 2** | + `RollbackBackend` | Transactional `DeterministicSession` / `AuthoritativeSession` (off-ring `pre_plan_rescue`, `AbortDisposition`, `Poisoned` fail-closed guard) | Jolt (`StateRecorder`), Box2D v3, Rapier, custom deterministic steppers |
-| **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match `BARYXWLD v1` checkpoints, 6-stage desync bisection | First-party `reelback-baryx` (`baryx 0.7.0` + `verim 0.4.3`, `BaryxAdapter<Dim>` / `BaryxHost<Dim, D, E>` / `BaryxBackendRef`) |
+| **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match `BARYXWLD v1` checkpoints, 6-stage desync bisection | First-party `reelback-baryx` (`baryx 0.8.0` + `verim 0.4.4`, `BaryxAdapter<Dim>` / `BaryxHost<Dim, D, E>` / `BaryxBackendRef`) |
 
 - **External `TelemetrySink` lifecycle hooks**: `DeterministicSession`, `AuthoritativeSession`
   (including `confirm_authoritative_reconciled` and `set_required_scopes`), `ArenaRoom`,
@@ -361,7 +361,7 @@ Implement only the capability tier your engine supports:
   - Inside Mode A `ArenaRoom` (which exposes read-only `room.session()` plus
     `room.drain_confirmed_effects()`), call `room.session().sync_speculative_effects(...)` first and
     `room.drain_confirmed_effects()` last.
-- **Tier-3 `baryx 0.7.0` + `verim 0.4.3` best practices (`reelback-baryx`)**:
+- **Tier-3 `baryx 0.8.0` + `verim 0.4.4` best practices (`reelback-baryx`)**:
   - `reelback-baryx` re-exports core integration traits/types at its crate root. Use
     `BaryxHost<Dim, D, E>` (`BaryxHost2d` / `BaryxHost3d`) for owned worlds, or `BaryxAdapter<Dim>`
     + `adapter.bind_backend(&mut world, &driver, &mut extra)` (`BaryxBackendRef`) when your ECS owns

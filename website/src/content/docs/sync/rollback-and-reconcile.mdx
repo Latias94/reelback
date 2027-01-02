@@ -40,7 +40,7 @@ Hashing every frame with BLAKE3 is optional (`RollbackConfig::digest_interval`: 
 
 - **Unified `StepContext` stage digests**: Inside `RollbackBackend::step`, check
   `ctx.wants_stage_digests()` and push subsystem digests via `StepContext::record_stage_digest` /
-  `record_stage_entries`. When integrating `reelback-baryx` (`baryx 0.7.0`), Baryx's determinism
+  `record_stage_entries`. When integrating `reelback-baryx` (`baryx 0.8.0`), Baryx's determinism
   log is disabled by default — toggle
   `step.world_mut().set_determinism_log_enabled(ctx.wants_stage_digests())` (infallible O(1))
   before `world.step(dt)` so `BaryxHost` / `BaryxBackendRef` forwards all 6 physics stages
@@ -55,7 +55,7 @@ Hashing every frame with BLAKE3 is optional (`RollbackConfig::digest_interval`: 
   and emit `ArenaRoomEvent::DesyncLocalized` with `last_matched_tick`, `first_divergent_tick`, and
   `first_divergent_stage`.
 
-## Mode B Three-Zone Reconciliation & Tier-3 `baryx 0.7.0`
+## Mode B Three-Zone Reconciliation & Tier-3 `baryx 0.8.0`
 
 Avoid waking sleeping rigid-body stacks on sub-millimeter quantization noise by classifying
 authoritative divergence before touching your physics world. `ReconcileThresholds::default()`

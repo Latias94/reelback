@@ -425,7 +425,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
     }
 
     // Use identical eligibility, deadband, sleep and over-threshold rules for rigid bodies
-    // and registered vehicle chassis. Baryx 0.7 enforces RejectWithoutMutation with zero
+    // and registered vehicle chassis. Baryx 0.8 enforces RejectWithoutMutation with zero
     // mutation and zero snapshot capture.
     pub(crate) fn reconcile_body(
         &self,
