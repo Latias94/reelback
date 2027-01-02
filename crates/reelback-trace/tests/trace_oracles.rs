@@ -443,7 +443,21 @@ mod http {
         }
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        write!(s, "{path} HTTP/1.1\r\n\r\n").unwrap();
+        let req = format!("{path} HTTP/1.1\r\n\r\n");
+        match s.write_all(req.as_bytes()) {
+            Ok(()) => {}
+            // Non-blocking 503 reject or early 431 reject may write its response and close
+            // before the client finishes writing the request; the caller still reads and asserts
+            // the complete HTTP response from the receive buffer.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(err) => panic!("unexpected HTTP write error: {err}"),
+        }
         BufReader::new(s)
     }
     fn get(server: &TraceSseServer, path: &str) -> String {
